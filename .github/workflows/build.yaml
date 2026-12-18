@@ -119,11 +119,6 @@ jobs:
           cargo build -p conformance-gates
           cp target/debug/scrub-gates .
 
-      - name: Build the container
-        run: |
-          docker build --pull -t ${CONFORMANCE_IMAGE_NAME} -f Dockerfile --build-arg RELEASE_MODE=release .
-          docker save ${CONFORMANCE_IMAGE_NAME} -o conformance-image.tar
-
       - name: Upload test artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -132,14 +127,31 @@ jobs:
             oci-conformance
             zb
             scrub-gates
-            conformance-image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  build-conformance-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the container
+        run: |
+          docker build --pull -t ${CONFORMANCE_IMAGE_NAME} -f Dockerfile --build-arg RELEASE_MODE=release .
+          docker save ${CONFORMANCE_IMAGE_NAME} -o conformance-image.tar
+
+      - name: Upload the container image
+        uses: actions/upload-artifact@v7
+        with:
+          name: conformance-image
+          path: conformance-image.tar
           if-no-files-found: error
           retention-days: 1
 
   conformance:
     name: Conformance & E2E (${{ matrix.variant }})
     runs-on: ubuntu-latest
-    needs: build-conformance
+    needs: [build-conformance, build-conformance-image]
     strategy:
       fail-fast: false
       matrix:
@@ -171,6 +183,11 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: conformance-tools
+
+      - name: Download the container image
+        uses: actions/download-artifact@v8
+        with:
+          name: conformance-image
 
       - name: Load container image
         run: |
@@ -652,14 +669,14 @@ jobs:
   kubernetes-e2e:
     name: Kubernetes E2E (kind)
     runs-on: ubuntu-latest
-    needs: build-conformance
+    needs: build-conformance-image
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download test artifacts
+      - name: Download the container image
         uses: actions/download-artifact@v8
         with:
-          name: conformance-tools
+          name: conformance-image
 
       - name: Load container image
         run: docker load -i conformance-image.tar
