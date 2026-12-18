@@ -61,6 +61,7 @@ impl From<configuration::Error> for Error {
             configuration::Error::Initialization(msg)
             | configuration::Error::InvalidFormat(msg)
             | configuration::Error::NotReadable(msg) => Error::Internal(msg),
+            configuration::Error::Kubernetes(e) => Error::Internal(e.to_string()),
         }
     }
 }

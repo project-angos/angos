@@ -37,9 +37,9 @@ pub fn build_config(
 
     (
         ServerTlsConfig {
-            server_certificate_bundle: cert_file.path().to_path_buf(),
-            server_private_key: key_file.path().to_path_buf(),
-            client_ca_bundle: client_tls.then(|| ca_file.path().to_path_buf()),
+            server_certificate_bundle: Pem::File(cert_file.path().to_path_buf()),
+            server_private_key: Pem::File(key_file.path().to_path_buf()),
+            client_ca_bundle: client_tls.then(|| Pem::File(ca_file.path().to_path_buf())),
             client_auth: ClientAuth::Optional,
         },
         (cert_file, key_file, ca_file),
@@ -70,7 +70,7 @@ fn build_tls_acceptor_names_the_file_it_cannot_read() {
         "client certificates bundle",
     ] {
         let (mut tls_config, _tmp_files) = build_config(false);
-        let missing = PathBuf::from("/invalid/path.pem");
+        let missing = Pem::File(PathBuf::from("/invalid/path.pem"));
         match file {
             "server certificates bundle" => tls_config.server_certificate_bundle = missing,
             "server private key" => tls_config.server_private_key = missing,
@@ -94,9 +94,9 @@ fn build_tls_acceptor_rejects_malformed_pem() {
     for break_key in [false, true] {
         let (mut tls_config, _tmp_files) = build_config(true);
         if break_key {
-            tls_config.server_private_key = garbage.path().to_path_buf();
+            tls_config.server_private_key = Pem::File(garbage.path().to_path_buf());
         } else {
-            tls_config.server_certificate_bundle = garbage.path().to_path_buf();
+            tls_config.server_certificate_bundle = Pem::File(garbage.path().to_path_buf());
         }
 
         assert!(build_tls_acceptor(&tls_config).is_err());
@@ -119,11 +119,13 @@ async fn tls_listener_reloads_its_acceptor() {
             .is_ok()
     );
 
-    let (mut tls, _tmp_files) = build_config(false);
-    assert!(listener.notify_tls_config_change(&tls).is_ok());
-
-    tls.server_certificate_bundle = PathBuf::from("/invalid/path.pem");
-    assert!(listener.notify_tls_config_change(&tls).is_err());
+    let mut broken = config.clone();
+    broken.tls.server_certificate_bundle = Pem::File(PathBuf::from("/invalid/path.pem"));
+    assert!(
+        listener
+            .notify_config_change(&broken, create_test_server_context().await)
+            .is_err()
+    );
 }
 
 /// A `[server.tls]` without `client_auth` must keep loading: it defaults to

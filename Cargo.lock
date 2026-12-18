@@ -35,6 +35,7 @@ dependencies = [
  "angos-docker-extension-service",
  "angos-extension-service",
  "angos-inflate",
+ "angos-kubernetes-client",
  "angos-mtls-client",
  "angos-oci",
  "angos-oci-client",

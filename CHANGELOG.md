@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.14.0 - Unreleased
+
+### Added
+
+- `-c` reads Kubernetes ConfigMaps and Secrets through the API server: `configmap:NAME/KEY` and `secret:NAME/KEY` name one document, and `configmap-selector:SELECTOR` and `secret-selector:SELECTOR` merge every object a label selector matches, in name order, then key order. Angos watches every object it reads, so a change reloads the configuration within a second.
+- `{ from_secret = "NAME", key = "KEY" }` and `{ from_configmap = "NAME", key = "KEY" }` take any string value from a key of a Secret or ConfigMap, which Angos watches like a source, so a credential rotates without a restart and an upstream entry keeps its password out of the main file.
+- `--kubernetes-api-server`, `--kubernetes-namespace`, `--kubernetes-ca`, `--kubernetes-client-certificate` and `--kubernetes-client-key` read Kubernetes sources from outside a cluster; a pod uses its service account by default.
+- A certificate or key setting (`server_certificate_bundle`, `server_private_key`, `client_ca_bundle`, `server_ca_bundle`, `client_certificate_bundle`, `client_private_key`) takes PEM text as well as a path, so it can reference a `kubernetes.io/tls` Secret.
+- `SIGHUP` reloads the configuration of `angos server` and `angos worker`.
+
+### Changed
+
+- A failed reload keeps the previous configuration, and Angos retries, backing off up to a minute, until a reload succeeds.
+
 ## 1.13.0
 
 ### Added

@@ -11,15 +11,20 @@ Angos command-line interface.
 ## Synopsis
 
 ```
-angos [-c <config...>] <command> [<args>]
+angos [-c <source...>] [--kubernetes-* <value>] <command> [<args>]
 ```
 
 ## Global Options
 
-| Option                | Description                                         |
-|-----------------------|-----------------------------------------------------|
-| `-c, --config <path>` | Path to a configuration file (default: `config.toml`). Repeatable: files are merged in order and a later file wins. See [Multiple Configuration Files](configuration.md#multiple-configuration-files) |
-| `--help, help`        | Display usage information                           |
+| Option                                   | Description                                                                                                                                                                                                                                                                                              |
+|------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `-c, --config <source>`                  | A configuration source (default: `config.toml`): a file path, `configmap:NAME/KEY`, `secret:NAME/KEY`, `configmap-selector:SELECTOR` or `secret-selector:SELECTOR`. Repeatable: Angos merges sources in order, and a later one wins. See [Configuration Sources](configuration.md#configuration-sources) |
+| `--kubernetes-api-server <url>`          | The API server to read Kubernetes sources from, instead of the in-cluster one. See [Kubernetes Sources](configuration.md#kubernetes-sources)                                                                                                                                                             |
+| `--kubernetes-namespace <name>`          | The namespace to read from, required with `--kubernetes-api-server`                                                                                                                                                                                                                                      |
+| `--kubernetes-ca <path>`                 | A CA bundle to trust for `--kubernetes-api-server`, beside the system CAs                                                                                                                                                                                                                                |
+| `--kubernetes-client-certificate <path>` | A client certificate to authenticate with; requires `--kubernetes-client-key`                                                                                                                                                                                                                            |
+| `--kubernetes-client-key <path>`         | The private key of `--kubernetes-client-certificate`                                                                                                                                                                                                                                                     |
+| `--help, help`                           | Display usage information                                                                                                                                                                                                                                                                                |
 
 ---
 
@@ -34,7 +39,9 @@ angos server
 angos -c /etc/registry/config.toml server
 ```
 
-The server starts listening on the configured `bind_address` and `port`. It handles:
+The server starts listening on the configured `bind_address` and `port`, and
+reloads its configuration when a source changes or on `SIGHUP` (see
+[Reloading](configuration.md#reloading)). It handles:
 - OCI Distribution API requests
 - Extension API endpoints
 - Web UI (if enabled)
@@ -260,7 +267,7 @@ angos -c /etc/registry/config.toml worker
 Requires `[global.job_queue]` to be configured in `config.toml`. Run at least
 one `angos worker` alongside `angos server` whenever durable jobs are
 enabled: the server only enqueues jobs; it does not process them. The worker
-hot-reloads `config.toml` just like `angos server`: changes to
+reloads its configuration just like `angos server`: changes to
 `[global.job_queue]`, `[repository.*]`, `[blob_store.*]`, or
 `[metadata_store.*]` take effect at the next claim; in-flight jobs always
 finish on the components they started with.

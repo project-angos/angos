@@ -85,6 +85,7 @@ lto = "fat"
 angos-backoff = { workspace = true }
 angos-cache = { workspace = true }
 angos-inflate = { workspace = true }
+angos-kubernetes-client = { workspace = true }
 angos-mtls-client = { workspace = true }
 angos-oci = { workspace = true }
 angos-oci-client = { workspace = true }

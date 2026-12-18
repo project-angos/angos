@@ -285,12 +285,14 @@ satisfied, or use `scrub --delete-unknown` to skip the quarantine.
 **Symptoms**: Changes not taking effect.
 
 **Solutions**:
-1. Check config is valid:
-   ```bash
-   ./angos -c config.toml server  # Will error on invalid
-   ```
+1. Check the logs for `Failed to reload the configuration`: an invalid
+   configuration, or a ConfigMap or Secret the service account may not read,
+   keeps the previous one in effect.
 
-2. Some settings require restart:
+2. A file on a network filesystem can change without notifying Angos: send
+   `SIGHUP` (`kill -HUP <pid>`, `docker compose kill -s HUP angos`).
+
+3. Some settings require restart:
    - `bind_address`, `port`
    - TLS enable/disable
    - Storage backend type

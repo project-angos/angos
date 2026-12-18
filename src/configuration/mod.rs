@@ -1,6 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
 
 use angos_cache::Config as CacheConfig;
 use serde::Deserialize;
@@ -12,14 +10,17 @@ pub mod base64_string;
 mod error;
 pub mod global;
 pub mod listeners;
+pub mod loader;
 mod merge;
 mod observability;
+mod reference;
 pub mod regex_pattern;
 pub mod registry_storage;
+pub mod reloader;
 mod server;
+pub mod source;
 pub mod trusted_proxy;
 mod ui;
-pub mod watcher;
 
 pub use base64_string::Base64String;
 pub use error::Error;
@@ -77,45 +78,10 @@ impl Configuration {
         }
     }
 
-    /// Load and merge configuration files in order, later files winning.
-    /// Merging happens before deserialization because a file that overrides
-    /// only a few keys is not a `Configuration` on its own.
-    pub fn load_all<P: AsRef<Path>>(paths: &[P]) -> Result<Self, Error> {
-        let documents = read_documents(paths)?;
-        if let [single] = documents.as_slice() {
-            return Self::load_from_str(single);
-        }
-        let table = merged_table(paths, &documents)?;
-        // A merged tree spans several documents, so quoting one of them would
-        // point at the wrong file. The error then names the key path instead.
-        Self::from_table(table, None).map_err(|e| annotate_sources(e, paths))
-    }
-
-    /// Deserialize the merged files as `T` alone, with no cross-section
-    /// validation: for a subcommand that reads one section on a host where
-    /// the rest of a registry's configuration does not apply.
-    pub fn load_section<T: DeserializeOwned, P: AsRef<Path>>(paths: &[P]) -> Result<T, Error> {
-        let documents = read_documents(paths)?;
-        let raw = match documents.as_slice() {
-            [single] => Some(single.as_str()),
-            _ => None,
-        };
-        let table = merged_table(paths, &documents)?;
-        deserialize_table(table, raw).map_err(|e| match raw {
-            Some(_) => e,
-            None => annotate_sources(e, paths),
-        })
-    }
-
-    pub fn load_from_str(slice: &str) -> Result<Self, Error> {
-        let table = DeTable::parse(slice).map_err(|e| Error::InvalidFormat(e.to_string()))?;
-        Self::from_table(table, Some(slice))
-    }
-
     /// Deserialize an already parsed TOML tree. `raw` is the document the tree
     /// came from and restores the source excerpt in error messages; a tree
     /// merged from several documents has no single source and passes `None`.
-    fn from_table(table: Spanned<DeTable<'_>>, raw: Option<&str>) -> Result<Self, Error> {
+    pub fn from_table(table: Spanned<DeTable<'_>>, raw: Option<&str>) -> Result<Self, Error> {
         deserialize_table::<Self>(table, raw)?.validate()
     }
 
@@ -199,35 +165,6 @@ fn validate_ui(ui: &UiConfig, oidc: &HashMap<String, oidc::Config>) -> Result<()
     Ok(())
 }
 
-fn read_documents<P: AsRef<Path>>(paths: &[P]) -> Result<Vec<String>, Error> {
-    paths
-        .iter()
-        .map(|path| {
-            let path = path.as_ref();
-            fs::read_to_string(path).map_err(|e| {
-                let path = path.display();
-                Error::NotReadable(format!("Unable to read configuration file {path}: {e}"))
-            })
-        })
-        .collect()
-}
-
-fn merged_table<'a, P: AsRef<Path>>(
-    paths: &[P],
-    documents: &'a [String],
-) -> Result<Spanned<DeTable<'a>>, Error> {
-    let mut merged: Option<Spanned<DeTable<'a>>> = None;
-    for (path, document) in paths.iter().zip(documents) {
-        let table = DeTable::parse(document)
-            .map_err(|e| Error::InvalidFormat(format!("{}: {e}", path.as_ref().display())))?;
-        match &mut merged {
-            Some(base) => merge::merge(base.get_mut(), table.into_inner()),
-            None => merged = Some(table),
-        }
-    }
-    merged.ok_or_else(|| Error::NotReadable("No configuration file was provided".to_string()))
-}
-
 fn deserialize_table<T: DeserializeOwned>(
     table: Spanned<DeTable<'_>>,
     raw: Option<&str>,
@@ -236,20 +173,6 @@ fn deserialize_table<T: DeserializeOwned>(
         e.set_input(raw);
         Error::InvalidFormat(e.to_string())
     })
-}
-
-/// An error on a merged tree can only report the key path, so name the files.
-fn annotate_sources<P: AsRef<Path>>(error: Error, paths: &[P]) -> Error {
-    let Error::InvalidFormat(message) = &error else {
-        return error;
-    };
-
-    let sources = paths
-        .iter()
-        .map(|path| path.as_ref().display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Error::InvalidFormat(format!("{}\nmerged from {sources}", message.trim_end()))
 }
 
 /// An empty FS root resolves relative to the working directory, in a container
@@ -351,8 +274,8 @@ fn validate_event_webhook_refs(
 mod metadata_resolver_tests {
     use std::path::PathBuf;
 
-    use crate::configuration::Configuration;
     use crate::registry::blob_store::BlobStoreConfig;
+    use crate::test_fixtures::configuration::parse_config;
 
     #[test]
     fn test_inherit_resolves_to_fs_from_fs_blob_store() {
@@ -365,7 +288,7 @@ mod metadata_resolver_tests {
         sync_to_disk = true
         "#;
 
-        let config = Configuration::load_from_str(config_str).unwrap();
+        let config = parse_config(config_str).unwrap();
         let BlobStoreConfig::FS(fs_config) = config.resolve_registry_storage() else {
             panic!("expected FS storage config from Inherit");
         };
@@ -390,7 +313,7 @@ mod metadata_resolver_tests {
         root_dir = "/custom/metadata"
         "#;
 
-        let config = Configuration::load_from_str(config_str).unwrap();
+        let config = parse_config(config_str).unwrap();
         let BlobStoreConfig::FS(fs_config) = config.resolve_registry_storage() else {
             panic!("expected explicit FS storage config");
         };

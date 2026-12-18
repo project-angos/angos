@@ -3,10 +3,13 @@
 
 use std::fmt::Display;
 use std::future::Future;
+use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
 use std::time::Duration;
 
+use angos_kubernetes_client::Connection;
+use angos_mtls_client::{ClientTls, MtlsIdentity, Pem};
 use argh::FromArgs;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry::{KeyValue, global};
@@ -18,16 +21,20 @@ use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::signal::ctrl_c;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::spawn;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::layer as fmt_layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use url::Url;
 
 use crate::command::{
     argon, bootstrap, maintenance, prune, reconcile, scanner, scrub, server, worker,
 };
-use crate::configuration::watcher::ConfigWatcher;
+use crate::configuration::loader::{Loader, Snapshot, Watch};
+use crate::configuration::reloader::reload_on_change;
+use crate::configuration::source::Source;
 use crate::configuration::{Configuration, ObservabilityConfig};
 use crate::metrics_provider::initialize_metrics;
 
@@ -103,12 +110,90 @@ fn set_tracing(
 /// An OCI-compliant and docker-compatible registry service
 struct GlobalArguments {
     #[argh(option, short = 'c')]
-    /// path to a configuration file, repeatable to merge several with later
-    /// files winning, defaults to `config.toml`
-    config: Vec<String>,
+    /// a configuration source, repeatable to merge several with later ones
+    /// winning: a file path, `configmap:NAME/KEY`, `secret:NAME/KEY`,
+    /// `configmap-selector:SELECTOR` or `secret-selector:SELECTOR`; defaults to
+    /// `config.toml`
+    config: Vec<Source>,
+
+    #[argh(option)]
+    /// the Kubernetes API server to read configuration sources from, instead
+    /// of the in-cluster one the pod's service account reaches
+    kubernetes_api_server: Option<Url>,
+
+    #[argh(option)]
+    /// the namespace of the configuration sources, required with
+    /// `--kubernetes-api-server`
+    kubernetes_namespace: Option<String>,
+
+    #[argh(option)]
+    /// a CA bundle trusted for `--kubernetes-api-server`, beside the system's
+    kubernetes_ca: Option<PathBuf>,
+
+    #[argh(option)]
+    /// a client certificate to authenticate to `--kubernetes-api-server` with
+    kubernetes_client_certificate: Option<PathBuf>,
+
+    #[argh(option)]
+    /// the private key of `--kubernetes-client-certificate`
+    kubernetes_client_key: Option<PathBuf>,
 
     #[argh(subcommand)]
     subcommand: SubCommand,
+}
+
+impl GlobalArguments {
+    /// The in-cluster service account, unless `--kubernetes-api-server` names
+    /// another API server; the other connection flags only apply to that one.
+    fn kubernetes_connection(&mut self) -> Result<Connection, String> {
+        let Some(api_server) = self.kubernetes_api_server.take() else {
+            if self.kubernetes_namespace.is_some()
+                || self.kubernetes_ca.is_some()
+                || self.kubernetes_client_certificate.is_some()
+                || self.kubernetes_client_key.is_some()
+            {
+                return Err("--kubernetes-namespace, --kubernetes-ca, \
+                    --kubernetes-client-certificate and --kubernetes-client-key \
+                    require --kubernetes-api-server"
+                    .to_string());
+            }
+            return Ok(Connection::InCluster);
+        };
+        if !matches!(api_server.scheme(), "http" | "https") {
+            return Err(format!(
+                "--kubernetes-api-server {api_server} is not an http or https URL"
+            ));
+        }
+        let namespace = self
+            .kubernetes_namespace
+            .take()
+            .ok_or("--kubernetes-api-server requires --kubernetes-namespace")?;
+        let identity = match (
+            self.kubernetes_client_certificate.take(),
+            self.kubernetes_client_key.take(),
+        ) {
+            (Some(certificate), Some(private_key)) => Some(MtlsIdentity {
+                certificate: Pem::File(certificate),
+                private_key: Pem::File(private_key),
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(
+                    "--kubernetes-client-certificate and --kubernetes-client-key \
+                    must be given together"
+                        .to_string(),
+                );
+            }
+        };
+        Ok(Connection::External {
+            api_server,
+            namespace,
+            tls: Box::new(ClientTls {
+                server_ca_bundle: self.kubernetes_ca.take().map(Pem::File),
+                identity,
+            }),
+        })
+    }
 }
 
 #[derive(FromArgs, PartialEq, Debug)]
@@ -129,14 +214,25 @@ fn main() {
         exit(1);
     }
 
-    let GlobalArguments { config, subcommand } = argh::from_env();
-    let config_paths = if config.is_empty() {
-        vec!["config.toml".to_string()]
+    let mut arguments: GlobalArguments = argh::from_env();
+    let connection = match arguments.kubernetes_connection() {
+        Ok(connection) => connection,
+        Err(e) => {
+            eprintln!("{e}");
+            exit(1);
+        }
+    };
+    let sources = if arguments.config.is_empty() {
+        vec![Source::File(PathBuf::from("config.toml"))]
     } else {
-        config
+        arguments.config
+    };
+    let loader = Loader {
+        sources,
+        connection,
     };
     initialize_metrics();
-    let exit_code = match subcommand {
+    let exit_code = match arguments.subcommand {
         SubCommand::Argon(_) => match argon::run() {
             Ok(()) => 0,
             Err(err) => {
@@ -144,26 +240,48 @@ fn main() {
                 1
             }
         },
-        SubCommand::Scanner(options) => scanner_main(&options, &config_paths),
-        subcommand => registry_main(subcommand, &config_paths),
+        SubCommand::Scanner(options) => scanner_main(&options, &loader),
+        subcommand => registry_main(subcommand, loader),
     };
     if exit_code != 0 {
         exit(exit_code);
     }
 }
 
-/// Every subcommand but password hashing and the scanner service runs against a registry's whole
-/// configuration, on a runtime sized by it.
-fn registry_main(subcommand: SubCommand, config_paths: &[String]) -> i32 {
-    let config = match Configuration::load_all(config_paths) {
-        Ok(cfg) => cfg,
+/// Loads before the runtime the configuration sizes exists, on a throwaway one,
+/// since Kubernetes sources are fetched over HTTP.
+fn load_before_runtime<T>(
+    loader: &Loader,
+    load: impl Future<Output = Result<T, configuration::Error>>,
+) -> Option<T> {
+    let runtime = match RuntimeBuilder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
         Err(e) => {
+            eprintln!("Failed to create Tokio runtime: {e}");
+            return None;
+        }
+    };
+    runtime
+        .block_on(load)
+        .inspect_err(|e| {
+            let sources: Vec<String> = loader.sources.iter().map(ToString::to_string).collect();
             eprintln!(
                 "Failed to load configuration from {}: {e}",
-                config_paths.join(", ")
+                sources.join(", ")
             );
-            return 1;
-        }
+        })
+        .ok()
+}
+
+/// Every subcommand but password hashing and the scanner service runs against a registry's whole
+/// configuration, on a runtime sized by it.
+fn registry_main(subcommand: SubCommand, loader: Loader) -> i32 {
+    let Some(Snapshot {
+        configuration: config,
+        watches,
+    }) = load_before_runtime(&loader, loader.load())
+    else {
+        return 1;
     };
     let runtime = match RuntimeBuilder::new_multi_thread()
         .worker_threads(config.global.max_concurrent_requests.get())
@@ -179,22 +297,16 @@ fn registry_main(subcommand: SubCommand, config_paths: &[String]) -> i32 {
     let observability = config.observability.clone();
     runtime.block_on(traced(
         observability,
-        run_command(subcommand, config, config_paths),
+        run_command(subcommand, config, loader, watches),
     ))
 }
 
 /// The scanner service runs on a scanner host, so it reads its own section
 /// and the observability settings alone, not a registry's configuration.
-fn scanner_main(options: &scanner::Options, config_paths: &[String]) -> i32 {
-    let document: scanner::Document = match Configuration::load_section(config_paths) {
-        Ok(document) => document,
-        Err(e) => {
-            eprintln!(
-                "Failed to load configuration from {}: {e}",
-                config_paths.join(", ")
-            );
-            return 1;
-        }
+fn scanner_main(options: &scanner::Options, loader: &Loader) -> i32 {
+    let Some(document) = load_before_runtime(loader, loader.load_section::<scanner::Document>())
+    else {
+        return 1;
     };
     let runtime = match RuntimeBuilder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
@@ -233,7 +345,8 @@ async fn traced(
 async fn run_command(
     subcommand: SubCommand,
     config: Configuration,
-    config_paths: &[String],
+    loader: Loader,
+    watches: Vec<Watch>,
 ) -> i32 {
     match subcommand {
         SubCommand::Prune(prune_options) => {
@@ -244,11 +357,11 @@ async fn run_command(
             reconcile::run(&reconcile_options, &config).await,
         ),
         SubCommand::Scrub(scrub_options) => report("Scrub", run_scrub(scrub_options, config).await),
-        SubCommand::Serve(_) => report("Server", run_server(config_paths, config).await),
+        SubCommand::Serve(_) => report("Server", run_server(config, loader, watches).await),
         SubCommand::Argon(_) | SubCommand::Scanner(_) => 0,
         SubCommand::Worker(worker_options) => report(
             "Worker",
-            run_worker(config_paths, worker_options, config).await,
+            run_worker(worker_options, config, loader, watches).await,
         ),
     }
 }
@@ -272,16 +385,13 @@ async fn run_scrub(
 }
 
 async fn run_worker(
-    config_paths: &[String],
     worker_options: worker::Options,
     config: Configuration,
+    loader: Loader,
+    watches: Vec<Watch>,
 ) -> Result<(), bootstrap::Error> {
     let worker = Arc::new(worker::Command::new(&worker_options, &config).await?);
-
-    let Ok(_watcher) = ConfigWatcher::new(config_paths, worker.clone()) else {
-        error!("Failed to start configuration watcher");
-        exit(1);
-    };
+    spawn(reload_on_change(loader, watches, worker.clone()));
 
     tokio::select! {
         () = worker.run() => Ok(()),
@@ -296,13 +406,13 @@ async fn run_worker(
     }
 }
 
-async fn run_server(config_paths: &[String], config: Configuration) -> Result<(), server::Error> {
+async fn run_server(
+    config: Configuration,
+    loader: Loader,
+    watches: Vec<Watch>,
+) -> Result<(), server::Error> {
     let server = Arc::new(server::Command::new(&config).await?);
-
-    let Ok(_watcher) = ConfigWatcher::new(config_paths, server.clone()) else {
-        error!("Failed to start configuration watcher");
-        exit(1);
-    };
+    spawn(reload_on_change(loader, watches, server.clone()));
 
     tokio::select! {
         result = server.run() => result,

@@ -6,59 +6,147 @@ title: "Configuration"
 
 # Configuration Reference
 
-Angos is configured via a TOML file (default: `config.toml`). The configuration is automatically reloaded when the file changes.
+Angos reads its TOML configuration from files or from Kubernetes ConfigMaps and
+Secrets (default: `config.toml`). A running server or worker reloads it when a
+source changes, and on `SIGHUP`.
 
-## Multiple Configuration Files
+## Configuration Sources
 
-`-c` is repeatable. Files are merged in the order given, and a later file wins:
+`-c` is repeatable. Angos merges sources in the order given, and a later one
+wins:
+
+| Source                        | Reads                                                   |
+|-------------------------------|---------------------------------------------------------|
+| `PATH`                        | A file                                                  |
+| `configmap:NAME/KEY`          | One key of a ConfigMap                                  |
+| `secret:NAME/KEY`             | One key of a Secret                                     |
+| `configmap-selector:SELECTOR` | Every key of every ConfigMap the label selector matches |
+| `secret-selector:SELECTOR`    | Every key of every Secret the label selector matches    |
 
 ```bash
-angos -c /etc/angos/config.toml -c /etc/angos/secrets.toml server
+angos -c /etc/angos/config.toml -c /etc/angos/overrides.toml server
+angos -c configmap:angos-config/config.toml -c 'configmap-selector:angos.dev/config=main' server
 ```
 
-This keeps credentials out of the file your deployment tooling renders. The base
-file carries everything else, and a second file, sourced from a Kubernetes
-Secret written by External Secrets Operator, Vault or sealed-secrets, supplies
-only the sensitive values:
-
-```toml
-# config.toml
-[blob_store.s3]
-endpoint = "https://s3.example.com"
-bucket = "my-registry"
-region = "us-east-1"
-```
-
-```toml
-# secrets.toml
-[blob_store.s3]
-access_key_id = "AKIA..."
-secret_key = "..."
-```
+Write a path that starts with one of these prefixes as `./configmap:...`.
 
 Merge rules:
 
-| Value | Behaviour |
-|---|---|
-| Table | Merged recursively, so a later file can add keys to a table an earlier file opened |
-| Scalar | Replaced by the last file that sets it |
-| Array | Replaced as a whole, never appended to |
+| Value  | Behaviour                                                                              |
+|--------|----------------------------------------------------------------------------------------|
+| Table  | Merged recursively, so a later source can add keys to a table an earlier source opened |
+| Scalar | Replaced by the last source that sets it                                               |
+| Array  | Replaced as a whole, never appended to                                                 |
 
 Because arrays are replaced, an array of tables such as
-`[[repository."hub".upstream]]` must be declared entirely in one file. To give an
-upstream a password from a separate file, repeat the whole entry there.
+`[[repository."hub".upstream]]` must sit entirely in one source. A
+[value reference](#value-references) keeps one of its values, such as a
+password, elsewhere.
 
-Only the merged result has to be a valid configuration, so an overriding file
-holds just the keys it changes. Every file is watched, so rotating any of them
-reloads the merged configuration without a restart.
+Only the merged result has to be a valid configuration, so an overriding source
+holds just the keys it changes.
 
-A syntax error names the file it came from. An error detected after merging
-names the offending key path and the files that were merged, because a merged
+A syntax error names the source it came from. An error found after merging
+names the offending key path and the sources Angos merged, because a merged
 document has no single source line to quote.
 
-## Hot Reloading
+### Kubernetes Sources
 
-Most configuration changes take effect immediately without restart. The following options require a restart:
+Angos reads ConfigMaps and Secrets through the Kubernetes API, from one
+namespace. In a pod, it uses its service account: the token and CA bundle under
+`/var/run/secrets/kubernetes.io/serviceaccount`, and the pod's own namespace.
+From outside a cluster, global flags name the API server:
+
+| Flag                                     | Description                                                                   |
+|------------------------------------------|-------------------------------------------------------------------------------|
+| `--kubernetes-api-server <url>`          | The API server, `https://` or `http://`                                       |
+| `--kubernetes-namespace <name>`          | The namespace to read from; required with `--kubernetes-api-server`           |
+| `--kubernetes-ca <path>`                 | A CA bundle to trust for the API server, beside the system CAs                |
+| `--kubernetes-client-certificate <path>` | A client certificate to authenticate with; requires `--kubernetes-client-key` |
+| `--kubernetes-client-key <path>`         | Its private key                                                               |
+
+`kubectl proxy` serves the API locally with the credentials of your kubeconfig:
+
+```bash
+kubectl proxy --port 8001 &
+angos --kubernetes-api-server http://127.0.0.1:8001 --kubernetes-namespace angos \
+  -c configmap:angos-config/config.toml server
+```
+
+A selector merges the objects it matches in name order, then each object's keys
+in key order, so names such as `10-base` and `20-team-a` set the order. Every
+key must hold TOML. A selector matching nothing adds nothing. Anyone who can
+create a matching object in the namespace can reconfigure the registry, its
+access policies and identities included, so restrict who may write ConfigMaps
+or Secrets there.
+
+The service account needs `get`, `list` and `watch` on every object Angos
+reads. Grant a named source or reference by name:
+
+```yaml
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [angos-config]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [angos-credentials]
+    verbs: [get, list, watch]
+```
+
+A selector needs `list` and `watch` on every object of its kind in the
+namespace, without `resourceNames`: RBAC cannot narrow a list by label.
+
+## Value References
+
+Any string value can come from a key of a Secret or a ConfigMap instead of the
+configuration itself:
+
+```toml
+[blob_store.s3]
+access_key_id = { from_secret = "angos-s3", key = "access-key-id" }
+secret_key = { from_secret = "angos-s3", key = "secret-key" }
+
+[[repository."hub".upstream]]
+url = "https://registry-1.docker.io"
+username = "ci"
+password = { from_secret = "docker-hub", key = "token" }
+```
+
+`from_configmap` reads a ConfigMap the same way. Angos uses the value verbatim,
+a trailing newline included. A reference works in any source, files included; a
+missing object or key fails the load and names the key path.
+
+Certificate and key settings (`server_certificate_bundle`,
+`server_private_key`, `client_ca_bundle`, `server_ca_bundle`,
+`client_certificate_bundle`, `client_private_key`) take PEM text as well as a
+path: a value starting with `-----BEGIN ` is the PEM itself. Reference
+a `kubernetes.io/tls` Secret, such as one cert-manager issues, directly:
+
+```toml
+[server.tls]
+server_certificate_bundle = { from_secret = "registry-tls", key = "tls.crt" }
+server_private_key = { from_secret = "registry-tls", key = "tls.key" }
+```
+
+## Reloading
+
+A server or worker reloads its whole configuration:
+
+- within about a second of a change to a file it reads, the certificate and
+  key files of its TLS listener included;
+- within about a second of a change to a ConfigMap or Secret it reads, which it
+  watches through the API;
+- on `SIGHUP`, re-reading every source.
+
+Angos watches the directory of each file, so an editor's atomic save and an
+update to a mounted ConfigMap or Secret both count as a change. A reload that
+fails, on an invalid configuration or an unreachable API server, keeps the
+previous configuration in effect, and Angos retries, backing off up to a minute,
+until a reload succeeds.
+
+Most configuration changes take effect at the reload. The following options require a restart:
 
 - `server.bind_address`
 - `server.port`
@@ -67,8 +155,6 @@ Most configuration changes take effect immediately without restart. The followin
 - Changing storage backend type (filesystem ↔ S3)
 - Adding or removing `[global.job_queue]`
 - `max_concurrent_cache_jobs` / `max_concurrent_replication_jobs` on a standalone `angos worker`: the worker's pool size is fixed at startup, so a running worker must be restarted to change it (the server's in-process drain applies the change on reload).
-
-TLS certificate files are also automatically reloaded when they change.
 
 ---
 
@@ -99,11 +185,11 @@ When omitted, the server runs without TLS (insecure). A section that is present
 but incomplete or invalid fails startup rather than falling back to a plaintext
 listener.
 
-| Option                      | Type   | Default      | Description                       |
-|-----------------------------|--------|--------------|-----------------------------------|
-| `server_certificate_bundle` | string | required     | Path to server certificate (PEM)  |
-| `server_private_key`        | string | required     | Path to server private key (PEM)  |
-| `client_ca_bundle`          | string | -            | Path to client CA bundle for mTLS |
+| Option                      | Type   | Default      | Description                                                                                                                                                                                                                                                          |
+|-----------------------------|--------|--------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `server_certificate_bundle` | string | required     | Server certificate chain: PEM, or a path to it                                                                                                                                                                                                                       |
+| `server_private_key`        | string | required     | Server private key: PEM, or a path to it                                                                                                                                                                                                                             |
+| `client_ca_bundle`          | string | -            | Client CA bundle for mTLS: PEM, or a path to it                                                                                                                                                                                                                      |
 | `client_auth`               | string | `"optional"` | `"optional"` accepts both anonymous clients and clients whose certificate validates against `client_ca_bundle`; `"required"` rejects the TLS handshake without a valid client certificate and needs `client_ca_bundle` set. Ignored when `client_ca_bundle` is unset |
 
 ---

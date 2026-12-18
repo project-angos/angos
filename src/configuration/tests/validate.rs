@@ -1,5 +1,5 @@
-use crate::configuration::{Configuration, Error};
-use crate::test_fixtures::configuration::{config_toml, load_config};
+use crate::configuration::Error;
+use crate::test_fixtures::configuration::{config_toml, load_config, parse_config};
 
 #[test]
 fn global_sizes_must_be_greater_than_zero() {
@@ -9,7 +9,7 @@ fn global_sizes_must_be_greater_than_zero() {
         "max_index_size",
         "blob_stream_frame_size",
     ] {
-        match Configuration::load_from_str(&config_toml(&format!("{key} = 0"))) {
+        match parse_config(&config_toml(&format!("{key} = 0"))) {
             Err(Error::InvalidFormat(msg)) => {
                 assert!(msg.contains(&format!("global.{key} must be greater than zero")));
             }
@@ -30,7 +30,7 @@ fn test_validate_webhook_referenced_globally() {
     "#,
     );
 
-    let result = Configuration::load_from_str(&config);
+    let result = parse_config(&config);
     assert!(result.is_ok());
 }
 
@@ -42,7 +42,7 @@ fn test_validate_webhook_missing_global_reference() {
     "#,
     );
 
-    let result = Configuration::load_from_str(&config);
+    let result = parse_config(&config);
     assert!(result.is_err());
     match result {
         Err(Error::InvalidFormat(msg)) => {
@@ -62,7 +62,7 @@ fn test_validate_webhook_missing_repository_reference() {
     "#,
     );
 
-    let result = Configuration::load_from_str(&config);
+    let result = parse_config(&config);
     assert!(result.is_err());
     match result {
         Err(Error::InvalidFormat(msg)) => {
@@ -82,7 +82,7 @@ fn test_validate_webhook_empty_string_in_repository() {
     "#,
     );
 
-    let result = Configuration::load_from_str(&config);
+    let result = parse_config(&config);
     assert!(result.is_ok());
 }
 
@@ -96,7 +96,7 @@ fn test_validate_invalid_webhook_config() {
     "#,
     );
 
-    let result = Configuration::load_from_str(&config);
+    let result = parse_config(&config);
     let err = result.expect_err("malformed webhook URL must fail to load");
     assert!(
         err.to_string().contains("url"),
@@ -112,7 +112,7 @@ fn event_webhook_bad_global_reference_fails_load() {
     "#,
     );
 
-    let result = Configuration::load_from_str(&config);
+    let result = parse_config(&config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
     assert!(
@@ -134,7 +134,7 @@ fn event_webhook_bad_repo_reference_fails_load() {
     "#,
     );
 
-    let result = Configuration::load_from_str(&config);
+    let result = parse_config(&config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
     assert!(
@@ -163,7 +163,7 @@ fn ui_sign_in_provider_must_be_a_configured_oidc_provider() {
     "#,
     );
 
-    let result = Configuration::load_from_str(&config);
+    let result = parse_config(&config);
     match result {
         Err(Error::InvalidFormat(msg)) => {
             assert!(msg.contains("ui.oidc.provider 'dex' has no matching auth.oidc provider"));
@@ -188,7 +188,7 @@ fn ui_sign_in_accepts_a_configured_oidc_provider() {
     "#,
     );
 
-    let configuration = Configuration::load_from_str(&config).unwrap();
+    let configuration = parse_config(&config).unwrap();
 
     assert_eq!(configuration.ui.oidc.unwrap().client_id, "angos-ui");
 }
@@ -202,7 +202,7 @@ fn scan_error(extra: &str) -> String {
     {extra}
     "#
     ));
-    match Configuration::load_from_str(&config) {
+    match parse_config(&config) {
         Err(Error::InvalidFormat(msg)) => msg,
         other => panic!("Expected InvalidFormat error, got {other:?}"),
     }
@@ -246,7 +246,7 @@ fn a_repository_scan_table_requires_the_scanner() {
     default = "scan"
     "#,
     );
-    match Configuration::load_from_str(&config) {
+    match parse_config(&config) {
         Err(Error::InvalidFormat(msg)) => {
             assert!(
                 msg.contains(

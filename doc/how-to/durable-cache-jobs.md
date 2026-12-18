@@ -84,7 +84,7 @@ A durable-queue deployment needs both subcommands:
   the queue thanks to leased per-`lock_key` claim keys on the
   `[metadata_store]` backend. Run at least one.
 
-Both subcommands hot-reload `config.toml` on disk: changes to
+Both subcommands reload their configuration when a source changes: changes to
 `[global.job_queue]`, `[repository.*]`, `[blob_store.*]`, or
 `[metadata_store.*]` take effect at the next iteration; in-flight jobs always
 finish on the components they started with.
