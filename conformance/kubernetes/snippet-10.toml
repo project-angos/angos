@@ -1,0 +1,4 @@
+# Found by the configmap-selector source. The password is "first-password".
+[auth.identity.team]
+username = "team"
+password = "$argon2id$v=19$m=19456,t=2,p=1$Bs4U/aWqF+BnOAafizvT6g$MhvUEYb/kKU+mAni8e3JkhUC0L2jxL/9tBY57GuvVMo"
