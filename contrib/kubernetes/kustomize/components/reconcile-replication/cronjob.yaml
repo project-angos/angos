@@ -24,7 +24,6 @@ spec:
       template:
         metadata:
           labels:
-            app: angos
             job: reconcile-replication
         spec:
           restartPolicy: OnFailure

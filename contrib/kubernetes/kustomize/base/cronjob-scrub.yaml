@@ -27,7 +27,6 @@ spec:
       template:
         metadata:
           labels:
-            app: angos
             job: scrub
         spec:
           restartPolicy: OnFailure

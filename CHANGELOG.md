@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - A failed reload keeps the previous configuration, and Angos retries, backing off up to a minute, until a reload succeeds.
+- The pods of the kustomize CronJobs no longer carry `app: angos`, so the `angos` Service stops routing registry traffic to a running scrub, prune or reconcile job.
 - The kustomize deployment reads its ConfigMap and the Secrets it references through the API, with a Role granting read on exactly those objects; `credentials-secret.yaml` holds plain keys instead of a `secrets.toml` document.
 
 ## 1.13.0

@@ -101,7 +101,7 @@ tls_secret angos-e2e-one
 k apply --kustomize "$here" >/dev/null
 k wait --for=condition=complete job/create-bucket --timeout=180s >/dev/null
 k rollout status deploy/angos --timeout=180s >/dev/null
-pod=$(k get pods --selector 'app=angos,!job-name' -o jsonpath='{.items[0].metadata.name}')
+pod=$(k get pods --selector app=angos -o jsonpath='{.items[0].metadata.name}')
 restarts=$(k get pod "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')
 k port-forward "pod/$pod" "$port:8000" >"$work/port-forward.log" 2>&1 &
 forward=$!
