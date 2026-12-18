@@ -149,12 +149,17 @@ jobs:
           retention-days: 1
 
   conformance:
-    name: Conformance & E2E (${{ matrix.variant }})
+    name: Conformance & E2E (${{ matrix.variant }}, ${{ matrix.part }})
     runs-on: ubuntu-latest
     needs: [build-conformance, build-conformance-image]
     strategy:
       fail-fast: false
       matrix:
+        variant: [fs-inherit, fs-split, s3-variable-parts, s3-uniform-parts]
+        # load: the OCI conformance suite, then the zot benchmark under a
+        # concurrent scrub. gates: the scrub gates on a fresh store, then the
+        # e2e scenarios. Each part runs in its own job.
+        part: [load, gates]
         include:
           - variant: fs-inherit
             description: filesystem backend, metadata store inherited (single store)
@@ -298,6 +303,7 @@ jobs:
           fi
 
       - name: Run conformance test (${{ matrix.description }})
+        if: matrix.part == 'load'
         env:
           OCI_RESULTS_DIR: results
         run: |
@@ -305,7 +311,7 @@ jobs:
           ./oci-conformance
 
       - name: Upload conformance results (${{ matrix.description }})
-        if: always()
+        if: always() && matrix.part == 'load'
         uses: actions/upload-artifact@v7
         with:
           name: conformance-results-${{ matrix.variant }}
@@ -314,6 +320,7 @@ jobs:
           retention-days: 7
 
       - name: Run zot benchmark with scrub under live load (${{ matrix.description }})
+        if: matrix.part == 'load'
         run: |
           zb_workdir="$(mktemp -d "${RUNNER_TEMP}/zb-conformance-${{ matrix.variant }}.XXXXXX")"
           ./zb --working-dir "$zb_workdir" -c 10 -r conformance -n 100 http://localhost:8000 &
@@ -323,9 +330,7 @@ jobs:
           # Scrub races the live benchmark traffic: the grace-gated
           # classify-then-recheck discipline must never reclaim or repair
           # in-flight state, so even under load the walk must report all
-          # zeros. Run as the store's owning uid on fs (see the backend step)
-          # so this run's writes stay readable by the later host-side gate
-          # binary.
+          # zeros. Run as the store's owning uid on fs (see the backend step).
           docker_user=""
           if [[ "${{ matrix.s3 }}" != "true" ]]; then docker_user="--user $(id -u):$(id -g)"; fi
           docker run --rm $docker_user \
@@ -341,31 +346,17 @@ jobs:
 
           wait "$zb_pid"
 
-          # Deletes defer reclamation to scrub behind the grace period, so the
-          # benchmark's deleted repositories leave collectible residue that
-          # ages into scope at an arbitrary point of the gate sequence. The
-          # gates need deterministic runs: give them a config with the grace
-          # at zero (safe: no live traffic once zb exits) and drain the
-          # residue now so the healthy gate starts from a settled store.
+      - name: Scrub gates (${{ matrix.description }})
+        if: matrix.part == 'gates'
+        run: |
+          # The gates expect scrub to act at once on what they seed: give them
+          # a config with the grace at zero.
           if grep -q '^\[global\]$' "conformance/${{ matrix.config }}"; then
             sed '/^\[global\]$/a gc_grace_secs = 0' "conformance/${{ matrix.config }}" > conformance/gates-config.toml
           else
             { cat "conformance/${{ matrix.config }}"; printf '\n[global]\ngc_grace_secs = 0\n'; } > conformance/gates-config.toml
           fi
-          for i in 1 2 3 4 5; do
-            docker run --rm $docker_user \
-              -e RUST_LOG=info \
-              -v "$PWD/conformance/gates-config.toml:/config.toml" \
-              -v "$PWD/conformance:/conformance" \
-              --network host \
-              ${CONFORMANCE_IMAGE_NAME} \
-              scrub 2>&1 | tee drain-residue.log
-            grep -qE "scrub complete: walked [0-9]+ key\(s\): 0 repair\(s\), 0 quarantined, 0 corrupt deleted, 0 failure\(s\)" drain-residue.log && break
-            [ "$i" -eq 5 ] && { echo "benchmark residue did not drain in 5 runs"; exit 1; }
-          done
 
-      - name: Scrub gates (${{ matrix.description }})
-        run: |
           export GATE_ANGOS_DOCKER_IMAGE=${CONFORMANCE_IMAGE_NAME}
           export GATE_CONFIG="$PWD/conformance/gates-config.toml"
           if [[ "${{ matrix.s3 }}" == "true" ]]; then
@@ -381,8 +372,7 @@ jobs:
           export STATE_DIR="$RUNNER_TEMP/gate-state-${{ matrix.variant }}"
           mkdir -p "$STATE_DIR"
 
-          # Push synthetic images so the store clears the gate floors
-          # independently of how many manifests the conformance suite left.
+          # Push synthetic images so the fresh store clears the gate floors.
           ./scrub-gates populate
           ./scrub-gates healthy
           ./scrub-gates corruption
@@ -392,7 +382,7 @@ jobs:
           docker rm -f conformance-${{ matrix.variant }}-backend
 
       - name: Upload scrub gate state (${{ matrix.description }})
-        if: failure()
+        if: failure() && matrix.part == 'gates'
         uses: actions/upload-artifact@v7
         with:
           name: scrub-gate-state-${{ matrix.variant }}
@@ -400,6 +390,7 @@ jobs:
           retention-days: 7
 
       - name: E2E - push and pull a Hub image
+        if: matrix.part == 'gates'
         run: |
           # The image runs as UID 65534 and the fs variants' relative root
           # resolves under /, so each instance gets a writable tmpfs there.
@@ -427,7 +418,7 @@ jobs:
           docker rm -f angos-push
 
       - name: E2E - push/pull with split blob+metadata stores
-        if: env.SPLIT_BACKEND == 'true'
+        if: matrix.part == 'gates' && env.SPLIT_BACKEND == 'true'
         run: |
           # Regression for cross-store isolation: the blob and metadata stores
           # live on different backends (distinct bucket / on-disk root). A
@@ -516,6 +507,7 @@ jobs:
           docker rm -f angos-push-split
 
       - name: E2E - pull through the cache from Docker Hub
+        if: matrix.part == 'gates'
         run: |
           docker run -d --network host --name angos-cache --tmpfs /conformance \
             -v "/tmp/e2e-cache.toml:/config.toml" \
@@ -540,9 +532,11 @@ jobs:
           docker rm -f angos-cache
 
       - name: Install oras
+        if: matrix.part == 'gates'
         uses: oras-project/setup-oras@v2
 
       - name: E2E - scan a push through the scan queue and ${{ matrix.scanner }} mounted from its image
+        if: matrix.part == 'gates'
         run: |
           docker run -d --network host --name angos-scan --tmpfs /conformance \
             -v "/tmp/backend.toml:/backend.toml" \
@@ -613,6 +607,7 @@ jobs:
           docker rm -f angos-scan angos-scanner
 
       - name: E2E - replicate a push from instance A to instance B
+        if: matrix.part == 'gates'
         run: |
           docker run -d --network host --name angos-repl-b --tmpfs /conformance \
             -v "/tmp/e2e-replication-b.toml:/config.toml" \
