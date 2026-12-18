@@ -24,7 +24,7 @@ jobs:
     - name: Check formatting
       run: cargo fmt -- --check
     - name: Check clippy
-      run: cargo clippy -- -D warnings
+      run: cargo clippy --workspace --all-targets -- -D warnings
   ui-test:
     runs-on: ubuntu-latest
     steps:
