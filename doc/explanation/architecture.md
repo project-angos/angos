@@ -37,7 +37,7 @@ sequenceDiagram
 
 Built on Hyper for high-performance async I/O:
 - HTTP/1.1 with connection pooling
-- Optional TLS with automatic certificate reloading
+- Optional TLS, reloading its certificate without a restart
 - Configurable timeouts and concurrency limits
 
 ### Router
@@ -214,10 +214,11 @@ All content is addressed by digest (SHA-256 or SHA-512):
 
 ### Hot Reloading
 
-Configuration file is watched for changes:
+The configuration reloads when a file, ConfigMap or Secret it comes from
+changes, and on `SIGHUP`:
 - Most settings reload without restart
-- TLS certificates reload automatically
-- Invalid configurations are rejected
+- A TLS certificate reloads with its file or Secret
+- An invalid configuration fails the reload; the previous one stays in effect
 
 ### Immutable Settings
 

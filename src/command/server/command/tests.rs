@@ -11,6 +11,7 @@ use crate::command::server::server_context::tests::create_test_event;
 use crate::command::server::{Command, ServerContext};
 use crate::configuration::Configuration;
 use crate::metrics_provider::initialize_metrics;
+use crate::test_fixtures::configuration::parse_config;
 
 // These tests build real filesystem stores, so the returned `TempDir` values
 // must be kept alive for as long as the config is used. `extra` is appended
@@ -41,18 +42,7 @@ fn tempdir_config(extra: &str) -> (Configuration, TempDir, TempDir) {
         blobs = blobs.path().display(),
         meta = meta.path().display(),
     );
-    (Configuration::load_from_str(&toml).unwrap(), blobs, meta)
-}
-
-#[tokio::test]
-async fn test_command_notify_tls_config_change_with_insecure_listener() {
-    let (config, _blobs, _meta) = tempdir_config("");
-    let command = Command::new(&config).await.unwrap();
-
-    let (tls_config, _temp_files) = build_config(false);
-    let result = command.notify_tls_config_change(&tls_config);
-
-    assert!(result.is_ok());
+    (parse_config(&toml).unwrap(), blobs, meta)
 }
 
 fn create_config_with_webhook(url: &str) -> (Configuration, TempDir, TempDir) {
@@ -171,15 +161,15 @@ fn create_tls_config() -> (
     TempDir,
     (NamedTempFile, NamedTempFile, NamedTempFile),
 ) {
-    let (tls_config, temp_files) = build_config(false);
+    let (_, temp_files) = build_config(false);
     let (config, blobs, meta) = tempdir_config(&format!(
         r#"
         [server.tls]
         server_certificate_bundle = "{cert}"
         server_private_key = "{key}"
     "#,
-        cert = tls_config.server_certificate_bundle.display(),
-        key = tls_config.server_private_key.display(),
+        cert = temp_files.0.path().display(),
+        key = temp_files.1.path().display(),
     ));
 
     (config, blobs, meta, temp_files)

@@ -5,6 +5,7 @@ members = [
     "crates/docker-extension-service",
     "crates/cache",
     "crates/inflate",
+    "crates/kubernetes-client",
     "crates/conformance-gates",
     "crates/mtls-client",
     "crates/oci",
@@ -27,6 +28,7 @@ angos-docker-extension-service = { path = "crates/docker-extension-service" }
 angos-extension-service = { path = "crates/angos-extension-service" }
 angos-cache = { path = "crates/cache" }
 angos-inflate = { path = "crates/inflate" }
+angos-kubernetes-client = { path = "crates/kubernetes-client" }
 angos-mtls-client = { path = "crates/mtls-client" }
 angos-oci = { path = "crates/oci" }
 serde_html_form = "0.4.1"
@@ -83,6 +85,7 @@ lto = "fat"
 angos-backoff = { workspace = true }
 angos-cache = { workspace = true }
 angos-inflate = { workspace = true }
+angos-kubernetes-client = { workspace = true }
 angos-mtls-client = { workspace = true }
 angos-oci = { workspace = true }
 angos-oci-client = { workspace = true }

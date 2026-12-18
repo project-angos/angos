@@ -1,0 +1,122 @@
+# The shipped tls overlay, made runnable on kind: the image under test, an
+# in-cluster rustfs for storage, test credentials, and the extra sources the
+# reload scenarios of run.sh edit. run.sh creates the TLS Secret.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: angos-e2e
+
+resources:
+  - ../../contrib/kubernetes/kustomize/overlays/tls
+  - rustfs.yaml
+
+images:
+  - name: ghcr.io/project-angos/angos
+    newName: localhost/angos
+    newTag: e2e
+
+configMapGenerator:
+  - name: angos-config
+    behavior: merge
+    files:
+      - storage.toml
+    options:
+      disableNameSuffixHash: true
+  - name: angos-scenario
+    files:
+      - scenario.toml
+    options:
+      disableNameSuffixHash: true
+  - name: angos-file-config
+    files:
+      - file.toml
+    options:
+      disableNameSuffixHash: true
+  - name: angos-snippet-10
+    files:
+      - snippet-10.toml
+    options:
+      disableNameSuffixHash: true
+      labels:
+        angos.dev/e2e: snippet
+
+patches:
+  - target:
+      kind: Deployment
+      name: angos
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value:
+          - -c
+          - configmap:angos-config/config.toml
+          - -c
+          - configmap:angos-config/tls.toml
+          - -c
+          - configmap:angos-config/storage.toml
+          - -c
+          - configmap:angos-scenario/scenario.toml
+          - -c
+          - configmap-selector:angos.dev/e2e=snippet
+          - -c
+          - /file-config/file.toml
+          - server
+      - op: add
+        path: /spec/template/spec/volumes
+        value:
+          - name: file-config
+            configMap:
+              name: angos-file-config
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts
+        value:
+          - name: file-config
+            mountPath: /file-config
+            readOnly: true
+  - target:
+      kind: CronJob
+      name: angos-scrub
+    patch: |-
+      - op: replace
+        path: /spec/jobTemplate/spec/template/spec/containers/0/args
+        value:
+          - -c
+          - configmap:angos-config/config.toml
+          - -c
+          - configmap:angos-config/storage.toml
+          - scrub
+      - op: add
+        path: /spec/suspend
+        value: true
+  - target:
+      kind: CronJob
+      name: angos-prune
+    patch: |-
+      - op: add
+        path: /spec/suspend
+        value: true
+  # The selector source lists every ConfigMap of the namespace.
+  - target:
+      kind: Role
+      name: angos-config
+    patch: |-
+      - op: add
+        path: /rules/-
+        value:
+          apiGroups: [""]
+          resources: [configmaps]
+          verbs: [list, watch]
+  # The admin password is "first-password".
+  - target:
+      kind: Secret
+      name: angos-credentials
+    patch: |-
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: angos-credentials
+      stringData:
+        s3-access-key-id: root
+        s3-secret-key: roottoor
+        token-signing-key: LaRmXrFT02qRNU83M+iQzWhbM1gj+/HzOMi4ngmNNP4=
+        admin-password-hash: $argon2id$v=19$m=19456,t=2,p=1$Bs4U/aWqF+BnOAafizvT6g$MhvUEYb/kKU+mAni8e3JkhUC0L2jxL/9tBY57GuvVMo

@@ -286,7 +286,7 @@ event_webhooks = ["audit"]
 
 ## Hot Reloading
 
-Event webhook configuration supports hot reloading. Changes to webhook definitions take effect without restarting the server:
+Event webhook configuration reloads without a restart (see [Reloading](../reference/configuration.md#reloading)). Changes to webhook definitions take effect at the next reload:
 
 - Adding new webhooks
 - Removing webhooks

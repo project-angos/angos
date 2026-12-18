@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Result as IoResult;
+use std::path::PathBuf;
 
 use reqwest::{Certificate, Client, ClientBuilder, Identity};
 use rustls::RootCertStore;
@@ -9,29 +11,62 @@ use tracing::warn;
 
 use angos_secret::Secret;
 
+/// PEM material given in place when the value starts with a PEM header, and
+/// otherwise the path of the file holding it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(from = "String")]
+pub enum Pem {
+    Inline(Secret<String>),
+    File(PathBuf),
+}
+
+impl Pem {
+    /// The PEM bytes, read from disk for [`Pem::File`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the file.
+    pub fn read(&self) -> IoResult<Cow<'_, [u8]>> {
+        match self {
+            Self::Inline(pem) => Ok(Cow::Borrowed(pem.expose().as_bytes())),
+            Self::File(path) => fs::read(path).map(Cow::Owned),
+        }
+    }
+}
+
+impl From<String> for Pem {
+    fn from(value: String) -> Self {
+        if value.trim_start().starts_with("-----BEGIN ") {
+            Self::Inline(Secret::new(value))
+        } else {
+            Self::File(PathBuf::from(value))
+        }
+    }
+}
+
 /// The TLS settings of an outbound client, flattened into its config section:
 /// a CA bundle trusted for the server, and the identity presented for mTLS.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Hash)]
 #[serde(try_from = "ClientTlsFields")]
 pub struct ClientTls {
-    pub server_ca_bundle: Option<PathBuf>,
+    pub server_ca_bundle: Option<Pem>,
     pub identity: Option<MtlsIdentity>,
 }
 
 /// A client certificate with its private key, never one without the other.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MtlsIdentity {
-    pub certificate: PathBuf,
-    pub private_key: PathBuf,
+    pub certificate: Pem,
+    pub private_key: Pem,
 }
 
 #[derive(Deserialize)]
 struct ClientTlsFields {
-    server_ca_bundle: Option<PathBuf>,
+    server_ca_bundle: Option<Pem>,
     /// `client_certificate` is the registry clients' spelling of the key.
     #[serde(alias = "client_certificate")]
-    client_certificate_bundle: Option<PathBuf>,
-    client_private_key: Option<PathBuf>,
+    client_certificate_bundle: Option<Pem>,
+    client_private_key: Option<Pem>,
 }
 
 impl TryFrom<ClientTlsFields> for ClientTls {
@@ -93,7 +128,7 @@ impl BasicAuth {
 pub fn build_client(builder: ClientBuilder, tls: &ClientTls) -> Result<Client, String> {
     let mut builder = builder
         .use_rustls_tls()
-        .tls_certs_only(trusted_roots(tls.server_ca_bundle.as_deref())?);
+        .tls_certs_only(trusted_roots(tls.server_ca_bundle.as_ref())?);
     if let Some(identity) = &tls.identity {
         builder = builder.identity(load_identity(identity)?);
     }
@@ -111,7 +146,7 @@ pub fn build_client(builder: ClientBuilder, tls: &ClientTls) -> Result<Client, S
 ///
 /// Returns an error when `server_ca_bundle` cannot be read or parsed, or when
 /// no root is left to trust at all.
-pub fn trusted_roots(server_ca_bundle: Option<&Path>) -> Result<Vec<Certificate>, String> {
+pub fn trusted_roots(server_ca_bundle: Option<&Pem>) -> Result<Vec<Certificate>, String> {
     let configured = server_ca_bundle
         .map(load_certificate_bundle)
         .transpose()?
@@ -153,22 +188,27 @@ fn collect_roots(
     Ok(roots)
 }
 
-fn load_certificate_bundle(path: &Path) -> Result<Vec<Certificate>, String> {
-    let certificate_pem =
-        fs::read(path).map_err(|e| format!("Failed to read server CA bundle: {e}"))?;
+fn load_certificate_bundle(bundle: &Pem) -> Result<Vec<Certificate>, String> {
+    let certificate_pem = bundle
+        .read()
+        .map_err(|e| format!("Failed to read server CA bundle: {e}"))?;
     Certificate::from_pem_bundle(&certificate_pem)
         .map_err(|e| format!("Failed to parse server CA bundle: {e}"))
 }
 
 fn load_identity(identity: &MtlsIdentity) -> Result<Identity, String> {
-    let cert_pem = fs::read(&identity.certificate)
+    let cert_pem = identity
+        .certificate
+        .read()
         .map_err(|e| format!("Failed to read client certificate bundle: {e}"))?;
-    let key_pem = fs::read(&identity.private_key)
+    let key_pem = identity
+        .private_key
+        .read()
         .map_err(|e| format!("Failed to read client private key: {e}"))?;
     // The separator is unconditional: a certificate file that does not end in a
     // newline would otherwise run its END marker into the key's BEGIN marker,
     // and the parser skips the key.
-    Identity::from_pem(&[cert_pem.as_slice(), b"\n", key_pem.as_slice()].concat())
+    Identity::from_pem(&[cert_pem.as_ref(), b"\n", key_pem.as_ref()].concat())
         .map_err(|e| format!("Failed to create identity from PEM: {e}"))
 }
 
@@ -187,7 +227,7 @@ mod tests {
     use angos_secret::Secret;
 
     use super::{
-        BasicAuth, ClientTls, ClientTlsFields, MtlsIdentity, build_client, collect_roots,
+        BasicAuth, ClientTls, ClientTlsFields, MtlsIdentity, Pem, build_client, collect_roots,
         load_certificate_bundle, load_identity,
     };
 
@@ -244,7 +284,7 @@ mod tests {
         let file_path = tmp_dir.path().join("test.txt");
         fs::write(&file_path, content).unwrap();
 
-        let invalid_certificates = load_certificate_bundle(&file_path);
+        let invalid_certificates = load_certificate_bundle(&Pem::File(file_path));
         assert!(invalid_certificates.is_err());
     }
 
@@ -259,7 +299,7 @@ mod tests {
         let client = build_client(
             Client::builder(),
             &ClientTls {
-                server_ca_bundle: Some(file_path),
+                server_ca_bundle: Some(Pem::File(file_path)),
                 identity: None,
             },
         );
@@ -328,8 +368,8 @@ mod tests {
         fs::write(&key_file_path, &FIXTURES.client_key).unwrap();
 
         let identity = MtlsIdentity {
-            certificate: cert_file_path,
-            private_key: key_file_path.clone(),
+            certificate: Pem::File(cert_file_path),
+            private_key: Pem::File(key_file_path.clone()),
         };
         let loaded = load_identity(&identity);
         assert!(
@@ -341,6 +381,20 @@ mod tests {
         assert!(load_identity(&identity).is_err());
     }
 
+    /// A value holding PEM is the material itself, so a certificate resolved
+    /// from a secret reference needs no file; anything else names a file.
+    #[test]
+    fn pem_is_inline_only_when_it_starts_with_a_pem_header() {
+        let identity = MtlsIdentity {
+            certificate: Pem::from(FIXTURES.client_cert.clone()),
+            private_key: Pem::from(format!("\n{}", FIXTURES.client_key)),
+        };
+        assert!(load_identity(&identity).is_ok());
+
+        let path = Pem::from("/etc/angos/BEGIN.pem".to_string());
+        assert_eq!(path, Pem::File("/etc/angos/BEGIN.pem".into()));
+    }
+
     /// A certificate without its key, or a key without its certificate, would
     /// otherwise connect without a client identity and fail later as an
     /// unauthorized client.
@@ -348,7 +402,7 @@ mod tests {
     fn a_half_identity_is_refused() {
         let half = ClientTls::try_from(ClientTlsFields {
             server_ca_bundle: None,
-            client_certificate_bundle: Some("cert.pem".into()),
+            client_certificate_bundle: Some(Pem::File("cert.pem".into())),
             client_private_key: None,
         });
         assert!(half.is_err());

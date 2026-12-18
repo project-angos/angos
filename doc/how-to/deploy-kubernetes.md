@@ -32,8 +32,8 @@ cd angos
 Set the S3 bucket, the public URL and the repositories in
 `contrib/kubernetes/kustomize/base/config.toml`, and the S3 keys, a token
 signing key and an identity in `base/credentials-secret.yaml`; the README
-beside them lists every value. The configuration is split that way so a secret
-rotates without a restart, as described below.
+beside them lists every value. `config.toml` references each secret by key, so
+a rotated one applies without a restart, as the steps below show.
 
 ### Step 3: Choose a TLS termination approach
 
@@ -72,9 +72,13 @@ metadata:
   name: registry
 ```
 
-### Step 2: Create Secret with Configuration
+### Step 2: Create the Configuration and Its Credentials
 
-The configuration file contains S3 credentials. Since ConfigMaps are not encrypted at rest, store it as a Kubernetes Secret instead. Consider enabling [encryption at rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/) for Secrets in your cluster.
+Angos reads its configuration through the Kubernetes API and watches it there,
+so an edit to the ConfigMap, or to a Secret it references, applies without a
+restart. The configuration itself holds no secret: it references each
+credential, a key of a Secret, with `{ from_secret = "NAME", key = "KEY" }`. See
+[Value References](../reference/configuration.md#value-references).
 
 ```toml
 # config.toml
@@ -86,15 +90,15 @@ port = 8000
 bucket = "my-registry-bucket"
 endpoint = "https://s3.amazonaws.com"
 region = "us-east-1"
-access_key_id = "YOUR_ACCESS_KEY"
-secret_key = "YOUR_SECRET_KEY"
+access_key_id = { from_secret = "registry-credentials", key = "s3-access-key-id" }
+secret_key = { from_secret = "registry-credentials", key = "s3-secret-key" }
 
 [metadata_store.s3]
 bucket = "my-registry-bucket"
 endpoint = "https://s3.amazonaws.com"
 region = "us-east-1"
-access_key_id = "YOUR_ACCESS_KEY"
-secret_key = "YOUR_SECRET_KEY"
+access_key_id = { from_secret = "registry-credentials", key = "s3-access-key-id" }
+secret_key = { from_secret = "registry-credentials", key = "s3-secret-key" }
 
 [ui]
 enabled = true
@@ -102,17 +106,22 @@ name = "My Registry"
 ```
 
 ```bash
-kubectl create secret generic registry-config \
+kubectl create configmap registry-config \
   --namespace registry \
   --from-file=config.toml=config.toml
+kubectl create secret generic registry-credentials \
+  --namespace registry \
+  --from-literal=s3-access-key-id=YOUR_ACCESS_KEY \
+  --from-literal=s3-secret-key=YOUR_SECRET_KEY
 ```
 
-#### Keeping credentials in their own Secret
+Angos uses a value verbatim, so create a Secret with `--from-literal`, or from
+files without a trailing newline.
 
-`-c` is repeatable and later files win, so credentials can live in a second
-Secret managed by External Secrets Operator, Vault or sealed-secrets while the
-Secret above holds no sensitive values. Drop `access_key_id` and `secret_key`
-from `config.toml` and render them into a fragment instead:
+#### Credentials from External Secrets Operator, Vault or sealed-secrets
+
+Whatever writes the Secret only has to write plain keys; Angos picks up a
+rotated value within a second:
 
 ```yaml
 apiVersion: external-secrets.io/v1
@@ -126,49 +135,79 @@ spec:
     kind: SecretStore
   target:
     name: registry-credentials
-    template:
-      data:
-        secrets.toml: |
-          [blob_store.s3]
-          access_key_id = "{{ .accessKeyId }}"
-          secret_key = "{{ .secretKey }}"
-
-          [metadata_store.s3]
-          access_key_id = "{{ .accessKeyId }}"
-          secret_key = "{{ .secretKey }}"
   data:
-    - secretKey: accessKeyId
+    - secretKey: s3-access-key-id
       remoteRef: { key: registry/s3, property: access_key_id }
-    - secretKey: secretKey
+    - secretKey: s3-secret-key
       remoteRef: { key: registry/s3, property: secret_key }
 ```
 
-Mount both Secrets as directories and pass each file. Never use `subPath`: a
-`subPath` mount is not updated when the Secret changes, which defeats the config
-watcher and turns credential rotation into a rolling restart.
+#### Configuration Snippets by Label
+
+`-c` is repeatable, and a `configmap-selector:` source merges every ConfigMap
+carrying a label, in name order, so a team can own a snippet such as its
+`[repository]` sections:
 
 ```yaml
-args: ["-c", "/config/config.toml", "-c", "/secrets/secrets.toml", "server"]
-volumeMounts:
-  - name: config
-    mountPath: /config
-    readOnly: true
-  - name: credentials
-    mountPath: /secrets
-    readOnly: true
-volumes:
-  - name: config
-    secret:
-      secretName: registry-config
-  - name: credentials
-    secret:
-      secretName: registry-credentials
+args:
+  - -c
+  - configmap:registry-config/config.toml
+  - -c
+  - configmap-selector:angos.dev/config=registry
+  - server
 ```
 
-Rotating either Secret reloads the merged configuration in place, within the
-kubelet's sync period.
+Discovery needs `list` and `watch` on every ConfigMap of the namespace, and
+whoever may create a labelled ConfigMap there can reconfigure the registry. See
+[Kubernetes Sources](../reference/configuration.md#kubernetes-sources).
 
-### Step 3: Create stateless Deployment
+### Step 3: Grant the Service Account Read Access
+
+The registry reads with its own service account. Grant it `get`, `list` and
+`watch` on the ConfigMap and every Secret it references, by name:
+
+```yaml
+# rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: registry
+  namespace: registry
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: registry-config
+  namespace: registry
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [registry-config]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [registry-credentials]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: registry-config
+  namespace: registry
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: registry-config
+subjects:
+  - kind: ServiceAccount
+    name: registry
+    namespace: registry
+```
+
+If the configuration references a Secret this Role does not list, the load
+fails with a `403` naming it.
+
+### Step 4: Create stateless Deployment
 
 ```yaml
 # deployment.yaml
@@ -187,16 +226,13 @@ spec:
       labels:
         app: registry
     spec:
+      serviceAccountName: registry
       containers:
         - name: registry
           image: ghcr.io/project-angos/angos:latest
-          args: ["-c", "/config/config.toml", "server"]
+          args: ["-c", "configmap:registry-config/config.toml", "server"]
           ports:
             - containerPort: 8000
-          volumeMounts:
-            - name: config
-              mountPath: /config
-              readOnly: true
           livenessProbe:
             httpGet:
               path: /healthz
@@ -216,10 +252,6 @@ spec:
             limits:
               cpu: 1000m
               memory: 512Mi
-      volumes:
-        - name: config
-          secret:
-            secretName: registry-config
 ```
 
 The image runs as UID 65534. The S3 deployment above writes nothing locally,
@@ -232,7 +264,7 @@ writable to that user with a pod-level `securityContext`:
         fsGroup: 65534
 ```
 
-### Step 4: Create Service
+### Step 5: Create Service
 
 ```yaml
 # service.yaml
@@ -249,7 +281,7 @@ spec:
       targetPort: 8000
 ```
 
-### Step 5: Create Ingress
+### Step 6: Create Ingress
 
 ```yaml
 # ingress.yaml
@@ -279,13 +311,18 @@ spec:
                   number: 8000
 ```
 
-### Step 6: Apply Manifests
+### Step 7: Apply Manifests
 
 ```bash
 kubectl apply -f namespace.yaml
-kubectl create secret generic registry-config \
+kubectl create configmap registry-config \
   --namespace registry \
   --from-file=config.toml=config.toml
+kubectl create secret generic registry-credentials \
+  --namespace registry \
+  --from-literal=s3-access-key-id=YOUR_ACCESS_KEY \
+  --from-literal=s3-secret-key=YOUR_SECRET_KEY
+kubectl apply -f rbac.yaml
 kubectl apply -f deployment.yaml
 kubectl apply -f service.yaml
 kubectl apply -f ingress.yaml
@@ -348,9 +385,9 @@ key_prefix = "angos"
 
 ## Scheduled Storage Maintenance (CronJob)
 
-Run periodic maintenance to verify storage integrity. For retention enforcement, add a second CronJob with `args: ["-c", "/config/config.toml", "prune"]`; see [Configure Retention Policies](configure-retention-policies.md). The kustomize base ships both, prune at :15 and scrub at :45, so the scrub reclaims what the prune just unreferenced. The `reconcile-replication`, `reconcile-scan` and `reconcile-index` components add a daily run of each `reconcile` pass, to include once the configuration they act on exists; see the [kustomize README](https://github.com/project-angos/angos/tree/main/contrib/kubernetes/kustomize).
+Run periodic maintenance to verify storage integrity. For retention enforcement, add a second CronJob with `args: ["-c", "configmap:registry-config/config.toml", "prune"]`; see [Configure Retention Policies](configure-retention-policies.md). The kustomize base ships both, prune at :15 and scrub at :45, so the scrub reclaims what the prune just unreferenced. The `reconcile-replication`, `reconcile-scan` and `reconcile-index` components add a daily run of each `reconcile` pass, to include once the configuration they act on exists; see the [kustomize README](https://github.com/project-angos/angos/tree/main/contrib/kubernetes/kustomize).
 
-**Important:** With S3 storage, the scrub job only needs the config volume, no data storage volume is required.
+**Important:** With S3 storage, the scrub job needs no volume at all: it reads the configuration through the API with the registry's service account.
 
 ```yaml
 apiVersion: batch/v1
@@ -364,18 +401,11 @@ spec:
     spec:
       template:
         spec:
+          serviceAccountName: registry
           containers:
             - name: scrub
               image: ghcr.io/project-angos/angos:latest
-              args: ["-c", "/config/config.toml", "scrub"]
-              volumeMounts:
-                - name: config
-                  mountPath: /config
-                  readOnly: true
-          volumes:
-            - name: config
-              secret:
-                secretName: registry-config
+              args: ["-c", "configmap:registry-config/config.toml", "scrub"]
           restartPolicy: OnFailure
 ```
 
@@ -434,7 +464,8 @@ Store `config.toml` and TLS certificates in version control or a separate secure
 
 ```bash
 # Backup current config and secrets
-kubectl get secret -n registry registry-config -o yaml > config-backup.yaml
+kubectl get configmap -n registry registry-config -o yaml > config-backup.yaml
+kubectl get secret -n registry registry-credentials -o yaml > credentials-backup.yaml
 kubectl get secret -n registry registry-tls -o yaml > tls-backup.yaml
 ```
 

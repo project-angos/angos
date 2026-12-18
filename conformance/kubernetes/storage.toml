@@ -1,0 +1,13 @@
+# The in-cluster rustfs of rustfs.yaml, in place of the S3 service
+# base/config.toml names.
+[global]
+# run.sh pulls from outside the cluster, where presigned rustfs URLs do not resolve.
+enable_blob_redirect = false
+
+[blob_store.s3]
+endpoint = "http://rustfs:9000"
+bucket = "angos-e2e"
+
+[metadata_store.s3]
+endpoint = "http://rustfs:9000"
+bucket = "angos-e2e"

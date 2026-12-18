@@ -170,6 +170,7 @@ mod tests {
     use crate::command::maintenance::action::LOST_AND_FOUND_PREFIX;
     use crate::registry::keys::GC_ROOT;
     use crate::registry::test_utils::seed_manifest;
+    use crate::test_fixtures::configuration::parse_config;
 
     fn scrub_config(root: &str) -> Configuration {
         let toml = format!(
@@ -195,7 +196,7 @@ mod tests {
             [repository."test-repo"]
             "#
         );
-        Configuration::load_from_str(&toml).unwrap()
+        parse_config(&toml).unwrap()
     }
 
     fn options(dry_run: bool, concurrency: usize) -> Options {

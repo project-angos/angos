@@ -265,15 +265,12 @@ fn manifest_blob_digests(body: &[u8]) -> GateResult<Vec<String>> {
 }
 
 fn string_array(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    value.as_array().map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()
+    })
 }
 
 fn header_value(response: &Response, name: &str) -> String {

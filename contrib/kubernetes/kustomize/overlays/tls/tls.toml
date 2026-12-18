@@ -1,5 +1,6 @@
-# Merged into the angos-config ConfigMap by this overlay and passed as a third
-# `-c` file, so config.toml stays the same across overlays.
+# Merged into the angos-config ConfigMap by this overlay and passed as a second
+# `-c` source, so config.toml stays the same across overlays. A renewed
+# certificate reloads in place.
 [server.tls]
-server_certificate_bundle = "/tls/tls.crt"
-server_private_key = "/tls/tls.key"
+server_certificate_bundle = { from_secret = "server-tls-certificate", key = "tls.crt" }
+server_private_key = { from_secret = "server-tls-certificate", key = "tls.key" }

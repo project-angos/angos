@@ -18,8 +18,7 @@ use crate::cache_fill::CacheFillJobHandler;
 use crate::command::bootstrap;
 use crate::command::bootstrap::{Error, StoreContext};
 use crate::configuration::Configuration;
-use crate::configuration::listeners::ServerTlsConfig;
-use crate::configuration::watcher::ConfigNotifier;
+use crate::configuration::reloader::ConfigNotifier;
 use crate::jobs::Queue;
 use crate::jobs::runner::execute_one;
 use crate::jobs::store::{
@@ -220,10 +219,6 @@ impl ConfigNotifier for Command {
             }
         }
         true
-    }
-
-    fn notify_tls_config_change(&self, _tls: &ServerTlsConfig) {
-        // The worker has no TLS listener.
     }
 }
 

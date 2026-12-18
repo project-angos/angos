@@ -1,3 +1,5 @@
+use angos_kubernetes_client::Error as KubernetesError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("initialization error: {0}")]
@@ -6,11 +8,6 @@ pub enum Error {
     InvalidFormat(String),
     #[error("unable to read configuration: {0}")]
     NotReadable(String),
-}
-
-// Hand-written rather than `#[from]` to keep the "Watcher error: " prefix.
-impl From<notify::Error> for Error {
-    fn from(err: notify::Error) -> Self {
-        Error::NotReadable(format!("Watcher error: {err}"))
-    }
+    #[error("unable to read configuration from Kubernetes: {0}")]
+    Kubernetes(#[from] KubernetesError),
 }

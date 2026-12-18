@@ -36,9 +36,10 @@ ttl_secs = 3600
 secret_key = "..."   # openssl rand -base64 32
 ```
 
-Keep `secret_key` in a second `-c` file so rotating it never touches the file
-your deployment tooling renders. Both files are watched, so the rotation applies
-without a restart.
+Keep `secret_key` out of the file your deployment tooling renders: on
+Kubernetes, reference it with `secret_key = { from_secret = "angos-credentials",
+key = "token-signing-key" }`, and a rotation of that Secret applies without a
+restart. See [Value References](../reference/configuration.md#value-references).
 
 ## How a Client Authenticates
 

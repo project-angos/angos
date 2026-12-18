@@ -1,0 +1,67 @@
+# S3 storage for the registry under test, and the bucket it uses.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustfs
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rustfs
+  template:
+    metadata:
+      labels:
+        app: rustfs
+    spec:
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs:1.0.3
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              value: root
+            - name: RUSTFS_SECRET_KEY
+              value: roottoor
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 9000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustfs
+spec:
+  selector:
+    app: rustfs
+  ports:
+    - port: 9000
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-bucket
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: curl
+          image: curlimages/curl:8.24.0
+          args:
+            - --fail
+            - --silent
+            - --show-error
+            - --retry
+            - "60"
+            - --retry-connrefused
+            - --retry-delay
+            - "1"
+            - --aws-sigv4
+            - aws:amz:us-east-1:s3
+            - --user
+            - root:roottoor
+            - --request
+            - PUT
+            - http://rustfs:9000/angos-e2e

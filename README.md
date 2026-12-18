@@ -29,7 +29,7 @@ that holds your images, a directory or an S3 bucket.
 - **Servers are disposable**: start another instance on the same storage and it serves everything the last one did.
 - **Scale by adding replicas**: replicas share the same bucket, with nothing to coordinate them.
 - **Maintenance while it serves**: garbage collection, scrub and prune run beside the live registry.
-- **Changes without restarts**: the configuration and TLS certificates reload when their files change.
+- **Changes without restarts**: the configuration, its secrets and TLS certificates reload when their files, or the Kubernetes ConfigMaps and Secrets they come from, change.
 
 ## Features
 

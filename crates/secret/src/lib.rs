@@ -4,7 +4,7 @@ use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A sensitive value, zeroed from memory on drop and redacted from `Debug` output.
-#[derive(Clone, Default, Deserialize, PartialEq, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, Hash, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct Secret<T: Zeroize>(T);
 

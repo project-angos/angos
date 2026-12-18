@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
-use std::path::PathBuf;
 
+use angos_mtls_client::Pem;
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -45,17 +45,17 @@ pub enum ClientAuth {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(try_from = "ServerTlsConfigFields")]
 pub struct ServerTlsConfig {
-    pub server_certificate_bundle: PathBuf,
-    pub server_private_key: PathBuf,
-    pub client_ca_bundle: Option<PathBuf>,
+    pub server_certificate_bundle: Pem,
+    pub server_private_key: Pem,
+    pub client_ca_bundle: Option<Pem>,
     pub client_auth: ClientAuth,
 }
 
 #[derive(Deserialize)]
 struct ServerTlsConfigFields {
-    server_certificate_bundle: PathBuf,
-    server_private_key: PathBuf,
-    client_ca_bundle: Option<PathBuf>,
+    server_certificate_bundle: Pem,
+    server_private_key: Pem,
+    client_ca_bundle: Option<Pem>,
     #[serde(default)]
     client_auth: ClientAuth,
 }

@@ -45,7 +45,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.mode, ReplicationMode::EventReconcile);
-        assert!(config.namespace_filter.is_empty());
+        assert_eq!(config.namespace_filter, []);
         assert_eq!(config.max_concurrent_pushes, None);
         assert!(!config.prune);
     }

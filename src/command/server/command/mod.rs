@@ -15,8 +15,7 @@ use crate::command::server::command::setup::{BuiltRegistry, InProcessLoops};
 use crate::command::server::error::Error;
 use crate::command::server::listeners::insecure::InsecureListener;
 use crate::command::server::listeners::tls::TlsListener;
-use crate::configuration::listeners::ServerTlsConfig;
-use crate::configuration::watcher::ConfigNotifier;
+use crate::configuration::reloader::ConfigNotifier;
 use crate::configuration::{Configuration, ServerConfig};
 use crate::jobs::Queue;
 use crate::jobs::store::{QueueDepthRefresh, queue_depth_refresh_loop};
@@ -168,14 +167,6 @@ impl Command {
         Ok(())
     }
 
-    pub fn notify_tls_config_change(&self, server_config: &ServerTlsConfig) -> Result<(), Error> {
-        if let ServiceListener::Secure(listener) = &self.listener {
-            listener.notify_tls_config_change(server_config)?;
-        }
-
-        Ok(())
-    }
-
     pub async fn shutdown_with_timeout(&self, grace: Duration) {
         // Stops accepting first, so the in-flight exchanges drain against a
         // server nothing new is arriving at.
@@ -210,12 +201,6 @@ impl ConfigNotifier for Command {
                 error!("Failed to apply configuration: {e}");
                 false
             }
-        }
-    }
-
-    fn notify_tls_config_change(&self, tls: &ServerTlsConfig) {
-        if let Err(e) = self.notify_tls_config_change(tls) {
-            error!("Failed to reload TLS configuration: {e}");
         }
     }
 }

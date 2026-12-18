@@ -3,13 +3,18 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use angos_cache::Config as CacheConfig;
+use angos_kubernetes_client::Connection;
+use angos_mtls_client::Pem;
 use tempfile::NamedTempFile;
 
 use crate::configuration::listeners::ClientAuth;
-use crate::configuration::{Configuration, Error, ServerConfig};
+use crate::configuration::loader::Loader;
+use crate::configuration::source::Source;
+use crate::configuration::{Error, ServerConfig};
 use crate::policy::AccessMode;
 use crate::registry::blob_store::{BlobStoreConfig, FsBackendConfig};
 use crate::replication::ReplicationMode;
+use crate::test_fixtures::configuration::parse_config;
 
 #[test]
 fn test_load_minimal_config() {
@@ -21,7 +26,7 @@ fn test_load_minimal_config() {
     root_dir = "/var/lib/registry"
     "#;
 
-    let config = Configuration::load_from_str(config).unwrap();
+    let config = parse_config(config).unwrap();
 
     assert_eq!(
         config.global.max_concurrent_requests,
@@ -57,7 +62,7 @@ fn test_load_minimal_config() {
 /// write blobs to a container's ephemeral layer and lose them on restart.
 #[test]
 fn a_configuration_without_a_blob_store_is_refused() {
-    let error = Configuration::load_from_str(
+    let error = parse_config(
         r#"
     [server]
     bind_address = "0.0.0.0"
@@ -73,7 +78,7 @@ fn a_configuration_without_a_blob_store_is_refused() {
 
 #[test]
 fn an_empty_blob_store_root_is_refused() {
-    let error = Configuration::load_from_str(
+    let error = parse_config(
         r#"
     [server]
     bind_address = "0.0.0.0"
@@ -128,7 +133,7 @@ fn test_repository_config() {
     rules = ["image.tag == 'latest'"]
     "#;
 
-    let config = Configuration::load_from_str(config).unwrap();
+    let config = parse_config(config).unwrap();
     assert_eq!(config.repository.len(), 1);
     let repo = &config.repository["myapp"];
     assert_eq!(repo.upstream.len(), 1);
@@ -170,7 +175,7 @@ fn test_repository_downstream_config() {
     prune = true
     "#;
 
-    let config = Configuration::load_from_str(config).unwrap();
+    let config = parse_config(config).unwrap();
     let repo = &config.repository["myapp"];
     assert_eq!(repo.downstream.len(), 1);
     let downstream = &repo.downstream[0];
@@ -202,7 +207,7 @@ fn test_repository_downstream_rejects_partial_mtls() {
     client_certificate = "cert.pem"
     "#;
 
-    let result = Configuration::load_from_str(config);
+    let result = parse_config(config);
     assert!(
         result.is_err(),
         "partial mTLS in a downstream must be rejected at full-config parse"
@@ -219,7 +224,7 @@ fn test_invalid_toml_format() {
     bind_address = "0.0.0.0"
     "#;
 
-    let result = Configuration::load_from_str(config);
+    let result = parse_config(config);
     assert!(matches!(result, Err(Error::InvalidFormat(_))), "{result:?}");
 }
 
@@ -239,20 +244,20 @@ fn test_tls_config_with_client_ca() {
     client_ca_bundle = "ca.pem"
     "#;
 
-    let config = Configuration::load_from_str(config).unwrap();
+    let config = parse_config(config).unwrap();
     match config.server {
         ServerConfig::Tls(tls_config) => {
             assert_eq!(
                 tls_config.tls.server_certificate_bundle,
-                PathBuf::from("server.pem")
+                Pem::File(PathBuf::from("server.pem"))
             );
             assert_eq!(
                 tls_config.tls.server_private_key,
-                PathBuf::from("server.key")
+                Pem::File(PathBuf::from("server.key"))
             );
             assert_eq!(
                 tls_config.tls.client_ca_bundle,
-                Some(PathBuf::from("ca.pem"))
+                Some(Pem::File(PathBuf::from("ca.pem")))
             );
             assert_eq!(tls_config.tls.client_auth, ClientAuth::Optional);
         }
@@ -260,8 +265,8 @@ fn test_tls_config_with_client_ca() {
     }
 }
 
-#[test]
-fn test_load_from_file() {
+#[tokio::test]
+async fn test_load_from_file() {
     let config_content = r#"
     [server]
     bind_address = "127.0.0.1"
@@ -278,7 +283,11 @@ fn test_load_from_file() {
     temp_file.write_all(config_content.as_bytes()).unwrap();
     temp_file.flush().unwrap();
 
-    let config = Configuration::load_all(&[temp_file.path()]).unwrap();
+    let loader = Loader {
+        sources: vec![Source::File(temp_file.path().to_path_buf())],
+        connection: Connection::InCluster,
+    };
+    let config = loader.load().await.unwrap().configuration;
     assert_eq!(
         config.global.max_concurrent_requests,
         NonZeroUsize::new(8).unwrap()
@@ -293,9 +302,13 @@ fn test_load_from_file() {
     }
 }
 
-#[test]
-fn test_load_from_nonexistent_file() {
-    let result = Configuration::load_all(&["/nonexistent/path/to/config.toml"]);
+#[tokio::test]
+async fn test_load_from_nonexistent_file() {
+    let loader = Loader {
+        sources: vec![Source::File("/nonexistent/path/to/config.toml".into())],
+        connection: Connection::InCluster,
+    };
+    let result = loader.load().await.map(|snapshot| snapshot.configuration);
     assert!(matches!(result, Err(Error::NotReadable(_))), "{result:?}");
 }
 
@@ -318,7 +331,7 @@ fn job_queue_accepted() {
     "#;
 
     assert!(
-        Configuration::load_from_str(config).is_ok(),
+        parse_config(config).is_ok(),
         "durable queue must be accepted"
     );
 }
@@ -341,7 +354,7 @@ fn event_webhook_valid_global_reference_loads() {
     events = ["manifest.push"]
     "#;
 
-    let config = Configuration::load_from_str(config).unwrap();
+    let config = parse_config(config).unwrap();
     assert!(config.event_webhook.contains_key("my-hook"));
 }
 
@@ -360,7 +373,7 @@ fn event_webhook_empty_events_list_fails_load() {
     events = []
     "#;
 
-    let result = Configuration::load_from_str(config);
+    let result = parse_config(config);
     let err = result.expect_err("event webhook with empty events list must fail to load");
     assert!(
         err.to_string().contains("silent"),
@@ -383,7 +396,7 @@ fn incomplete_tls_section_is_rejected_rather_than_downgraded() {
     server_certificate_bundle = "server.pem"
     "#;
 
-    let result = Configuration::load_from_str(config);
+    let result = parse_config(config);
 
     assert!(
         matches!(result, Err(Error::InvalidFormat(_))),
@@ -408,7 +421,7 @@ fn required_client_auth_without_a_ca_bundle_is_rejected() {
     client_auth = "required"
     "#;
 
-    let result = Configuration::load_from_str(config);
+    let result = parse_config(config);
 
     let Err(Error::InvalidFormat(message)) = result else {
         panic!("expected a format error, got {result:?}");

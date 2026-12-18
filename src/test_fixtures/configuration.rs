@@ -1,3 +1,5 @@
+use toml::de::DeTable;
+
 use crate::configuration::{Configuration, Error};
 use crate::metrics_provider;
 
@@ -19,6 +21,16 @@ pub const MINIMAL_CONFIG_TOML: &str = r#"
     max_concurrent_cache_jobs = 10
 "#;
 
+/// Parses `toml` as a whole configuration, as a single `-c` file is.
+///
+/// # Errors
+///
+/// Returns an error when `toml` is not a valid configuration.
+pub fn parse_config(toml: &str) -> Result<Configuration, Error> {
+    let table = DeTable::parse(toml).map_err(|e| Error::InvalidFormat(e.to_string()))?;
+    Configuration::from_table(table, Some(toml))
+}
+
 /// Returns the shared minimal test configuration.
 ///
 /// # Panics
@@ -27,7 +39,7 @@ pub const MINIMAL_CONFIG_TOML: &str = r#"
 #[must_use]
 pub fn minimal_config() -> Configuration {
     metrics_provider::initialize_metrics();
-    Configuration::load_from_str(MINIMAL_CONFIG_TOML).unwrap()
+    parse_config(MINIMAL_CONFIG_TOML).unwrap()
 }
 
 #[must_use]
@@ -55,5 +67,5 @@ pub fn load_config(extra: &str) -> Configuration {
 /// Returns an error when the appended TOML makes the configuration invalid.
 pub fn try_load_config(extra: &str) -> Result<Configuration, Error> {
     metrics_provider::initialize_metrics();
-    Configuration::load_from_str(&config_toml(extra))
+    parse_config(&config_toml(extra))
 }

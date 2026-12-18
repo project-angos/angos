@@ -86,7 +86,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
+
+    use angos_mtls_client::Pem;
 
     use crate::event_webhook::config::EventWebhookConfig;
 
@@ -128,8 +130,8 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            config.tls.server_ca_bundle.as_deref(),
-            Some(Path::new("/etc/angos/ca.pem"))
+            config.tls.server_ca_bundle,
+            Some(Pem::File(PathBuf::from("/etc/angos/ca.pem")))
         );
         assert!(config.tls.identity.is_some());
         assert!(parse(&format!("{base}client_private_key = \"/k.pem\"")).is_err());

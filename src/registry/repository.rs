@@ -420,7 +420,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use angos_cache::Config as CacheConfig;
-    use angos_mtls_client::ClientTls;
+    use angos_mtls_client::{ClientTls, Pem};
     use angos_oci::{Digest, Namespace, Reference, Tag};
     use angos_oci_client::RegistryClientConfig;
 
@@ -567,7 +567,7 @@ mod tests {
         let config = Config {
             upstream: vec![RegistryClientConfig {
                 tls: ClientTls {
-                    server_ca_bundle: Some(ca_bundle_path.clone()),
+                    server_ca_bundle: Some(Pem::File(ca_bundle_path.clone())),
                     identity: None,
                 },
                 ..test_client_config("https://registry.example.test".to_string())

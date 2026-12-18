@@ -28,25 +28,13 @@ patches:
       kind: Deployment
       name: angos
     patch: |-
+      # A second configuration source, inserted before the subcommand.
       - op: add
-        path: /spec/template/spec/volumes/-
-        value:
-          name: tls
-          secret:
-            secretName: server-tls-certificate
-      - op: add
-        path: /spec/template/spec/containers/0/volumeMounts/-
-        value:
-          name: tls
-          mountPath: /tls
-          readOnly: true
-      # A third configuration file, inserted before the subcommand.
-      - op: add
-        path: /spec/template/spec/containers/0/args/4
+        path: /spec/template/spec/containers/0/args/2
         value: -c
       - op: add
-        path: /spec/template/spec/containers/0/args/5
-        value: /config/tls.toml
+        path: /spec/template/spec/containers/0/args/3
+        value: configmap:angos-config/tls.toml
       # The kubelet probes over TLS without verifying the certificate.
       - op: add
         path: /spec/template/spec/containers/0/livenessProbe/httpGet/scheme
@@ -54,3 +42,10 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/readinessProbe/httpGet/scheme
         value: HTTPS
+  - target:
+      kind: Role
+      name: angos-config
+    patch: |-
+      - op: add
+        path: /rules/1/resourceNames/-
+        value: server-tls-certificate

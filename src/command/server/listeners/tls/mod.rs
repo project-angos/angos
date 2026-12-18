@@ -1,8 +1,7 @@
-use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 
+use angos_mtls_client::Pem;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use rustls::server::WebPkiClientVerifier;
@@ -22,25 +21,27 @@ use crate::configuration::listeners::{ClientAuth, ServerTlsConfig, TlsListenerCo
 use crate::identity::RequestScheme;
 
 fn load_certificate_bundle(
-    path: &Path,
+    bundle: &Pem,
     description: &str,
 ) -> Result<Vec<CertificateDer<'static>>, Error> {
-    let pem = fs::read(path)
+    let pem = bundle
+        .read()
         .map_err(|e| Error::Initialization(format!("Failed to read {description}: {e}")))?;
     CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<_, _>>()
         .map_err(|e| Error::Initialization(format!("Failed to build {description}: {e}")))
 }
 
-fn load_private_key(path: &Path, description: &str) -> Result<PrivateKeyDer<'static>, Error> {
-    let pem = fs::read(path)
+fn load_private_key(key: &Pem, description: &str) -> Result<PrivateKeyDer<'static>, Error> {
+    let pem = key
+        .read()
         .map_err(|e| Error::Initialization(format!("Failed to read {description}: {e}")))?;
     PrivateKeyDer::from_pem_slice(&pem)
         .map_err(|e| Error::Initialization(format!("Failed to build {description}: {e}")))
 }
 
 fn build_client_verifier(
-    client_ca_bundle: &Path,
+    client_ca_bundle: &Pem,
     mode: ClientAuth,
 ) -> Result<Arc<dyn ClientCertVerifier>, Error> {
     let client_certs = load_certificate_bundle(client_ca_bundle, "client certificates bundle")?;
@@ -177,10 +178,6 @@ impl TlsListener {
         self.store_timeouts(&config.base);
         self.store_context(context);
         Ok(())
-    }
-
-    pub fn notify_tls_config_change(&self, config: &ServerTlsConfig) -> Result<(), Error> {
-        self.connector.reload(config)
     }
 }
 

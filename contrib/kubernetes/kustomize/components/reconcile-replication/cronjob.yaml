@@ -24,10 +24,12 @@ spec:
       template:
         metadata:
           labels:
-            app: angos
             job: reconcile-replication
         spec:
           restartPolicy: OnFailure
+          # Bound to the angos-config Role: the job reads its configuration
+          # from the API server, as the Deployment does.
+          serviceAccountName: angos
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
@@ -40,9 +42,7 @@ spec:
               image: ghcr.io/project-angos/angos:1.8.0
               args:
                 - -c
-                - /config/config.toml
-                - -c
-                - /credentials/secrets.toml
+                - configmap:angos-config/config.toml
                 - reconcile
                 - replication
               env:
@@ -54,23 +54,9 @@ spec:
                 readOnlyRootFilesystem: true
                 capabilities:
                   drop: [ALL]
-              volumeMounts:
-                - name: config
-                  mountPath: /config
-                  readOnly: true
-                - name: credentials
-                  mountPath: /credentials
-                  readOnly: true
               resources:
                 requests:
                   cpu: 100m
                   memory: 128Mi
                 limits:
                   memory: 512Mi
-          volumes:
-            - name: config
-              configMap:
-                name: angos-config
-            - name: credentials
-              secret:
-                secretName: angos-credentials
