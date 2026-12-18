@@ -151,6 +151,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "angos-kubernetes-client"
+version = "0.1.0"
+dependencies = [
+ "angos-backoff",
+ "angos-mtls-client",
+ "angos-secret",
+ "base64 0.23.1",
+ "futures-util",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "angos-mtls-client"
 version = "0.1.0"
 dependencies = [
