@@ -1235,7 +1235,7 @@ mod tests {
             assert_eq!(listed(None).await, expected);
             let sboms = listed(Some("application/vnd.example.sbom")).await;
             assert_eq!(sboms.len(), 2, "{sboms:?}");
-            assert!(listed(Some("application/vnd.non-existent")).await.is_empty());
+            assert_eq!(listed(Some("application/vnd.non-existent")).await, []);
         })
         .await;
     }
