@@ -22,7 +22,7 @@ use angos_oci::response::{DeleteManifestOutcome, PutManifestOutcome, REPLICATION
 use angos_oci::{Algorithm, Digest, MediaType, Namespace, Reference, Tag};
 
 use angos_cache::Config;
-use angos_mtls_client::{BasicAuth, ClientTls};
+use angos_mtls_client::{BasicAuth, ClientTls, Pem};
 use angos_secret::Secret;
 
 use crate::auth::{token_cache_key, token_index_cache_key};
@@ -731,7 +731,7 @@ async fn test_get_blob_success() {
 fn test_new_with_invalid_ca_bundle() {
     let config = RegistryClientConfig {
         tls: ClientTls {
-            server_ca_bundle: Some(PathBuf::from("/nonexistent/ca.pem")),
+            server_ca_bundle: Some(Pem::File(PathBuf::from("/nonexistent/ca.pem"))),
             identity: None,
         },
         ..test_client_config("https://example.com".to_string())

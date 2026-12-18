@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use angos_mtls_client::Pem;
 use wiremock::matchers::{body_json, header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -22,7 +23,7 @@ fn an_unreadable_ca_bundle_fails_the_dispatcher() {
         None,
         0,
     );
-    config.tls.server_ca_bundle = Some(PathBuf::from("/nonexistent/ca.pem"));
+    config.tls.server_ca_bundle = Some(Pem::File(PathBuf::from("/nonexistent/ca.pem")));
     let webhooks = HashMap::from([("hook".to_string(), config)]);
     assert!(EventDispatcher::new(webhooks, Vec::new(), HashMap::new()).is_err());
 }
