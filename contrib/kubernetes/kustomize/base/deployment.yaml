@@ -19,7 +19,7 @@ spec:
       serviceAccountName: angos
       securityContext:
         # The image is FROM scratch with no USER. The binary is static and
-        # reads only its mounted files, so any high UID works.
+        # writes nothing locally, so any high UID works.
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
@@ -28,11 +28,11 @@ spec:
       containers:
         - name: angos
           image: ghcr.io/project-angos/angos:1.8.0
+          # Read through the API server and watched there, so an edit to the
+          # ConfigMap or to a Secret it references applies without a restart.
           args:
             - -c
-            - /config/config.toml
-            - -c
-            - /credentials/secrets.toml
+            - configmap:angos-config/config.toml
             - server
           env:
             - name: RUST_LOG
@@ -45,13 +45,6 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          volumeMounts:
-            - name: config
-              mountPath: /config
-              readOnly: true
-            - name: credentials
-              mountPath: /credentials
-              readOnly: true
           livenessProbe:
             httpGet:
               path: /healthz
@@ -68,10 +61,3 @@ spec:
               memory: 128Mi
             limits:
               memory: 512Mi
-      volumes:
-        - name: config
-          configMap:
-            name: angos-config
-        - name: credentials
-          secret:
-            secretName: angos-credentials

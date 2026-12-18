@@ -7,15 +7,16 @@ namespace: angos
 resources:
   - namespace.yaml
   - serviceaccount.yaml
+  - role.yaml
   - credentials-secret.yaml
   - deployment.yaml
   - service.yaml
   - cronjob-prune.yaml
   - cronjob-scrub.yaml
 
-# A fixed name, so an edit to config.toml reloads the running registry in place
-# instead of rolling the Deployment. The settings that do need a restart are
-# listed at the top of config.toml.
+# A fixed name, the one `-c` and the Role give, so an edit to config.toml
+# reloads the running registry in place instead of rolling the Deployment. The
+# settings that do need a restart are listed at the top of config.toml.
 configMapGenerator:
   - name: angos-config
     files:

@@ -1,9 +1,11 @@
-# The registry's configuration, mounted as a directory at /config. An edit
-# reloads in place, except the listener, the storage backends and the cache,
-# which take a `kubectl rollout restart deployment/angos`.
+# The registry's configuration, read from the angos-config ConfigMap through
+# the API server. An edit reloads in place, except the listener, the storage
+# backends and the cache, which take a `kubectl rollout restart
+# deployment/angos`.
 #
-# Every secret lives in credentials-secret.yaml, the second `-c` file. It is
-# merged over this one at startup and watched the same way.
+# Every secret is a key of the angos-credentials Secret in
+# credentials-secret.yaml, referenced as { from_secret = ..., key = ... }.
+# Rotating one reloads in place too.
 
 [server]
 bind_address = "0.0.0.0"
@@ -19,23 +21,32 @@ update_pull_time = true
 
 # Blobs and metadata in one bucket. The registry coordinates its replicas
 # through S3 conditional requests, so no Redis is needed at any replica count.
-# The credentials are in credentials-secret.yaml.
 [blob_store.s3]
 endpoint = "https://s3.example.com"
 bucket = "registry"
 region = "us-east-1"
+access_key_id = { from_secret = "angos-credentials", key = "s3-access-key-id" }
+secret_key = { from_secret = "angos-credentials", key = "s3-secret-key" }
 
 [metadata_store.s3]
 endpoint = "https://s3.example.com"
 bucket = "registry"
 region = "us-east-1"
+access_key_id = { from_secret = "angos-credentials", key = "s3-access-key-id" }
+secret_key = { from_secret = "angos-credentials", key = "s3-secret-key" }
 
-# Bearer tokens for clients that log in with an OIDC token or a password. The
-# signing key is in credentials-secret.yaml; `realm` is the registry's public
-# URL, which every pushed image reference will carry.
+# Bearer tokens for clients that log in with an OIDC token or a password.
+# `realm` is the registry's public URL, which every pushed image reference
+# will carry.
 [auth.token_service]
 realm = "https://cr.example.com/token"
 ttl_secs = 3600
+secret_key = { from_secret = "angos-credentials", key = "token-signing-key" }
+
+# A password identity; the hash is in credentials-secret.yaml.
+[auth.identity.admin]
+username = "admin"
+password = { from_secret = "angos-credentials", key = "admin-password-hash" }
 
 # GitHub Actions workflows push with the job's own OIDC token. required_claims
 # checks presence only; which repository may push is decided per [repository]
@@ -69,7 +80,7 @@ rules = [
   # The web UI's own files and settings, which a browser needs before anyone
   # has signed in. Neither reveals registry content.
   "request.action in ['ui-asset', 'ui-config']",
-  # The password identities in credentials-secret.yaml.
+  # The password identities, such as admin above.
   "identity.username != null",
   # The login handshake. Neither step carries a namespace, so no repository
   # policy can admit it: the token exchange, and the version ping that
