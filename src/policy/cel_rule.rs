@@ -167,6 +167,7 @@ mod tests {
     fn invalid_rule_fails_at_deserialize() {
         for (rule, expected) in [
             ("this is (((( not valid", "this is (((( not valid"),
+            ("identity.username ==", "identity.username =="),
             ("", "cannot be empty"),
             ("   \n\t  ", "cannot be empty"),
         ] {
