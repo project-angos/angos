@@ -99,13 +99,6 @@ pair cannot degrade into an anonymous fetch.
 
 ## Pulling Images with the Kubelet
 
-:::warning The credential provider is experimental
-[angos-kubelet-credential-provider](https://github.com/project-angos/angos-kubelet-credential-provider)
-is new: its flags and its behaviour may change in any release, and the kubelet
-API it speaks is itself still beta. Keep a static `imagePullSecret` you can fall
-back to.
-:::
-
 A projected token lives in the pod's filesystem, which the image pull predates,
 so the kubelet never sends one to a registry on its own. It obtains registry
 credentials from a credential provider plugin instead, and
