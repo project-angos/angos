@@ -18,8 +18,8 @@ use crate::policy::{CelRule, ImagePolicy, PolicyConfig};
 use crate::registry::manifest::{DEFAULT_MAX_MANIFEST_SIZE_BYTES, read_manifest};
 use crate::registry::repository::Config as RepositoryConfig;
 use crate::registry::test_utils::{
-    FsTestStack, fs_test_stack, get_manifest, repository_with_replication, seed_manifest,
-    single_repo_resolver,
+    FsTestStack, angos_report, fs_test_stack, get_manifest, repository_with_replication,
+    seed_manifest, single_repo_resolver,
 };
 use crate::registry::{Registry, RegistryConfig, Repository};
 use crate::scan::handler::ScanJobHandler;
@@ -100,6 +100,76 @@ async fn a_scan_job_attaches_one_report_and_reruns_as_a_no_op() {
         "a re-run must not attach a second report"
     );
     // `expect(1)` on the mock fails the test at drop if the re-run scanned again.
+}
+
+/// A client pushing a SARIF referrer with the report annotations and a
+/// far-future `created` forges no report: it neither suppresses the scan
+/// nor outranks the report the job attaches.
+#[tokio::test]
+async fn a_report_a_client_pushes_is_not_an_angos_report() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let (image, _, _) = seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
+    let registry = Registry::new(
+        stack.blob_store.clone(),
+        stack.metadata_store.clone(),
+        single_repo_resolver("apps", repository_with_replication("apps", Vec::new())),
+        RegistryConfig {
+            validate_manifest_references: false,
+            ..RegistryConfig::new(Arc::new(JobStore::new(
+                &stack.metadata_store,
+                "scan-test",
+                ClaimMode::Atomic,
+            )))
+        },
+    );
+    let (forged, _) = angos_report(&image, "2099-01-01T00:00:00Z");
+    registry
+        .handle_put_manifest(
+            Some(EventActor::default()),
+            PutManifestRequest {
+                namespace: namespace.clone(),
+                reference: Reference::Digest(Digest::sha256_of_bytes(&forged)),
+                content_type: Some(MediaType::oci_manifest()),
+                tags: Vec::new(),
+                source_ts: None,
+            },
+            Cursor::new(forged),
+        )
+        .await
+        .unwrap();
+    assert!(
+        scan_reports(&stack.metadata_store, &namespace, &image)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a client's SARIF referrer must not count as a report"
+    );
+
+    let scanner = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(SARIF))
+        .expect(1)
+        .mount(&scanner)
+        .await;
+    let handler = handler_for(
+        &stack,
+        repository_with_replication("apps", Vec::new()),
+        &scanner,
+        None,
+    );
+    handler
+        .execute(&build_envelope(&payload(&namespace, &image)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        scan_reports(&stack.metadata_store, &namespace, &image)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "only the report the job attached counts"
+    );
 }
 
 /// A scanner failure is a retryable job failure, not a silent skip.

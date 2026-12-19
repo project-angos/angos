@@ -26,9 +26,9 @@ pub const SCAN_IMAGE_KIND: &str = "scan.image";
 pub const SARIF_MEDIA_TYPE: &str = "application/sarif+json";
 const EMPTY_CONFIG_BODY: &[u8] = b"{}";
 /// Internal-process name stamped on the events a report push emits.
-const SCAN_ACTOR: &str = "scan";
+pub const SCAN_ACTOR: &str = "scan";
 /// Prefix of the annotations a report angos wrote carries.
-const SCAN_ANNOTATION_PREFIX: &str = "io.angos.scan.";
+pub const SCAN_ANNOTATION_PREFIX: &str = "io.angos.scan.";
 const CREATED_ANNOTATION: &str = "org.opencontainers.image.created";
 
 fn default_timeout_secs() -> u64 {
@@ -108,9 +108,9 @@ pub struct ScanReport {
 }
 
 /// The reports angos attached to `digest`, newest first. A SARIF referrer
-/// without an `io.angos.scan.*` annotation was written by someone else and
-/// is not one; every report but the first is superseded, and retention
-/// judges it like any untagged manifest.
+/// whose record has no `io.angos.scan.*` annotation was written by someone
+/// else and is not one; every report but the first is superseded, and
+/// retention judges it like any untagged manifest.
 pub async fn scan_reports(
     metadata_store: &MetadataStore,
     namespace: &Namespace,
