@@ -3,11 +3,16 @@ mod tests;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
 use argon2::{Argon2, PasswordHash as Argon2PasswordHash, PasswordVerifier};
 use http::request::Parts;
 use serde::{Deserialize, Deserializer, de};
+use tokio::sync::Semaphore;
+use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 use tracing::{debug, instrument};
 
@@ -56,12 +61,12 @@ pub struct BasicAuthValidator {
     users: HashMap<String, User>,
     /// Hash verified on the unknown-username path so a miss costs the same
     /// Argon2 work as a hit and response timing cannot enumerate usernames.
-    timing_guard: PasswordHash,
+    /// `None` without identities, which leave no username to enumerate.
+    timing_guard: Option<PasswordHash>,
+    /// Caps concurrent verifications at the core count, so a flood queues here
+    /// instead of piling up blocking threads.
+    verifications: Arc<Semaphore>,
 }
-
-/// A hash with `Argon2::default()`'s cost, for a registry with no identity to
-/// borrow one from; only its verification cost matters.
-const TIMING_GUARD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$YW5nb3MtdGltaW5nLWd1YXJk$FCScuxFhlmRU1Dn23hjKGjIaNsd/kD4tKsHrHAQU5VQ";
 
 /// Wall time every rejection takes, so an unknown username and a wrong password
 /// are indistinguishable whatever the hashes cost, and guessing is throttled.
@@ -97,39 +102,59 @@ impl BasicAuthValidator {
     ///
     /// Returns [`Error::Initialization`] when two identities share a username.
     pub fn new(identities: &HashMap<String, Config>) -> Result<Self, Error> {
-        // A configured hash costs what the real verifications cost; the
-        // constant only guesses, and an operator whose hashes carry other
-        // parameters would leave a gap the guard exists to close.
-        let timing_guard = match identities.values().next() {
-            Some(config) => config.password.clone(),
-            None => Argon2PasswordHash::new(TIMING_GUARD_HASH)
-                .map(PasswordHash)
-                .map_err(|e| Error::Initialization(format!("invalid timing-guard hash: {e}")))?,
-        };
         Ok(Self {
             users: build_users(identities)?,
-            timing_guard,
+            // A configured hash costs what the real verifications cost, whatever
+            // parameters the operator hashed with.
+            timing_guard: identities
+                .values()
+                .next()
+                .map(|config| config.password.clone()),
+            verifications: Arc::new(Semaphore::new(
+                available_parallelism().map_or(1, NonZeroUsize::get),
+            )),
         })
     }
 
+    /// Runs Argon2 on the blocking pool so a flood of `Basic` headers cannot
+    /// stall the async workers.
     #[instrument(skip(self, password))]
-    fn validate_credentials(&self, username: &str, password: &str) -> Option<String> {
-        let Some(user) = self.users.get(username) else {
-            // Burn the same Argon2 work as a real verification so response
-            // timing cannot reveal whether the username exists.
-            let _ = Argon2::default()
-                .verify_password(password.as_bytes(), self.timing_guard.as_password_hash());
-            debug!("Username not found in credentials");
-            return None;
+    async fn validate_credentials(
+        &self,
+        username: &str,
+        password: String,
+    ) -> Result<Option<String>, Error> {
+        let user = self.users.get(username);
+        // On a miss, burn the same Argon2 work as a real verification so
+        // response timing cannot reveal whether the username exists.
+        let Some(hash) = user
+            .map(|user| &user.password)
+            .or(self.timing_guard.as_ref())
+            .cloned()
+        else {
+            return Ok(None);
         };
+        let permit = Arc::clone(&self.verifications)
+            .acquire_owned()
+            .await
+            .map_err(|e| Error::Execution(e.to_string()))?;
+        let verified = spawn_blocking(move || {
+            // Held here so a dropped request keeps its permit until Argon2 ends.
+            let _permit = permit;
+            Argon2::default().verify_password(password.as_bytes(), hash.as_password_hash())
+        })
+        .await
+        .map_err(|e| Error::Execution(e.to_string()))?;
 
-        match Argon2::default()
-            .verify_password(password.as_bytes(), user.password.as_password_hash())
-        {
-            Ok(()) => Some(user.id.clone()),
+        let Some(user) = user else {
+            debug!("Username not found in credentials");
+            return Ok(None);
+        };
+        match verified {
+            Ok(()) => Ok(Some(user.id.clone())),
             Err(error) => {
                 debug!("Password verification failed: {error}");
-                None
+                Ok(None)
             }
         }
     }
@@ -144,7 +169,7 @@ impl BasicAuthValidator {
         };
 
         let started = Instant::now();
-        if let Some(identity_id) = self.validate_credentials(&username, &password) {
+        if let Some(identity_id) = self.validate_credentials(&username, password).await? {
             identity.id = Some(identity_id);
             identity.username = Some(username);
             return Ok(AuthResult::Authenticated);

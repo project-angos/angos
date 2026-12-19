@@ -6,7 +6,7 @@ use argon2::{
 };
 use serde::Deserialize;
 
-use crate::auth::basic_auth::{Config, REJECTION_FLOOR, TIMING_GUARD_HASH};
+use crate::auth::basic_auth::{Config, REJECTION_FLOOR};
 use crate::auth::{AuthResult, BasicAuthValidator, Error};
 use crate::identity::ClientIdentity;
 use crate::test_fixtures::requests::{empty_parts, parts_with_basic_auth};
@@ -76,6 +76,7 @@ password = "{hash}"
 fn the_timing_guard_borrows_a_configured_hash() {
     let config = build_test_config();
     let auth = BasicAuthValidator::new(&config.identity).unwrap();
+    let guard = &auth.timing_guard.expect("identities provide a guard").0;
 
     let configured: Vec<&Argon2PasswordHash> = config
         .identity
@@ -83,19 +84,39 @@ fn the_timing_guard_borrows_a_configured_hash() {
         .map(|identity| &identity.password.0)
         .collect();
     assert!(
-        configured.contains(&&auth.timing_guard.0),
-        "the guard must be one of the configured hashes, got: {}",
-        auth.timing_guard.0
+        configured.contains(&guard),
+        "the guard must be one of the configured hashes, got: {guard}"
     );
 }
 
-/// With no identity to borrow from, nothing can be enumerated either, so the
-/// constant is enough.
+/// With no identity there is no username to enumerate, so a `Basic` header
+/// costs no Argon2 run at all.
 #[test]
-fn the_timing_guard_falls_back_to_the_constant_without_identities() {
+fn no_timing_guard_without_identities() {
     let auth = BasicAuthValidator::new(&HashMap::new()).unwrap();
 
-    assert_eq!(auth.timing_guard.0.to_string(), TIMING_GUARD_HASH);
+    assert!(auth.timing_guard.is_none());
+}
+
+/// Argon2 runs off the async workers: on a single-threaded runtime, another
+/// task progresses while a verification is under way.
+#[tokio::test(flavor = "current_thread")]
+async fn a_verification_leaves_the_runtime_free() {
+    let auth = BasicAuthValidator::new(&build_test_config().identity).unwrap();
+    let other = tokio::spawn(async {});
+
+    let result = auth
+        .authenticate(
+            &parts_with_basic_auth("user1", "password1"),
+            &mut ClientIdentity::default(),
+        )
+        .await;
+
+    assert!(matches!(result, Ok(AuthResult::Authenticated)));
+    assert!(
+        other.is_finished(),
+        "the verification blocked the runtime thread"
+    );
 }
 
 /// Every rejection answers at the same moment whatever made it fail, so
