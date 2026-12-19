@@ -141,11 +141,13 @@ impl Command {
             (ServiceListener::Secure(listener), ServerConfig::Tls(server_config)) => {
                 listener.notify_config_change(server_config, context)?;
             }
-            (ServiceListener::Secure(_), ServerConfig::Insecure(_)) => {
+            (ServiceListener::Secure(listener), ServerConfig::Insecure(_)) => {
                 warn!(
                     "Listener type transition from TLS to insecure is not supported at runtime; \
-                     restart the server to apply the new listener configuration."
+                     restart the server to apply the new listener configuration. \
+                     Non-listener changes will still be applied."
                 );
+                listener.store_context(context);
             }
         }
 
