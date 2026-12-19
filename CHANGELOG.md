@@ -13,12 +13,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `--kubernetes-api-server`, `--kubernetes-namespace`, `--kubernetes-ca`, `--kubernetes-client-certificate` and `--kubernetes-client-key` read Kubernetes sources from outside a cluster; a pod uses its service account by default.
 - A certificate or key setting (`server_certificate_bundle`, `server_private_key`, `client_ca_bundle`, `server_ca_bundle`, `client_certificate_bundle`, `client_private_key`) takes PEM text as well as a path, so it can reference a `kubernetes.io/tls` Secret.
 - `SIGHUP` reloads the configuration of `angos server` and `angos worker`.
+- `angos validate` loads the configuration as a start or a reload does, Kubernetes sources and references included, then exits 0, or 1 with the error, without touching storage.
 
 ### Changed
 
 - A failed reload keeps the previous configuration, and Angos retries, backing off up to a minute, until a reload succeeds.
 - The pods of the kustomize CronJobs no longer carry `app: angos`, so the `angos` Service stops routing registry traffic to a running scrub, prune or reconcile job.
 - The kustomize deployment reads its ConfigMap and the Secrets it references through the API, with a Role granting read on exactly those objects; `credentials-secret.yaml` holds plain keys instead of a `secrets.toml` document.
+
+### Fixed
+
+- A CEL rule that ends on an operator, such as `identity.username ==`, fails the configuration load with a syntax error instead of panicking.
 
 ## 1.13.0
 
