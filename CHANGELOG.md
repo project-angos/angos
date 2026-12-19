@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Security
 
 - Basic-auth password checks run off the request threads, at most one per CPU core, so a flood of `Authorization: Basic` headers no longer stalls other requests; a registry with no identity configured runs none.
+- Replication no longer records the downstream credential or the signed upload-session state in tracing spans.
 
 ## 1.14.0
 
