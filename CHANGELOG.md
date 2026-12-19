@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The layer view of the web UI stops polling once you leave it.
 - A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind; scrub reaps the rest at the end of its run.
 
 ### Security

@@ -71,7 +71,7 @@
 	// saw and answers 202 until it has, so the load asks again shortly. It
 	// serves an older version's listing while it indexes the layer again, so
 	// those are asked for again too, until the new one replaces it.
-	async function load(pass: number) {
+	async function load(pass: number, signal: AbortSignal) {
 		const results = await Promise.all(
 			layers.map((layer, i) => {
 				const known = listings[i];
@@ -80,6 +80,8 @@
 					: fetchLayerEntries(namespace, layer.digest);
 			})
 		);
+		// The layers changed or the component went while the requests ran.
+		if (signal.aborted) return;
 		// A listing still refreshing is the one shown: keeping it spares rebuilding the tree.
 		const next = results.map((result, i) => (result.listing?.refreshing && listings[i]) || result.listing);
 		if (next.some((listing, i) => listing !== listings[i])) listings = next;
@@ -87,7 +89,7 @@
 		refreshing = next.filter((listing) => listing?.refreshing).length;
 		error = results.find((result) => result.error)?.error ?? null;
 		if ((pending > 0 || refreshing > 0) && !error) {
-			timer = setTimeout(() => load(pass + 1), Math.min(2000 * (pass + 1), 10000));
+			timer = setTimeout(() => load(pass + 1, signal), Math.min(2000 * (pass + 1), 10000));
 		}
 	}
 
@@ -105,9 +107,13 @@
 		search = '';
 		query = '';
 		clearTimeout(timer);
+		const loading = new AbortController();
 		// The load reads the listings it may keep; they are not this effect's to track.
-		untrack(() => load(0));
-		return () => clearTimeout(timer);
+		untrack(() => load(0, loading.signal));
+		return () => {
+			loading.abort();
+			clearTimeout(timer);
+		};
 	});
 
 	const tree = $derived(
