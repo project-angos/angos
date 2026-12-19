@@ -132,9 +132,8 @@ impl Command {
         if let Some(registry) = &self.registry {
             registry.shutdown().await;
             // Reap the run markers blob reclamation released and that have
-            // since expired, so the next writer does not read them one by one;
-            // covering no digest, the check only reaps.
-            self.metadata_store.gc_blocked(&[]).await?;
+            // since expired: a writer only reaps those covering its digests.
+            self.metadata_store.gc_reap_expired().await?;
         }
         info!(
             "scrub complete: {}",
@@ -163,12 +162,13 @@ mod tests {
 
     use bytes::Bytes;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
-    use angos_oci::Namespace;
+    use angos_oci::{Digest, Namespace};
 
     use super::*;
     use crate::command::maintenance::action::LOST_AND_FOUND_PREFIX;
-    use crate::registry::keys::GC_ROOT;
+    use crate::registry::keys::{GC_ROOT, gc_run_name};
     use crate::registry::test_utils::seed_manifest;
     use crate::test_fixtures::configuration::parse_config;
 
@@ -224,30 +224,45 @@ mod tests {
             .put("stray/junk-object", Bytes::from_static(b"junk"))
             .await
             .unwrap();
-        let expired_marker = format!("{GC_ROOT}/expired-run");
         let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-        objects
-            .put(
-                &expired_marker,
-                Bytes::from(format!(
-                    r#"{{"start":"{digest}","end":"{digest}","expires_at":"2000-01-01T00:00:00Z","instance":"gone"}}"#
-                )),
-            )
-            .await
-            .unwrap();
+        let parsed: Digest = digest.parse().unwrap();
+        // An older version's bare name, and a name spelling a range no writer
+        // asks about, so no writer would ever reap it.
+        let expired_markers = [
+            format!("{GC_ROOT}/expired-run"),
+            format!(
+                "{GC_ROOT}/{}",
+                gc_run_name(&parsed, &parsed, Uuid::new_v4())
+            ),
+        ];
+        for marker in &expired_markers {
+            objects
+                .put(
+                    marker,
+                    Bytes::from(format!(
+                        r#"{{"start":"{digest}","end":"{digest}","expires_at":"2000-01-01T00:00:00Z","instance":"gone"}}"#
+                    )),
+                )
+                .await
+                .unwrap();
+        }
 
         // Dry-run first: nothing changes.
         let mut dry = Command::new(&options(true, 2), &config).await.unwrap();
         dry.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_ok());
-        assert!(objects.get(&expired_marker).await.is_ok());
+        for marker in &expired_markers {
+            assert!(objects.get(marker).await.is_ok());
+        }
 
         // Real run: the junk is quarantined with its bytes preserved, and the
-        // expired run marker reaped rather than left to the next writer.
+        // expired run markers reaped rather than left to the next writer.
         let mut real = Command::new(&options(false, 4), &config).await.unwrap();
         real.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_err());
-        assert!(objects.get(&expired_marker).await.is_err());
+        for marker in &expired_markers {
+            assert!(objects.get(marker).await.is_err());
+        }
         assert_eq!(
             objects
                 .get(&format!("{LOST_AND_FOUND_PREFIX}/stray/junk-object"))

@@ -2,14 +2,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tempfile::{NamedTempFile, TempDir};
+use tokio::time::sleep;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use crate::command::bootstrap::{self, StoreContext};
 use crate::command::server::command::ServiceListener;
 use crate::command::server::listeners::tls::tests::{build_config, init_crypto_provider};
 use crate::command::server::server_context::tests::create_test_event;
 use crate::command::server::{Command, ServerContext};
 use crate::configuration::Configuration;
+use crate::jobs::Queue;
+use crate::jobs::store::{ClaimMode, JobEnvelope, JobStore};
 use crate::metrics_provider::initialize_metrics;
 use crate::test_fixtures::configuration::parse_config;
 
@@ -199,4 +203,65 @@ async fn test_notify_config_change_tls_to_insecure_does_not_fail() {
     let result = command.notify_config_change(&insecure_config).await;
 
     assert!(result.is_ok());
+}
+
+/// Refuses `refused` after its registry is built, then checks that the running
+/// loops stay installed and that none started on the refused queue.
+async fn assert_refused_without_new_loops(command: &Command, refused: &Configuration) {
+    let StoreContext { metadata_store, .. } =
+        bootstrap::maintenance_context(refused).await.unwrap();
+    let refused_queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
+    // An index loop claims this on its first poll and dead-letters the kind.
+    refused_queue
+        .enqueue(JobEnvelope::new(Queue::Index, "test.foreign", "lock", &()).unwrap())
+        .await
+        .unwrap();
+    let running = command.in_process_loops.load_full();
+
+    assert!(command.notify_config_change(refused).await.is_err());
+
+    assert!(
+        Arc::ptr_eq(&running, &command.in_process_loops.load_full()),
+        "a refused reload must keep the running loops"
+    );
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        refused_queue.count_pending(Queue::Index, 0).await.unwrap(),
+        1,
+        "no loop may drain the queue of a refused configuration"
+    );
+}
+
+#[tokio::test]
+async fn a_reload_refused_by_the_server_context_starts_no_loops() {
+    let (config, _blobs, _meta) = tempdir_config("");
+    let command = Command::new(&config).await.unwrap();
+
+    let (colliding, _colliding_blobs, _colliding_meta) = tempdir_config(
+        r#"
+        [auth.identity.ci]
+        username = "github-actions"
+        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ"
+
+        [auth.oidc.github-actions]
+        issuer = "https://token.actions.githubusercontent.com"
+    "#,
+    );
+    assert_refused_without_new_loops(&command, &colliding).await;
+}
+
+#[tokio::test]
+async fn a_reload_refused_by_its_certificate_starts_no_loops() {
+    init_crypto_provider();
+    let (config, _blobs, _meta, _temp_files) = create_tls_config();
+    let command = Command::new(&config).await.unwrap();
+
+    let (missing_cert, _missing_blobs, _missing_meta) = tempdir_config(
+        r#"
+        [server.tls]
+        server_certificate_bundle = "/nonexistent/cert.pem"
+        server_private_key = "/nonexistent/key.pem"
+    "#,
+    );
+    assert_refused_without_new_loops(&command, &missing_cert).await;
 }

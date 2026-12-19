@@ -10,6 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `[global] reference_write_concurrency`, 64 by default, sets how many reference keys a manifest push or pull-through fill writes at once.
 
+### Fixed
+
+- A refused configuration reload no longer leaves job loops running on the refused configuration, nor applies part of it to the server or the worker.
+- A reload that switches the listener from TLS to insecure applies its non-listener changes, as the opposite switch already did.
+- The layer entries endpoint answers `422 Unprocessable Entity` for a layer the indexer cannot walk, instead of enqueueing a new index job on every request, until `angos reconcile index --force` walks it again.
+- The layer view of the web UI stops polling once you leave it.
+- A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind; scrub reaps the rest at the end of its run.
+
 ### Security
 
 - Basic-auth password checks run off the request threads, at most one per CPU core, so a flood of `Authorization: Basic` headers no longer stalls other requests; a registry with no identity configured runs none.

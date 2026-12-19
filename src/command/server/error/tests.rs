@@ -50,6 +50,7 @@ fn owes_a_spec_code(error: &registry::Error) -> bool {
         | registry::Error::Denied(_)
         | registry::Error::Unsupported
         | registry::Error::RangeNotSatisfiable
+        | registry::Error::Unindexable(_)
         | registry::Error::Conflict(_) => true,
         registry::Error::ReplicationSuperseded(_)
         | registry::Error::ReclamationInProgress(_)
@@ -129,7 +130,18 @@ fn server_answers() -> Vec<Answer> {
 
 /// The answers converted from a `registry::Error`.
 fn registry_answers() -> Vec<Answer> {
-    let errors: Vec<(registry::Error, u16, &str, Option<&str>)> = vec![
+    registry_errors()
+        .into_iter()
+        .map(|(error, status, code, message)| {
+            assert_eq!(owes_a_spec_code(&error), status / 100 == 4, "{error:?}");
+            (error.into(), status, code, message)
+        })
+        .collect()
+}
+
+/// Each `registry::Error` with the status, code and message it must map to.
+fn registry_errors() -> Vec<(registry::Error, u16, &'static str, Option<&'static str>)> {
+    vec![
         // Every `registry::Error` [`owes_a_spec_code`] calls client-facing,
         // plus some that it does not.
         (registry::Error::BlobUnknown, 404, "BLOB_UNKNOWN", None),
@@ -203,6 +215,12 @@ fn registry_answers() -> Vec<Answer> {
             None,
         ),
         (
+            registry::Error::Unindexable("not a tar stream".into()),
+            422,
+            "UNSUPPORTED",
+            Some("layer cannot be indexed: not a tar stream"),
+        ),
+        (
             registry::Error::Conflict("locked".into()),
             409,
             "DENIED",
@@ -230,14 +248,7 @@ fn registry_answers() -> Vec<Answer> {
             "INTERNAL_ERROR",
             None,
         ),
-    ];
-    errors
-        .into_iter()
-        .map(|(error, status, code, message)| {
-            assert_eq!(owes_a_spec_code(&error), status / 100 == 4, "{error:?}");
-            (error.into(), status, code, message)
-        })
-        .collect()
+    ]
 }
 
 /// The status, code, message and headers of every answer, and the rule over

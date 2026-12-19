@@ -485,7 +485,11 @@ the Linux `capabilities` its `security.capability` extended attribute permits, s
 `cap_net_bind_service`, plus for a file its `content`: SHA-256 and SHA-512 in hex, a media type and, when the file
 holds credentials, its `secrets`.
 The first request for a layer that was never indexed enqueues the index job and answers
-`202 Accepted` with `{"status": "indexing"}`; ask again once it ran. On a pull-through
+`202 Accepted` with `{"status": "indexing"}`; ask again once it ran. A layer the job cannot
+walk, one that is not a tar stream, holds a malformed archive or runs past `max_index_size` or
+`max_index_entries`, answers `422 Unprocessable Entity` with an `UNSUPPORTED` error that says
+why, and keeps that answer until `angos reconcile index --force` walks it again or a reclaim
+drops its listing. On a pull-through
 namespace, a layer the upstream has and the cache does not is fetched first, behind the
 same `202`. A listing an older version wrote, its `content` missing or judged by older
 rules, is served as it is, with `refreshing` set, while an index job walks the layer again;

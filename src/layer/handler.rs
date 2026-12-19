@@ -1,7 +1,7 @@
 //! The layer index job handler: walks a layer's tar stream and stores its
 //! listing.
 
-use std::io;
+use std::io::{self, Read};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +15,8 @@ use angos_oci::Digest;
 
 use crate::jobs::store::{Error, JobEnvelope, JobHandler};
 use crate::layer::{
-    CHUNK_ENTRIES, Checkpoints, INDEX_LAYER_KIND, IndexLayerPayload, IndexLimits, index_stream,
+    CHUNK_ENTRIES, Checkpoints, INDEX_LAYER_KIND, IndexLayerPayload, IndexLimits, Indexed,
+    index_stream,
 };
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
@@ -40,16 +41,17 @@ impl IndexLayerJobHandler {
         }
     }
 
-    /// Indexes the layer unless a current listing already exists, or again
-    /// when `force`; a layer whose bytes are gone has nothing to index and the
-    /// job is done.
+    /// Indexes the layer unless a current listing or a refusal already
+    /// exists, or again when `force`; a layer whose bytes are gone has nothing
+    /// to index and the job is done.
     pub async fn index(&self, digest: &Digest, force: bool) -> Result<(), Error> {
         if !force
-            && self
-                .metadata_store
-                .read_listing(digest)
-                .await?
-                .is_some_and(|listing| !listing.is_outdated())
+            && self.metadata_store.read_listing(digest).await?.is_some_and(
+                |indexed| match indexed {
+                    Indexed::Listing(listing) => !listing.is_outdated(),
+                    Indexed::Unindexable { .. } => true,
+                },
+            )
         {
             return Ok(());
         }
@@ -75,29 +77,56 @@ impl IndexLayerJobHandler {
                 .block_on(store.put_checkpoints(&layer, chunk, &checkpoints))
                 .map_err(io::Error::other)
         };
-        let (listing, entries) =
-            spawn_blocking(move || index_stream(SyncIoBridge::new(reader), limits, store_chunk))
-                .await
-                .map_err(|e| Error::Execution(format!("index task failed: {e}")))?
-                .map_err(|e| match e.kind() {
-                    // The same bytes pass the same limits on every attempt.
-                    io::ErrorKind::FileTooLarge => {
-                        Error::Terminal(format!("layer {digest} is too large to index: {e}"))
-                    }
-                    _ => Error::Execution(format!("indexing layer {digest} failed: {e}")),
-                })?;
+        let walked = spawn_blocking(move || {
+            index_stream(Stored(SyncIoBridge::new(reader)), limits, store_chunk)
+        })
+        .await
+        .map_err(|e| Error::Execution(format!("index task failed: {e}")))?;
+        let (listing, entries) = match walked {
+            Ok(walked) => walked,
+            Err(e) => match e.downcast::<RegistryError>() {
+                // Storage failed, which a retry may clear.
+                Ok(e) => {
+                    return Err(Error::Execution(format!(
+                        "indexing layer {digest} failed: {e}"
+                    )));
+                }
+                // The same bytes fail the same way on every attempt: recorded,
+                // so asking for the listing answers why instead of indexing again.
+                Err(e) => {
+                    let refusal = Indexed::Unindexable {
+                        reason: e.to_string(),
+                    };
+                    self.metadata_store.put_listing(digest, &refusal).await?;
+                    return Err(Error::Terminal(format!(
+                        "layer {digest} cannot be indexed: {e}"
+                    )));
+                }
+            },
+        };
         for (chunk, entries) in entries.chunks(CHUNK_ENTRIES).enumerate() {
             self.metadata_store
                 .put_entries(digest, chunk, entries)
                 .await?;
         }
-        let entries = entries.len();
-        self.metadata_store.put_listing(digest, &listing).await?;
-        info!(
-            "Indexed layer {digest}: {entries} entries, {} checkpoint chunks",
-            listing.checkpoints.len()
-        );
+        let (entries, checkpoints) = (entries.len(), listing.checkpoints.len());
+        self.metadata_store
+            .put_listing(digest, &Indexed::Listing(listing))
+            .await?;
+        info!("Indexed layer {digest}: {entries} entries, {checkpoints} checkpoint chunks");
         Ok(())
+    }
+}
+
+/// The layer's bytes as storage serves them, a read error wrapped as the
+/// registry error it is, so it is told from a fault in the bytes.
+struct Stored<R>(R);
+
+impl<R: Read> Read for Stored<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .read(buf)
+            .map_err(|e| io::Error::new(e.kind(), RegistryError::from(e)))
     }
 }
 

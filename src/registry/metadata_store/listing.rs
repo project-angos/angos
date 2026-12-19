@@ -10,14 +10,14 @@ use angos_extension_service::LayerEntry;
 use angos_oci::Digest;
 use angos_storage::Error as StorageError;
 
-use crate::layer::{Checkpoints, Listing};
+use crate::layer::{Checkpoints, Indexed};
 use crate::registry::Error;
 use crate::registry::keys::DigestExt;
 use crate::registry::metadata_store::MetadataStore;
 
 impl MetadataStore {
     /// A layer's listing; `None` when it was never indexed.
-    pub async fn read_listing(&self, digest: &Digest) -> Result<Option<Listing>, Error> {
+    pub async fn read_listing(&self, digest: &Digest) -> Result<Option<Indexed>, Error> {
         match self.object_store().get(&digest.layer_listing_path()).await {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             Err(StorageError::NotFound) => Ok(None),
@@ -83,7 +83,7 @@ impl MetadataStore {
 
     /// Written after the chunks it describes: its presence is what marks the
     /// layer indexed.
-    pub async fn put_listing(&self, digest: &Digest, listing: &Listing) -> Result<(), Error> {
+    pub async fn put_listing(&self, digest: &Digest, listing: &Indexed) -> Result<(), Error> {
         let body = Bytes::from(serde_json::to_vec(listing)?);
         self.object_store()
             .put(&digest.layer_listing_path(), body)

@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::fs::create_dir_all;
 use std::io::{self, Cursor, Read, Write};
 use std::sync::Arc;
 
@@ -25,11 +26,11 @@ use angos_oci::request::PutManifestRequest;
 use angos_oci::{Digest, MediaType, Namespace, Reference};
 
 use crate::jobs::Queue;
-use crate::jobs::store::{ClaimMode, JobStore};
+use crate::jobs::store::{ClaimMode, Error as JobError, JobStore};
 use crate::layer::handler::IndexLayerJobHandler;
 use crate::layer::{
-    Checkpoints, IndexAction, IndexLayerPayload, IndexLimits, Listing, SecretScanner, classify,
-    elf, extract_gzip, index_stream, mime_type, pem,
+    Checkpoints, IndexAction, IndexLayerPayload, IndexLimits, Indexed, Listing, SecretScanner,
+    classify, elf, extract_gzip, index_stream, mime_type, pem,
 };
 use crate::policy::{ImagePolicy, PolicyConfig};
 use crate::registry::keys::DigestExt;
@@ -124,6 +125,14 @@ fn indexer(stack: &FsTestStack) -> IndexLayerJobHandler {
         stack.metadata_store.clone(),
         LIMITS,
     )
+}
+
+/// The layer's stored listing, which must be one.
+async fn stored_listing(stack: &FsTestStack, digest: &Digest) -> Listing {
+    match stack.metadata_store.read_listing(digest).await.unwrap() {
+        Some(Indexed::Listing(listing)) => listing,
+        other => panic!("a listing, not {other:?}"),
+    }
 }
 
 /// A registry over the `apps` repository and the job store it enqueues into.
@@ -550,12 +559,7 @@ async fn the_job_indexes_a_stored_layer_once() {
     let digest = put_layer(&stack, gzip(&layer_tar(16))).await;
     let handler = indexer(&stack);
     handler.index(&digest, false).await.unwrap();
-    let listing = stack
-        .metadata_store
-        .read_listing(&digest)
-        .await
-        .unwrap()
-        .expect("a listing");
+    let listing = stored_listing(&stack, &digest).await;
     assert_eq!(listing.chunks.len(), 1);
     let entries = stack.metadata_store.read_entries(&digest, 0).await.unwrap();
     assert_eq!(entries.len(), 9);
@@ -567,6 +571,72 @@ async fn the_job_indexes_a_stored_layer_once() {
         stack
             .metadata_store
             .read_listing(&gone)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Bytes indexing cannot walk are refused for good: the job fails terminally,
+/// the entries endpoint answers why instead of enqueueing it again, and only a
+/// forced walk, here under larger limits, tries the layer again.
+#[tokio::test]
+async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let config = owned_layer(&stack, &namespace, br#"{"os":"linux"}"#.to_vec()).await;
+    let error = indexer(&stack).index(&config, false).await.unwrap_err();
+    assert!(matches!(error, JobError::Terminal(_)), "{error}");
+
+    let (registry, job_store) = apps_registry(&stack);
+    let Err(error) = registry
+        .handle_list_layer_entries(LayerEntriesRequest {
+            namespace: namespace.clone(),
+            digest: config,
+            gzip: false,
+        })
+        .await
+    else {
+        panic!("a refusal");
+    };
+    assert!(matches!(error, RegistryError::Unindexable(_)), "{error}");
+    assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 0);
+
+    let layer = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
+    let few = IndexLayerJobHandler::new(
+        stack.blob_store.clone(),
+        stack.metadata_store.clone(),
+        IndexLimits {
+            max_entries: 1,
+            ..LIMITS
+        },
+    );
+    let error = few.index(&layer, false).await.unwrap_err();
+    assert!(matches!(error, JobError::Terminal(_)), "{error}");
+    let handler = indexer(&stack);
+    handler.index(&layer, false).await.unwrap();
+    assert!(matches!(
+        stack.metadata_store.read_listing(&layer).await.unwrap(),
+        Some(Indexed::Unindexable { .. })
+    ));
+    handler.index(&layer, true).await.unwrap();
+    assert_eq!(stored_listing(&stack, &layer).await.chunks.len(), 1);
+}
+
+/// A read that storage fails is retried, and leaves no refusal behind.
+#[tokio::test]
+async fn a_storage_failure_while_indexing_is_retried() {
+    let stack = fs_test_stack();
+    let digest = Digest::sha256_of_bytes(b"unreadable");
+    // A directory where the bytes belong opens, then fails every read.
+    let data = stack.dir.path().join("blob").join(digest.blob_path());
+    create_dir_all(data.join("entry")).unwrap();
+    let error = indexer(&stack).index(&digest, false).await.unwrap_err();
+    assert!(matches!(error, JobError::Execution(_)), "{error}");
+    assert!(
+        stack
+            .metadata_store
+            .read_listing(&digest)
             .await
             .unwrap()
             .is_none()
@@ -662,12 +732,7 @@ async fn an_older_listing_is_served_and_walked_again() {
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     let handler = indexer(&stack);
     handler.index(&digest, false).await.unwrap();
-    let mut listing = stack
-        .metadata_store
-        .read_listing(&digest)
-        .await
-        .unwrap()
-        .expect("a listing");
+    let mut listing = stored_listing(&stack, &digest).await;
     listing.version = 0;
     let mut entries = stack.metadata_store.read_entries(&digest, 0).await.unwrap();
     for entry in &mut entries {
@@ -680,7 +745,7 @@ async fn an_older_listing_is_served_and_walked_again() {
         .unwrap();
     stack
         .metadata_store
-        .put_listing(&digest, &listing)
+        .put_listing(&digest, &Indexed::Listing(listing))
         .await
         .unwrap();
 
@@ -817,12 +882,7 @@ async fn a_file_is_found_across_entry_chunks() {
         .unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&builder.into_inner().unwrap())).await;
     indexer(&stack).index(&digest, false).await.unwrap();
-    let listing = stack
-        .metadata_store
-        .read_listing(&digest)
-        .await
-        .unwrap()
-        .expect("a listing");
+    let listing = stored_listing(&stack, &digest).await;
     assert_eq!(listing.chunks.len(), 3);
     let (registry, _) = apps_registry(&stack);
 

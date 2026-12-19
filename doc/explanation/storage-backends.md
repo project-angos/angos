@@ -488,14 +488,15 @@ push-by-digest state.
 
 The one place a writer and a collector must agree is blob reclamation, and it
 is a marker protocol rather than a lock. A collector about to delete blob
-data publishes a run marker under `v2/gc/` naming the digest range it is
-working on, re-reads its own marker before the irreversible delete, and
+data publishes a run marker under `v2/gc/` whose key names the digest range
+it is working on, re-reads its own marker before the irreversible delete, and
 expires it a few seconds afterwards rather than removing it, so a writer whose
 reference landed after the run's last liveness listing still finds it. A
-writer that has just written its reference keys lists `v2/gc/` once: an
-unexpired run covering one of its digests means back off briefly, and an
-expired one is reaped where it is found, as scrub reaps those left at the end of
-its run. A push then re-checks that the blobs it references still have their
+writer that has just written its reference keys lists `v2/gc/` once and reads
+only the markers whose key covers one of its digests: an unexpired one means
+back off briefly, and the writer reaps an expired one where it finds it. Scrub
+reaps every other expired marker at the end of its run. A push then re-checks
+that the blobs it references still have their
 bytes, so a reclaim that missed its keys is caught however long they took to
 land and whatever the writer's clock says. Freshly written blob data and fresh reference keys are
 unconditionally live for a grace period, which is what lets uploads and
