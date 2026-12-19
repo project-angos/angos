@@ -30,16 +30,24 @@ use crate::scan::handler::ScanJobHandler;
 
 /// A built registry and what the server owns around it: the handle its
 /// queue-depth gauges refresh from when `[global.job_queue]` is configured,
-/// and otherwise the claim loops draining the in-process queue.
+/// and otherwise the pools of claim loops draining the in-process queue.
 pub struct BuiltRegistry {
     pub registry: Arc<Registry>,
     pub depth_refresh: Option<QueueDepthRefresh>,
-    pub in_process_loops: InProcessLoops,
+    pub claim_pools: Vec<ClaimPool>,
 }
 
-/// The claim loops draining the server's own job queue, and the handles that
-/// stop them. Holds no loop when `[global.job_queue]` leaves draining to
-/// `angos worker`.
+/// The claim loops one queue gets, built apart from spawning them so a reload
+/// refused after the build never starts them.
+pub struct ClaimPool {
+    job_store: Arc<JobStore>,
+    handler: Arc<dyn JobHandler>,
+    queue: Queue,
+    count: NonZeroUsize,
+}
+
+/// The claim loops draining the server's own job queue. Dropping them stops
+/// their claiming, so a displaced generation finishes only what it holds.
 #[derive(Default)]
 pub struct InProcessLoops {
     shutdown: CancellationToken,
@@ -47,28 +55,19 @@ pub struct InProcessLoops {
 }
 
 impl InProcessLoops {
-    fn spawn(
-        &self,
-        job_store: &Arc<JobStore>,
-        handler: Arc<dyn JobHandler>,
-        queue: Queue,
-        count: NonZeroUsize,
-    ) {
-        for handler in repeat_n(handler, count.get()) {
-            self.tracker.spawn(claim_loop(
-                job_store.clone(),
-                handler,
-                queue,
-                self.shutdown.clone(),
-            ));
+    pub fn spawn(pools: Vec<ClaimPool>) -> Self {
+        let loops = Self::default();
+        for pool in pools {
+            for handler in repeat_n(pool.handler, pool.count.get()) {
+                loops.tracker.spawn(claim_loop(
+                    pool.job_store.clone(),
+                    handler,
+                    pool.queue,
+                    loops.shutdown.clone(),
+                ));
+            }
         }
-    }
-
-    /// Stop claiming, without waiting on the jobs in flight. Used for the
-    /// generation a reload displaces, which finishes what it holds while the
-    /// generation replacing it claims the rest.
-    pub fn cancel(&self) {
-        self.shutdown.cancel();
+        loops
     }
 
     /// Stop claiming and wait up to `grace` for the jobs in flight, which
@@ -82,41 +81,52 @@ impl InProcessLoops {
     }
 }
 
-/// Spawn the claim loops draining `job_store`. Replication drains only when a
+impl Drop for InProcessLoops {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+/// The claim pools draining `job_store`. Replication drains only when a
 /// downstream is configured: an always-empty queue would just storm the object
 /// store with `LIST`s.
-fn spawn_in_process_loops(
+fn in_process_pools(
     job_store: &Arc<JobStore>,
     resolver: &Arc<RepositoryResolver>,
     blob_store: &Arc<BlobStore>,
     metadata_store: &Arc<MetadataStore>,
     event_dispatcher: Option<Arc<EventDispatcher>>,
     global: &GlobalConfig,
-) -> InProcessLoops {
-    let loops = InProcessLoops::default();
+) -> Vec<ClaimPool> {
+    let pool = |handler: Arc<dyn JobHandler>, queue, count| ClaimPool {
+        job_store: job_store.clone(),
+        handler,
+        queue,
+        count,
+    };
 
-    // Any image may be indexed on demand, so the queue always drains.
-    loops.spawn(
-        job_store,
-        Arc::new(IndexLayerJobHandler::new(
-            blob_store.clone(),
-            metadata_store.clone(),
-            global.index_limits(),
-        )),
-        Queue::Index,
-        global.max_concurrent_index_jobs,
-    );
-    loops.spawn(
-        job_store,
-        Arc::new(CacheFillJobHandler::new(
-            resolver.clone(),
-            blob_store.clone(),
-            metadata_store.clone(),
-            event_dispatcher,
-        )),
-        Queue::Cache,
-        global.max_concurrent_cache_jobs,
-    );
+    let mut pools = vec![
+        // Any image may be indexed on demand, so the queue always drains.
+        pool(
+            Arc::new(IndexLayerJobHandler::new(
+                blob_store.clone(),
+                metadata_store.clone(),
+                global.index_limits(),
+            )),
+            Queue::Index,
+            global.max_concurrent_index_jobs,
+        ),
+        pool(
+            Arc::new(CacheFillJobHandler::new(
+                resolver.clone(),
+                blob_store.clone(),
+                metadata_store.clone(),
+                event_dispatcher,
+            )),
+            Queue::Cache,
+            global.max_concurrent_cache_jobs,
+        ),
+    ];
 
     let any_downstream = resolver
         .values()
@@ -124,8 +134,7 @@ fn spawn_in_process_loops(
     if any_downstream {
         // Mesh cycles terminate: only state-changing writes dispatch, and
         // receiver-side no-op suppression stops any remaining replays.
-        loops.spawn(
-            job_store,
+        pools.push(pool(
             Arc::new(ReplicationJobHandler::new(
                 resolver.clone(),
                 blob_store.clone(),
@@ -133,10 +142,10 @@ fn spawn_in_process_loops(
             )),
             Queue::Replication,
             global.max_concurrent_replication_jobs,
-        );
+        ));
     }
 
-    loops
+    pools
 }
 
 /// Build the runtime `Registry` and the job queue it enqueues into. With
@@ -162,8 +171,8 @@ pub async fn build_registry(
 
     // With [global.job_queue] the jobs survive a restart and `angos worker`
     // drains them; without it the queue lives beside the metadata store and
-    // the loops spawned here drain it until the server stops them.
-    let (job_store, depth_refresh, in_process_loops) =
+    // the server drains it through the pools built here.
+    let (job_store, depth_refresh, mut claim_pools) =
         if let Some(jq_config) = &config.global.job_queue {
             let claim_mode = ensure_claim_support(&metadata_store).await?;
             let job_store = Arc::new(JobStore::with_retry_policy(
@@ -177,7 +186,7 @@ pub async fn build_registry(
                 period: Duration::from_secs(jq_config.pending_refresh_interval_secs),
                 ready_horizon_secs: jq_config.pending_ready_horizon_secs,
             };
-            (job_store, Some(refresh), InProcessLoops::default())
+            (job_store, Some(refresh), Vec::new())
         } else {
             // Atomic mode: in-process draining runs no startup probe to pick one.
             let job_store = Arc::new(JobStore::new(
@@ -185,7 +194,7 @@ pub async fn build_registry(
                 "in-process",
                 ClaimMode::Atomic,
             ));
-            let loops = spawn_in_process_loops(
+            let pools = in_process_pools(
                 &job_store,
                 &repositories,
                 &blob_backend,
@@ -193,7 +202,7 @@ pub async fn build_registry(
                 event_dispatcher.clone(),
                 &config.global,
             );
-            (job_store, None, loops)
+            (job_store, None, pools)
         };
 
     let registry_config = RegistryConfig {
@@ -217,28 +226,28 @@ pub async fn build_registry(
         repositories,
         registry_config,
     );
-    // The scan handler pushes reports through the registry, so its loops can
-    // only start once the registry exists.
+    // The scan handler pushes reports through the registry, so its pool can
+    // only be built once the registry exists.
     if let Some(scan) = &config.global.scan
         && config.global.job_queue.is_none()
     {
-        in_process_loops.spawn(
-            &job_store,
-            Arc::new(ScanJobHandler::new(
+        claim_pools.push(ClaimPool {
+            job_store,
+            handler: Arc::new(ScanJobHandler::new(
                 registry.clone(),
                 blob_backend,
                 metadata_store,
                 scan,
             )?),
-            Queue::Scan,
-            config.global.max_concurrent_scan_jobs,
-        );
+            queue: Queue::Scan,
+            count: config.global.max_concurrent_scan_jobs,
+        });
     }
 
     Ok(BuiltRegistry {
         registry,
         depth_refresh,
-        in_process_loops,
+        claim_pools,
     })
 }
 
@@ -256,7 +265,7 @@ mod tests {
     use angos_oci::{Namespace, Tag};
     use angos_oci_client::RegistryClient;
 
-    use super::{InProcessLoops, spawn_in_process_loops};
+    use super::{InProcessLoops, in_process_pools};
     use crate::configuration::GlobalConfig;
     use crate::jobs::Queue;
     use crate::jobs::store::{ClaimMode, JobEnvelope, JobStore};
@@ -299,14 +308,14 @@ mod tests {
             "in-process",
             ClaimMode::Atomic,
         ));
-        let loops = spawn_in_process_loops(
+        let loops = InProcessLoops::spawn(in_process_pools(
             &job_store,
             &resolver,
             &blob_store,
             &metadata_store,
             None,
             &GlobalConfig::default(),
-        );
+        ));
         let registry = Registry::new(
             blob_store.clone(),
             metadata_store.clone(),

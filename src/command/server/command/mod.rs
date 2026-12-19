@@ -75,7 +75,7 @@ impl Command {
         let BuiltRegistry {
             registry,
             depth_refresh,
-            in_process_loops,
+            claim_pools,
         } = setup::build_registry(config, &auth_cache).await?;
         let context = ServerContext::new(config, &auth_cache, registry)?;
 
@@ -111,7 +111,7 @@ impl Command {
         Ok(Command {
             listener,
             pending_refresh,
-            in_process_loops: ArcSwap::from_pointee(in_process_loops),
+            in_process_loops: ArcSwap::from_pointee(InProcessLoops::spawn(claim_pools)),
         })
     }
 
@@ -120,27 +120,12 @@ impl Command {
         let BuiltRegistry {
             registry,
             depth_refresh,
-            in_process_loops,
+            claim_pools,
         } = setup::build_registry(config, &auth_cache).await?;
-
-        match (&self.pending_refresh, depth_refresh) {
-            // The tickers read this on their next tick, so the gauges describe
-            // the store the reloaded registry enqueues into.
-            (Some(task), Some(refresh)) => task.refresh.store(Arc::new(refresh)),
-            (Some(_), None) | (None, Some(_)) => warn!(
-                "Enabling or disabling [global.job_queue] at runtime is not supported; \
-                 restart angos for the new configuration to take effect."
-            ),
-            (None, None) => {}
-        }
-
         let context = ServerContext::new(config, &auth_cache, registry)?;
-        // The displaced loops stop claiming and finish what they hold. Both
-        // generations share the store's keys, so nothing enqueued is lost.
-        self.in_process_loops
-            .swap(Arc::new(in_process_loops))
-            .cancel();
 
+        // The TLS reload is the last step that can fail, and it fails before
+        // swapping anything, so a refused configuration changes nothing.
         match (&self.listener, &config.server) {
             (ServiceListener::Insecure(listener), ServerConfig::Insecure(server_config)) => {
                 listener.notify_config_change(server_config, context);
@@ -163,6 +148,22 @@ impl Command {
                 );
             }
         }
+
+        match (&self.pending_refresh, depth_refresh) {
+            // The tickers read this on their next tick, so the gauges describe
+            // the store the reloaded registry enqueues into.
+            (Some(task), Some(refresh)) => task.refresh.store(Arc::new(refresh)),
+            (Some(_), None) | (None, Some(_)) => warn!(
+                "Enabling or disabling [global.job_queue] at runtime is not supported; \
+                 restart angos for the new configuration to take effect."
+            ),
+            (None, None) => {}
+        }
+
+        // The displaced loops stop claiming and finish what they hold. Both
+        // generations share the store's keys, so nothing enqueued is lost.
+        self.in_process_loops
+            .store(Arc::new(InProcessLoops::spawn(claim_pools)));
 
         Ok(())
     }

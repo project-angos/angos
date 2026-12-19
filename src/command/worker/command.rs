@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::iter::zip;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -206,9 +207,11 @@ impl ConfigNotifier for Command {
                 return false;
             }
         };
+        // Every queue is built before any is swapped, so a refusal switches none.
+        let mut rebuilt = Vec::with_capacity(self.queues.len());
         for runner in &self.queues {
             match context.components_for(runner.queue) {
-                Ok(components) => runner.inner.store(Arc::new(components)),
+                Ok(components) => rebuilt.push(components),
                 Err(e) => {
                     error!(
                         "Failed to rebuild the {} queue on reload: {e}",
@@ -217,6 +220,9 @@ impl ConfigNotifier for Command {
                     return false;
                 }
             }
+        }
+        for (runner, components) in zip(&self.queues, rebuilt) {
+            runner.inner.store(Arc::new(components));
         }
         true
     }
@@ -327,16 +333,21 @@ impl WorkerContext {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::iter::zip;
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use humantime::Duration as HumanDuration;
     use tempfile::TempDir;
 
     use angos_storage::ObjectStore;
     use angos_storage::fs::Backend as StorageFsBackend;
 
-    use super::{WorkerContext, resolve_queues};
+    use super::{Command, Components, Options, WorkerContext, resolve_queues};
     use crate::cache_fill::CACHE_FETCH_BLOB_KIND;
+    use crate::configuration::Configuration;
     use crate::configuration::global::GlobalConfig;
+    use crate::configuration::reloader::ConfigNotifier;
     use crate::jobs::Queue;
     use crate::jobs::store::{ClaimMode, JobEnvelope, JobQueueConfig, JobStore};
     use crate::metrics_provider;
@@ -345,6 +356,7 @@ mod tests {
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::{Registry, RegistryConfig};
     use crate::replication::REPLICATION_PUSH_MANIFEST_KIND;
+    use crate::test_fixtures::configuration::parse_config;
 
     #[test]
     fn resolve_queues_defaults_to_scan_only_when_a_scanner_is_configured() {
@@ -466,5 +478,69 @@ mod tests {
             !Arc::ptr_eq(&a, &b),
             "each queue must get its own JobStore consumer"
         );
+    }
+
+    /// A worker configuration over filesystem stores in `dir`, with `extra`
+    /// appended after `[global.job_queue]`.
+    fn worker_config(dir: &TempDir, extra: &str) -> Configuration {
+        metrics_provider::initialize_metrics();
+        parse_config(&format!(
+            r#"
+            [blob_store.fs]
+            root_dir = "{root}/blobs"
+
+            [metadata_store.fs]
+            root_dir = "{root}/meta"
+
+            [cache.memory]
+
+            [server]
+            bind_address = "127.0.0.1"
+            port = 8080
+
+            [global]
+            update_pull_time = false
+
+            [global.job_queue]
+
+            {extra}
+        "#,
+            root = dir.path().display(),
+        ))
+        .unwrap()
+    }
+
+    /// The scan queue comes last by default, so the earlier queues are built
+    /// before the missing scanner refuses the reload.
+    #[tokio::test]
+    async fn a_reload_refused_by_one_queue_switches_none() {
+        let dir = TempDir::new().unwrap();
+        let options = Options {
+            queue: Vec::new(),
+            poll_interval: HumanDuration::from(Duration::from_secs(1)),
+        };
+        let with_scanner = worker_config(
+            &dir,
+            r#"
+            [global.scan]
+            url = "http://127.0.0.1:1"
+        "#,
+        );
+        let command = Command::new(&options, &with_scanner).await.unwrap();
+        let running: Vec<Arc<Components>> = command
+            .queues
+            .iter()
+            .map(|runner| runner.inner.load_full())
+            .collect();
+
+        assert!(!command.notify_config_change(&worker_config(&dir, "")).await);
+
+        for (runner, components) in zip(&command.queues, &running) {
+            assert!(
+                Arc::ptr_eq(&runner.inner.load_full(), components),
+                "the {} queue switched on a refused reload",
+                runner.queue
+            );
+        }
     }
 }
