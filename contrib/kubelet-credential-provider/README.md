@@ -36,7 +36,10 @@ binary in place, and the kubelet is restarted only after a new binary lands.
 The installer does not touch kubelet flags. Point the kubelet at the plugin with
 `--image-credential-provider-config` and `--image-credential-provider-bin-dir`
 through whatever bootstraps your nodes: rewriting a unit file from a DaemonSet
-would fight the distribution that owns it. Note also that a first rollout
+would fight the distribution that owns it. From Kubernetes 1.33 the nodes also
+need the RBAC grant for the token audience that
+[Configure Kubernetes OIDC](../../doc/how-to/configure-kubernetes-oidc.md#pulling-images-with-the-kubelet)
+shows. Note also that a first rollout
 restarts the kubelet on every node at once, so apply it to a `nodeSelector`
 subset first if that matters to you.
 
