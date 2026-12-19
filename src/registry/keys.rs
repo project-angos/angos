@@ -7,6 +7,7 @@
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 use angos_oci::{Algorithm, Digest, Namespace, Tag, UploadSessionId};
 
@@ -338,6 +339,25 @@ pub fn parse_referrer_record(key: &str) -> Option<(Digest, Digest)> {
 pub fn parse_layer_key(key: &str) -> Option<Digest> {
     let mut parts = key.strip_prefix(LAYERS_ROOT)?.strip_prefix('/')?.split('/');
     parse_sharded(parts.next()?, parts.next()?, parts.next()?)
+}
+
+/// A run marker's name below [`GC_ROOT`], `<algo>.<hash>[_<algo>.<hash>]_<id>`:
+/// the inclusive range it covers, then a unique id. A single-digest run omits
+/// the end, which keeps a sha512 name within a file name's 255 bytes.
+pub fn gc_run_name(start: &Digest, end: &Digest, id: Uuid) -> String {
+    if start == end {
+        format!("{}_{id}", ref_digest_name(start))
+    } else {
+        format!("{}_{}_{id}", ref_digest_name(start), ref_digest_name(end))
+    }
+}
+
+/// The inclusive range a [`gc_run_name`] covers; `None` for the bare-UUID name
+/// an older version wrote, whose range only its body records.
+pub fn parse_gc_run_name(name: &str) -> Option<(Digest, Digest)> {
+    let (range, _) = name.rsplit_once('_')?;
+    let (start, end) = range.split_once('_').unwrap_or((range, range));
+    Some((parse_ref_digest(start)?, parse_ref_digest(end)?))
 }
 
 /// The file name of an immutable tag's claim in its entry directory.

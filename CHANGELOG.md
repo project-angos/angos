@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `[global] reference_write_concurrency`, 64 by default, sets how many reference keys a manifest push or pull-through fill writes at once.
 
+### Fixed
+
+- A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind; scrub reaps the rest at the end of its run.
+
 ### Security
 
 - Basic-auth password checks run off the request threads, at most one per CPU core, so a flood of `Authorization: Basic` headers no longer stalls other requests; a registry with no identity configured runs none.

@@ -1,14 +1,14 @@
 //! The blob-reclamation marker protocol: the one place a writer and the
 //! collector must agree, with no lock.
 //!
-//! A collector about to delete blob data publishes a [`GcRun`] naming its
-//! digest range, re-reads that marker before the irreversible delete, and
-//! expires it afterwards; a writer that has just written reference keys lists
-//! `v2/gc/` once and backs off on an unexpired run covering one of its
-//! digests. Either the writer's reference completed before the collector's
-//! liveness listing (the key is younger than the grace period, so the blob
-//! reads live), or it completed after, in which case the marker was still
-//! visible to the writer's check.
+//! A collector about to delete blob data publishes a [`GcRun`] whose key and
+//! body both name its digest range, re-reads that marker before the
+//! irreversible delete, and expires it afterwards; a writer that has just
+//! written reference keys lists `v2/gc/` once and backs off on an unexpired
+//! run covering one of its digests. Either the writer's reference completed
+//! before the collector's liveness listing (the key is younger than the grace
+//! period, so the blob reads live), or it completed after, in which case the
+//! marker was still visible to the writer's check.
 //!
 //! That last part is why a finished run expires its marker instead of removing
 //! it: a writer whose reference landed after the run's last liveness listing
@@ -30,7 +30,7 @@ use angos_oci::Digest;
 use angos_storage::Error as StorageError;
 
 use crate::registry::Error;
-use crate::registry::keys::GC_ROOT;
+use crate::registry::keys::{GC_ROOT, gc_run_name, parse_gc_run_name};
 use crate::registry::metadata_store::MetadataStore;
 
 /// Attempts and jittered backoff for a writer waiting out a collector run; a
@@ -74,10 +74,21 @@ impl MetadataStore {
     }
 
     /// Whether an unexpired collector run covers any of `digests`, reaping the
-    /// expired markers it reads on the way: one read per marker.
+    /// expired markers it reads on the way. A marker's name spells its range,
+    /// so only a covering marker, or a range-less one, costs a read.
     pub async fn gc_blocked(&self, digests: &[&Digest]) -> Result<bool, Error> {
+        let covers = |start: &Digest, end: &Digest| {
+            digests
+                .iter()
+                .any(|digest| start <= *digest && *digest <= end)
+        };
         let mut runs = self.object_store().list_all(GC_ROOT);
         while let Some(run) = runs.try_next().await? {
+            if let Some((start, end)) = parse_gc_run_name(&run)
+                && !covers(&start, &end)
+            {
+                continue;
+            }
             let key = format!("{GC_ROOT}/{run}");
             let raw = match self.object_store().get(&key).await {
                 Ok(raw) => raw,
@@ -96,14 +107,29 @@ impl MetadataStore {
                 let _ = self.object_store().delete(&key).await;
                 continue;
             }
-            if digests
-                .iter()
-                .any(|digest| run.start <= **digest && **digest <= run.end)
-            {
+            if covers(&run.start, &run.end) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Delete every expired run marker. A writer only reaps the markers
+    /// covering its own digests, so scrub reaps the rest at the end of a run.
+    pub async fn gc_reap_expired(&self) -> Result<(), Error> {
+        let mut runs = self.object_store().list_all(GC_ROOT);
+        while let Some(run) = runs.try_next().await? {
+            let key = format!("{GC_ROOT}/{run}");
+            let raw = match self.object_store().get(&key).await {
+                Ok(raw) => raw,
+                Err(StorageError::NotFound) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if serde_json::from_slice::<GcRun>(&raw).is_ok_and(|run| run.expires_at < Utc::now()) {
+                let _ = self.object_store().delete(&key).await;
+            }
+        }
+        Ok(())
     }
 
     /// Collector side: run `body` under a marker covering `start..=end`,
@@ -125,7 +151,7 @@ impl MetadataStore {
     /// because safety rests on [`Self::gc_refresh`], not on the timer.
     async fn gc_claim(&self, start: &Digest, end: &Digest) -> Result<GcClaim, Error> {
         let claim = GcClaim {
-            key: format!("{GC_ROOT}/{}", Uuid::new_v4()),
+            key: format!("{GC_ROOT}/{}", gc_run_name(start, end, Uuid::new_v4())),
             instance: Uuid::new_v4().to_string(),
             start: start.clone(),
             end: end.clone(),
@@ -209,11 +235,16 @@ impl MetadataStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    use bytes::Bytes;
+    use chrono::{TimeDelta, Utc};
     use tokio::time::sleep;
+    use uuid::Uuid;
 
-    use angos_oci::{Digest, MediaType, Namespace, Reference, Tag, UploadSessionId};
+    use angos_oci::{Algorithm, Digest, MediaType, Namespace, Reference, Tag, UploadSessionId};
+    use angos_storage::test_util::StoreOp;
 
     use crate::command::maintenance::action::Action;
     use crate::command::maintenance::executor::ActionSink;
@@ -221,9 +252,11 @@ mod tests {
     use crate::registry::Error;
     use crate::registry::blob_ownership::{GrantOutcome, grant_existing, promote_and_grant};
     use crate::registry::keys::{GC_ROOT, NamespaceExt};
+    use crate::registry::metadata_store::gc::GcRun;
     use crate::registry::metadata_store::{LinkKind, MetadataStore, Settings};
     use crate::registry::test_utils::{
-        FSRegistryTestCase, RegistryTestCase, put_blob_direct, put_manifest_direct, upload_blob,
+        FSRegistryTestCase, RegistryTestCase, counting_metadata_store, put_blob_direct,
+        put_manifest_direct, upload_blob,
     };
 
     /// How long a released marker keeps blocking `store`, as a std duration
@@ -310,6 +343,80 @@ mod tests {
                 .items
                 .is_empty(),
             "the writer that read the marker expired must have reaped it"
+        );
+    }
+
+    /// A marker's name spells its range, so a writer reads only the markers
+    /// covering one of its digests, a digest strictly inside a range included.
+    #[tokio::test]
+    async fn a_writer_reads_only_the_markers_covering_its_digests() {
+        let case = FSRegistryTestCase::new();
+        let (store, marker_reads) = counting_metadata_store(
+            case.metadata_store().object_store().clone(),
+            |op| matches!(op, StoreOp::Get { key } if key.starts_with(GC_ROOT)),
+        );
+        let mut digests: Vec<Digest> = (0..5)
+            .map(|index| Digest::sha256_of_bytes(format!("gc-range-{index}").as_bytes()))
+            .collect();
+        digests.sort();
+
+        let range = store.gc_claim(&digests[0], &digests[2]).await.unwrap();
+        let single = store.gc_claim(&digests[3], &digests[3]).await.unwrap();
+        assert!(
+            !store.gc_blocked(&[&digests[4]]).await.unwrap(),
+            "a digest past every run's range must not be blocked"
+        );
+        assert_eq!(
+            marker_reads.load(Ordering::SeqCst),
+            0,
+            "a writer must not read a marker whose name excludes its digests"
+        );
+        assert!(
+            store.gc_blocked(&[&digests[1]]).await.unwrap(),
+            "a digest inside the run's range must be blocked"
+        );
+        store.gc_release(range).await.unwrap();
+        store.gc_release(single).await.unwrap();
+    }
+
+    /// A single-digest name stays within a file name's 255 bytes even for a
+    /// sha512 digest, so the filesystem backend can still reclaim one.
+    #[tokio::test]
+    async fn a_sha512_run_marker_fits_a_file_name() {
+        let case = FSRegistryTestCase::new();
+        let store = case.metadata_store();
+        let digest = Digest::with_algorithm(Algorithm::Sha512, &"ab".repeat(64)).unwrap();
+
+        let claim = store
+            .gc_claim(&digest, &digest)
+            .await
+            .expect("a sha512 run marker must be publishable on a filesystem");
+        store.gc_release(claim).await.unwrap();
+    }
+
+    /// An older version names its marker by a bare UUID and records the range
+    /// only in the body, so a writer still reads it and backs off.
+    #[tokio::test]
+    async fn an_older_range_less_marker_still_blocks_a_covered_writer() {
+        let case = FSRegistryTestCase::new();
+        let store = case.metadata_store();
+        let digest = Digest::sha256_of_bytes(b"gc-older-marker");
+        let body = serde_json::to_vec(&GcRun {
+            start: digest.clone(),
+            end: digest.clone(),
+            expires_at: Utc::now() + TimeDelta::seconds(60),
+            instance: "older".to_string(),
+        })
+        .unwrap();
+        store
+            .object_store()
+            .put(&format!("{GC_ROOT}/{}", Uuid::new_v4()), Bytes::from(body))
+            .await
+            .unwrap();
+
+        assert!(
+            store.gc_blocked(&[&digest]).await.unwrap(),
+            "a covering range-less marker must block a writer"
         );
     }
 
