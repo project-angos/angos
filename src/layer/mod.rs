@@ -657,6 +657,15 @@ impl Listing {
     }
 }
 
+/// What indexing stored for a layer: its listing, or why its bytes cannot be
+/// walked, which another attempt would only repeat.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Indexed {
+    Listing(Listing),
+    Unindexable { reason: String },
+}
+
 /// One chunk of the inflater's checkpoints, stored next to the listing with
 /// each window base64-encoded.
 #[derive(Debug, Default, Serialize, Deserialize)]

@@ -23,7 +23,7 @@ use angos_extension_service::{
 use angos_oci::{Digest, Namespace};
 
 use crate::jobs::Queue;
-use crate::layer::{self, IndexLayerPayload, Listing, elf, pem};
+use crate::layer::{self, IndexLayerPayload, Indexed, Listing, elf, pem};
 use crate::registry::{Error, Registry};
 
 /// The boxed reader a layer file streams through. The gzip decode path is
@@ -31,8 +31,9 @@ use crate::registry::{Error, Registry};
 pub type LayerFileReader = Pin<Box<dyn AsyncRead + Send>>;
 
 impl Registry {
-    /// The listing, or 202 while the index job it enqueues runs; 404 for a
-    /// layer the namespace does not own, like the blob itself.
+    /// The listing, or 202 while the index job it enqueues runs; 422 for a
+    /// layer that job could not walk, and 404 for a layer the namespace does
+    /// not own, like the blob itself.
     #[instrument(skip(self))]
     pub async fn handle_list_layer_entries(
         &self,
@@ -77,6 +78,10 @@ impl Registry {
                 .enqueue(layer::build_envelope(&payload)?)
                 .await?;
             return Ok(LayerEntries::Indexing);
+        };
+        let listing = match listing {
+            Indexed::Listing(listing) => listing,
+            Indexed::Unindexable { reason } => return Err(Error::Unindexable(reason)),
         };
         // An older version's listing serves as it is while a job walks the layer
         // again, unless another did first.
@@ -205,11 +210,10 @@ impl Registry {
         if !self.metadata_store.can_read(namespace, digest).await? {
             return Err(Error::BlobUnknown);
         }
-        let listing = self
-            .metadata_store
-            .read_listing(digest)
-            .await?
-            .ok_or(Error::NotFound)?;
+        let Some(Indexed::Listing(listing)) = self.metadata_store.read_listing(digest).await?
+        else {
+            return Err(Error::NotFound);
+        };
         let entry = match self.layer_entry(digest, &listing, path, |_| true).await? {
             Some(entry) if entry.kind == EntryKind::File => Some(entry),
             Some(LayerEntry {

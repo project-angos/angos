@@ -51,6 +51,10 @@ pub enum Error {
     Unsupported,
     #[error("range not satisfiable")]
     RangeNotSatisfiable,
+    /// A layer whose bytes indexing cannot walk; asking again gives the same
+    /// answer.
+    #[error("layer cannot be indexed: {0}")]
+    Unindexable(String),
     #[error("resource not found")]
     NotFound,
     /// A concurrent writer won the compare-and-set and the retry budget ran
@@ -141,6 +145,10 @@ impl Error {
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 ErrorCode::SizeInvalid.as_str(),
             ),
+            Error::Unindexable(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ErrorCode::Unsupported.as_str(),
+            ),
             // A refused write (an immutable tag, a concurrent-writer CAS
             // conflict) answers 409 under the spec code closest to it.
             Error::Conflict(_) => (StatusCode::CONFLICT, ErrorCode::Denied.as_str()),
@@ -186,6 +194,7 @@ impl Error {
             Error::BlobReferenced
             | Error::ManifestBodyTooLarge { .. }
             | Error::BlobBodyTooLarge { .. }
+            | Error::Unindexable(_)
             | Error::Io(_)
             | Error::Serde(_) => Some(self.to_string()),
             Error::BlobUnknown
