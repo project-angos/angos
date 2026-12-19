@@ -122,16 +122,17 @@ where
     Ok(request_body)
 }
 
-/// The manifest stored at `digest`. `Ok(None)` when the blob is absent or its
-/// body does not parse; a backend fault propagates instead, so a caller
-/// cascading a delete cannot mistake an outage for a manifest with no children.
+/// The manifest stored at `digest`. `Ok(None)` when the blob is absent, too
+/// large to be a manifest, or does not parse; a backend fault propagates
+/// instead, so a caller cascading a delete cannot mistake an outage for a
+/// manifest with no children.
 pub async fn read_manifest(
     blob_store: &BlobStore,
     digest: &Digest,
 ) -> Result<Option<Manifest>, Error> {
     match blob_store.read(digest).await {
         Ok(body) => Ok(Manifest::from_slice(&body).ok()),
-        Err(Error::BlobUnknown) => Ok(None),
+        Err(Error::BlobUnknown | Error::ManifestBodyTooLarge { .. }) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -2523,7 +2524,7 @@ mod tests {
     impl StoreHook for FailReadsOf {
         async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
             match op {
-                StoreOp::Get { key } if key == self.key => {
+                StoreOp::Get { key } | StoreOp::GetStream { key } if key == self.key => {
                     Err(StorageError::Backend("store is down".to_string()))
                 }
                 StoreOp::List { prefix } if prefix == self.key => {
@@ -2853,6 +2854,24 @@ mod tests {
                 .await
                 .is_err()
             );
+        })
+        .await;
+    }
+
+    /// A digest delete reads the body to find its subject, and the client
+    /// chooses the digest, so a layer too large to be a manifest reads as none.
+    #[tokio::test]
+    async fn a_digest_delete_naming_a_layer_larger_than_a_manifest_is_accepted() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+            let layer = vec![b'x'; DEFAULT_MAX_MANIFEST_SIZE_BYTES + 1];
+            let digest = upload_blob(registry, namespace, &layer).await;
+
+            registry
+                .remove_manifest(None, None, namespace, &Reference::Digest(digest))
+                .await
+                .expect("a blob too large to be a manifest is no manifest to delete");
         })
         .await;
     }

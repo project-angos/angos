@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use chrono::{DateTime, Utc};
 use futures_util::future::join;
 use futures_util::stream::{self, StreamExt};
-use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 use tracing::{debug, info, instrument, warn};
 
@@ -25,8 +24,8 @@ use angos_oci::response::{DeleteManifestOutcome, PutManifestOutcome};
 use angos_oci::{Content, Digest, Manifest, Namespace, Reference, Tag};
 use angos_oci_client::{RegistryClient, UploadSession};
 
+use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::replication::{Error, ReplicationDownstream};
 
@@ -275,23 +274,15 @@ async fn push_child_once(
         .clone();
     cell.get_or_try_init(|| async {
         // A manifest PUT only checks that a child's bytes exist, never that
-        // they parse, so a child may name a layer of any size; the size comes
-        // with the stream and is the cheap question, asked first.
-        let (mut reader, size) = ctx.blob_store.reader(child, None).await.map_err(|e| {
-            Error::Internal(format!("failed to open local manifest blob '{child}': {e}"))
-        })?;
-        if size > DEFAULT_MAX_MANIFEST_SIZE_BYTES as u64 {
-            return Err(Error::InvalidManifest(format!(
-                "index child '{child}' is {size} bytes, over the \
-                 {DEFAULT_MAX_MANIFEST_SIZE_BYTES}-byte manifest limit"
-            )));
-        }
-        let mut child_body = Vec::new();
-        reader.read_to_end(&mut child_body).await.map_err(|e| {
-            Error::Internal(format!("failed to read local manifest blob '{child}': {e}"))
+        // they parse, so a child may name a layer of any size.
+        let child_body = ctx.blob_store.read(child).await.map_err(|e| match e {
+            RegistryError::ManifestBodyTooLarge { limit } => Error::InvalidManifest(format!(
+                "index child '{child}' is over the {limit}-byte manifest limit"
+            )),
+            e => Error::Internal(format!("failed to read local manifest blob '{child}': {e}")),
         })?;
         Box::pin(push_reached(ctx, pushed, child, None, child_body)).await?;
-        Ok(())
+        Ok::<_, Error>(())
     })
     .await?;
     Ok(())

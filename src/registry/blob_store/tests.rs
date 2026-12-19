@@ -350,6 +350,26 @@ async fn the_empty_blob_reads_as_present() {
     .await;
 }
 
+/// Clients name some of the digests read whole, so a layer named where a
+/// manifest belongs is refused instead of buffered.
+#[tokio::test]
+async fn read_refuses_a_blob_larger_than_a_manifest() {
+    for_each_backend(async |tc| {
+        let store = BlobStore::new(tc.blob_store().object_store().clone(), None)
+            .with_max_manifest_size_bytes(4);
+        let at_limit = seed_blob(&store, b"four", Algorithm::Sha256).await;
+        let over_limit = seed_blob(&store, b"five!", Algorithm::Sha256).await;
+
+        assert_eq!(store.read(&at_limit).await.unwrap(), b"four");
+        let refused = store.read(&over_limit).await;
+        assert!(
+            matches!(refused, Err(Error::ManifestBodyTooLarge { limit: 4 })),
+            "{refused:?}"
+        );
+    })
+    .await;
+}
+
 /// An append that fails after durably writing bytes leaves the staging object
 /// longer than the checkpoint records, and the resume that follows hashes only
 /// its own bytes, so the digest matches while the stored bytes do not.

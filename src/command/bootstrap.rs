@@ -91,7 +91,8 @@ pub async fn build_context(
         config
             .blob_store
             .build_backend()?
-            .with_namespace_walk_concurrency(global.namespace_walk_concurrency),
+            .with_namespace_walk_concurrency(global.namespace_walk_concurrency)
+            .with_max_manifest_size_bytes(global.max_manifest_size_bytes()),
     );
     let metadata_store = Arc::new(MetadataStore::new(
         build_object_store(&config.resolve_registry_storage())?,
