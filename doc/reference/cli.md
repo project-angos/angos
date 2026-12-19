@@ -311,6 +311,22 @@ request is checked against `[scanner] token` when one is set. See
 
 ---
 
+### validate
+
+Load the configuration and check it as a start or a reload does, then exit.
+
+```bash
+angos -c config.toml validate
+```
+
+Every source is read and merged, and every `from_secret` and `from_configmap`
+reference resolved, so a configuration with Kubernetes sources or references
+needs the same API access as the registry. Storage, caches and listeners are not
+touched. Exits 0 with `The configuration is valid`, or 1 with the error a reload
+would log as `Failed to reload the configuration`.
+
+---
+
 ### argon
 
 Generate Argon2 password hashes for basic authentication.

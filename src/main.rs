@@ -30,7 +30,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
 
 use crate::command::{
-    argon, bootstrap, maintenance, prune, reconcile, scanner, scrub, server, worker,
+    argon, bootstrap, maintenance, prune, reconcile, scanner, scrub, server, validate, worker,
 };
 use crate::configuration::loader::{Loader, Snapshot, Watch};
 use crate::configuration::reloader::reload_on_change;
@@ -205,6 +205,7 @@ enum SubCommand {
     Scrub(scrub::Options),
     Serve(server::Options),
     Scanner(scanner::Options),
+    Validate(validate::Options),
     Worker(worker::Options),
 }
 
@@ -241,6 +242,13 @@ fn main() {
             }
         },
         SubCommand::Scanner(options) => scanner_main(&options, &loader),
+        SubCommand::Validate(_) => match load_before_runtime(&loader, loader.load()) {
+            Some(_) => {
+                println!("The configuration is valid");
+                0
+            }
+            None => 1,
+        },
         subcommand => registry_main(subcommand, loader),
     };
     if exit_code != 0 {
@@ -273,8 +281,8 @@ fn load_before_runtime<T>(
         .ok()
 }
 
-/// Every subcommand but password hashing and the scanner service runs against a registry's whole
-/// configuration, on a runtime sized by it.
+/// Every subcommand but password hashing, validation and the scanner service runs against a
+/// registry's whole configuration, on a runtime sized by it.
 fn registry_main(subcommand: SubCommand, loader: Loader) -> i32 {
     let Some(Snapshot {
         configuration: config,
@@ -358,7 +366,7 @@ async fn run_command(
         ),
         SubCommand::Scrub(scrub_options) => report("Scrub", run_scrub(scrub_options, config).await),
         SubCommand::Serve(_) => report("Server", run_server(config, loader, watches).await),
-        SubCommand::Argon(_) | SubCommand::Scanner(_) => 0,
+        SubCommand::Argon(_) | SubCommand::Scanner(_) | SubCommand::Validate(_) => 0,
         SubCommand::Worker(worker_options) => report(
             "Worker",
             run_worker(worker_options, config, loader, watches).await,

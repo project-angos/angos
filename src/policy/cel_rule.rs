@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use cel_interpreter::{Context, ExecutionError, Program, Value};
+use cel::common::types::{CelBool, DYN_TYPE, LIST_TYPE};
+use cel::common::value::CowVal;
+use cel::{Context, DeclarationError, Env, ExecutionError, Program, Value};
 use serde::{Deserialize, Deserializer, de};
 
 /// A compiled CEL expression and its source.
@@ -25,6 +27,33 @@ impl CelRule {
             })
             .map_err(|e| format!("Failed to compile CEL rule '{source}': {e}"))
     }
+}
+
+/// A context to evaluate rules in: the CEL standard library, whose `contains`
+/// takes strings only, plus the `list.contains(value)` angos documents.
+pub fn rule_context<'p, 'v>() -> Result<Context<'p, 'v>, DeclarationError> {
+    let mut env = Env::stdlib();
+    env.add_member_overload(
+        "contains",
+        "list_contains_dyn",
+        LIST_TYPE,
+        vec![DYN_TYPE],
+        list_contains,
+    )?;
+    Ok(Context::with_env(Arc::new(env)))
+}
+
+/// `list.contains(value)`, the same test as `value in list`.
+fn list_contains<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [list, value]: [CowVal<'b, 'v>; 2] = args
+        .try_into()
+        .map_err(|args: Vec<_>| ExecutionError::invalid_argument_count(2, args.len()))?;
+    let container = list.as_container().ok_or_else(|| {
+        ExecutionError::no_such_member_overload("contains", vec![list.get_type().name().to_owned()])
+    })?;
+    Ok(CowVal::owned(CelBool::from(
+        container.contains(value.as_ref())?,
+    )))
 }
 
 /// Outcome of [`evaluate_rules`]; indices are 1-based. Each caller decides
@@ -73,6 +102,7 @@ fn sanitize_execution_error(error: &ExecutionError) -> String {
         ExecutionError::InvalidArgumentCount { .. }
         | ExecutionError::UnexpectedType { .. }
         | ExecutionError::NoSuchKey(_)
+        | ExecutionError::NoSuchOverload(_)
         | ExecutionError::UndeclaredReference(_)
         | ExecutionError::MissingArgumentOrTarget => error.to_string(),
         ExecutionError::UnsupportedTargetType { .. } => "invalid argument type".to_string(),
@@ -81,21 +111,10 @@ fn sanitize_execution_error(error: &ExecutionError) -> String {
         }
         ExecutionError::UnsupportedKeyType(_) => "unsupported map key type".to_string(),
         ExecutionError::ValuesNotComparable(..) => "values are not comparable".to_string(),
-        ExecutionError::UnsupportedUnaryOperator(op, _) => {
-            format!("unsupported unary operator '{op}'")
-        }
         ExecutionError::UnsupportedBinaryOperator(op, ..) => {
             format!("unsupported binary operator '{op}'")
         }
-        ExecutionError::UnsupportedMapIndex(_) => "unsupported map index type".to_string(),
-        ExecutionError::UnsupportedListIndex(_) => "unsupported list index type".to_string(),
         ExecutionError::UnsupportedIndex(..) => "unsupported index type".to_string(),
-        ExecutionError::UnsupportedFunctionCallIdentifierType(_) => {
-            "unsupported function call identifier".to_string()
-        }
-        ExecutionError::UnsupportedFieldsConstruction(_) => {
-            "unsupported fields construction".to_string()
-        }
         ExecutionError::FunctionError { function, .. } => {
             format!("error executing function '{function}'")
         }
@@ -120,7 +139,7 @@ impl<'de> Deserialize<'de> for CelRule {
 
 #[cfg(test)]
 mod tests {
-    use cel_interpreter::Context;
+    use cel::Context;
 
     use crate::policy::cel_rule::{CelRule, RuleOutcome, evaluate_rules};
     use crate::policy::{AccessMode, PolicyConfig};

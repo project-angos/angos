@@ -152,6 +152,40 @@ plugin exits with a message saying so. Nodes whose kubelet flags you cannot
 set, as on most managed control planes, cannot run a credential provider at
 all.
 
+From 1.33, the `ServiceAccountNodeAudienceRestriction` gate and the
+`NodeRestriction` admission plugin let a kubelet request tokens only for the
+audiences the pods on its node already mount. No pod mounts the credential
+provider's audience, so grant it to every node, or the API server refuses the
+kubelet's token request and the plugin never receives a token:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: angos-credential-provider-audience
+rules:
+  - apiGroups: [""]
+    resources: ["angos"]   # the serviceAccountTokenAudience
+    verbs: ["request-serviceaccounts-token-audience"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: angos-credential-provider-audience
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: angos-credential-provider-audience
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:nodes
+```
+
+The resource is the audience and the resource name the service account, so
+`resourceNames` narrows the grant to the accounts that pull from angos. See
+[Node authorization](https://kubernetes.io/docs/reference/access-authn-authz/node/).
+
 Each pull then authenticates as the workload rather than as a shared secret, so
 policies name the service account:
 

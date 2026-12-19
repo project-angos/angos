@@ -6,4 +6,5 @@ pub mod reconcile;
 pub mod scanner;
 pub mod scrub;
 pub mod server;
+pub mod validate;
 pub mod worker;
