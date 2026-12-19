@@ -1,4 +1,4 @@
-use cel_interpreter::SerializationError;
+use cel::{DeclarationError, SerializationError};
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum Error {
@@ -8,6 +8,12 @@ pub enum Error {
 
 impl From<SerializationError> for Error {
     fn from(e: SerializationError) -> Self {
+        Self::Evaluation(e.to_string())
+    }
+}
+
+impl From<DeclarationError> for Error {
+    fn from(e: DeclarationError) -> Self {
         Self::Evaluation(e.to_string())
     }
 }

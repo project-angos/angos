@@ -7,7 +7,7 @@ mod image_policy;
 mod retention_policy;
 
 pub use access_policy::{AccessMode, AccessPolicy, RepositoryPolicy};
-pub use cel_rule::{CelRule, RuleOutcome, evaluate_rules};
+pub use cel_rule::{CelRule, RuleOutcome, evaluate_rules, rule_context};
 pub use config::PolicyConfig;
 pub use error::{Error, PolicyDecision, PolicyError};
 pub use image_policy::ImagePolicy;

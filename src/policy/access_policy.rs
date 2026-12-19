@@ -1,13 +1,14 @@
 //! Access policies: CEL rules over `identity`, `request` and
 //! `has_repository_policy()`, as `doc/reference/cel-expressions.md` documents.
 
-use cel_interpreter::Context;
+use cel::Context;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
 use crate::identity::{Action, ClientIdentity};
 use crate::policy::{
     CelRule, Error, PolicyConfig, PolicyDecision, PolicyError, RuleOutcome, evaluate_rules,
+    rule_context,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -98,16 +99,16 @@ impl AccessPolicy {
         }
     }
 
-    fn build_context<'a>(
-        action: &'a Action,
-        identity: &'a ClientIdentity,
+    fn build_context(
+        action: &Action,
+        identity: &ClientIdentity,
         repository_policy: RepositoryPolicy,
-    ) -> Result<Context<'a>, Error> {
+    ) -> Result<Context<'static, 'static>, Error> {
         let has_repository_policy = repository_policy == RepositoryPolicy::Declared;
-        let mut context = Context::default();
+        let mut context = rule_context()?;
         context.add_variable("request", action)?;
         context.add_variable("identity", identity)?;
-        context.add_function("has_repository_policy", move || has_repository_policy);
+        context.add_function("has_repository_policy", move || has_repository_policy)?;
         Ok(context)
     }
 }
@@ -117,6 +118,7 @@ mod tests {
     use angos_oci::{Digest, Namespace, Reference, Tag};
 
     use super::*;
+    use crate::identity::ClientCertificate;
 
     fn policy(default: AccessMode, rules: &[&str]) -> AccessPolicy {
         AccessPolicy::new(PolicyConfig {
@@ -155,6 +157,26 @@ mod tests {
             );
             assert_eq!(decision, expected, "{default:?} with {rules:?}");
         }
+    }
+
+    /// `list.contains(value)` is documented for certificate organizations; the
+    /// CEL standard library only defines `contains` on strings.
+    #[test]
+    fn a_list_contains_its_members() {
+        let platform = ClientIdentity {
+            certificate: ClientCertificate {
+                organizations: vec!["Platform".to_string()],
+                common_names: Vec::new(),
+            },
+            ..ClientIdentity::default()
+        };
+        let rules = &["identity.certificate.organizations.contains('Platform')"];
+        let policy = policy(AccessMode::Deny, rules);
+        assert_eq!(decide(&policy, &Action::ApiVersion, &platform), "allow");
+        assert_eq!(
+            decide(&policy, &Action::ApiVersion, &ClientIdentity::default()),
+            "deny"
+        );
     }
 
     #[test]

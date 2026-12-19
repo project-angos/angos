@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use cel_interpreter::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -11,7 +10,7 @@ use tracing::{debug, warn};
 use angos_oci::Namespace;
 
 use crate::policy::clock::{Clock, SystemClock};
-use crate::policy::{CelRule, Error, RuleOutcome, evaluate_rules};
+use crate::policy::{CelRule, Error, RuleOutcome, evaluate_rules, rule_context};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RetentionPolicyConfig {
@@ -120,21 +119,21 @@ impl RetentionPolicy {
         last_pushed: &[String],
         last_pulled: &[String],
     ) -> Result<RuleOutcome, Error> {
-        let mut context = Context::default();
+        let mut context = rule_context()?;
         context.add_variable("image", manifest)?;
         let clock = self.clock.clone();
-        context.add_function("now", move || clock.now().timestamp());
-        context.add_function("days", |d: i64| d.saturating_mul(86400));
-        context.add_function("hours", |h: i64| h.saturating_mul(3600));
-        context.add_function("minutes", |m: i64| m.saturating_mul(60));
+        context.add_function("now", move || clock.now().timestamp())?;
+        context.add_function("days", |d: i64| d.saturating_mul(86400))?;
+        context.add_function("hours", |h: i64| h.saturating_mul(3600))?;
+        context.add_function("minutes", |m: i64| m.saturating_mul(60))?;
         context.add_function(
             "top_pushed",
             top_fn(manifest.tag.clone(), last_pushed.to_vec()),
-        );
+        )?;
         context.add_function(
             "top_pulled",
             top_fn(manifest.tag.clone(), last_pulled.to_vec()),
-        );
+        )?;
         Ok(evaluate_rules(&self.rules, &context))
     }
 }
