@@ -242,6 +242,8 @@ fn secret_spots_keys_and_credential_files_only() {
         b"aws_secret_access_key = <secret>\n",
         // Documentation showing a key's shape holds none.
         b"    \"private_key\": \"-----BEGIN EC PRIVATE KEY-----\\n<key bytes>\\n\",\n",
+        // Only a key after `"private_key"` is its value.
+        b"{\"pem\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkq\", \"private_key\": \"\"}\n",
         b"-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----\n",
         b"{\"auths\": {}}",
         b"{\"auths\": {\"ghcr.io\": {\"auth\": \"\"}}}",
