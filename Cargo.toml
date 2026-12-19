@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "contrib/kubelet-credential-provider",
     "crates/backoff",
     "crates/docker-extension-service",
     "crates/cache",

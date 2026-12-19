@@ -100,25 +100,29 @@ pair cannot degrade into an anonymous fetch.
 ## Pulling Images with the Kubelet
 
 :::warning The credential provider is experimental
-`contrib/kubelet-credential-provider` is new: its flags and its behaviour may
-change in any release, and the kubelet API it speaks is itself still beta. Keep
-a static `imagePullSecret` you can fall back to.
+[angos-kubelet-credential-provider](https://github.com/project-angos/angos-kubelet-credential-provider)
+is new: its flags and its behaviour may change in any release, and the kubelet
+API it speaks is itself still beta. Keep a static `imagePullSecret` you can fall
+back to.
 :::
 
 A projected token lives in the pod's filesystem, which the image pull predates,
 so the kubelet never sends one to a registry on its own. It obtains registry
 credentials from a credential provider plugin instead, and
-`contrib/kubelet-credential-provider` is the one that speaks angos: the kubelet
-mints a token for the pod's service account and the plugin returns it as the
-password under the provider name.
+[angos-kubelet-credential-provider](https://github.com/project-angos/angos-kubelet-credential-provider)
+is the one that speaks angos: the kubelet mints a token for the pod's service
+account and the plugin returns it as the password under the provider name.
 
-Build it and install the binary on every node, under the name the kubelet will
-look up. Target musl as the registry image does, so one statically linked binary
-runs whatever distribution the nodes are on:
+Install its binary on every node, under the name the kubelet will look up. Its
+README covers a DaemonSet that installs the released binary; to build it
+yourself, target musl as the registry image does, so one statically linked
+binary runs whatever distribution the nodes are on:
 
 ```bash
+git clone https://github.com/project-angos/angos-kubelet-credential-provider
+cd angos-kubelet-credential-provider
 rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl -p kubelet-credential-provider
+cargo build --release --target x86_64-unknown-linux-musl
 install -m 0755 \
   target/x86_64-unknown-linux-musl/release/angos-credential-provider \
   /var/lib/kubelet/credential-providers/

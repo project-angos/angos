@@ -10,8 +10,6 @@ exactly those objects.
 ```
 base/                       the registry, its Service, the prune and scrub CronJobs
 components/kubernetes-oidc  lets pods pull with their own service-account token
-components/kubelet-credential-provider
-                            installs the kubelet plugin those pulls need, on every node
 components/reconcile-replication
                             a daily `reconcile replication`, once downstreams are configured
 components/reconcile-scan   a daily `reconcile scan`, refreshing reports under the scan policies
