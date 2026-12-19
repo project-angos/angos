@@ -463,6 +463,7 @@ pub async fn put_manifest_direct(
                 reference_policy: ReferencePolicy::Strict,
                 created_at: None,
                 repository: None,
+                actor: None,
             },
             body,
         )

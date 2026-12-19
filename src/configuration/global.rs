@@ -8,7 +8,9 @@ use crate::jobs::store::JobQueueConfig;
 use crate::layer::{IndexAction, IndexLimits};
 use crate::policy::{AccessMode, PolicyConfig, RetentionPolicyConfig};
 use crate::registry::admin::DEFAULT_REVISION_CACHE_ENTRIES;
-use crate::registry::metadata_store::{DEFAULT_GC_GRACE_SECS, PullHistoryConfig};
+use crate::registry::metadata_store::{
+    DEFAULT_GC_GRACE_SECS, DEFAULT_REFERENCE_WRITE_CONCURRENCY, PullHistoryConfig,
+};
 use crate::registry::pagination::{LISTING_READ_CONCURRENCY, NAMESPACE_WALK_CONCURRENCY};
 use crate::scan::ScanConfig;
 
@@ -85,6 +87,9 @@ pub struct GlobalConfig {
     /// per request: revision records, referrer descriptors, job records.
     #[serde(default = "default_listing_read_concurrency")]
     pub listing_read_concurrency: NonZeroUsize,
+    /// Reference keys a manifest push or pull-through fill writes at once.
+    #[serde(default = "default_reference_write_concurrency")]
+    pub reference_write_concurrency: NonZeroUsize,
     /// Manifests whose index children each replica keeps in memory, so paging
     /// the revision listing reads a namespace's manifest bodies once.
     #[serde(default = "default_revision_cache_entries")]
@@ -180,6 +185,10 @@ fn default_listing_read_concurrency() -> NonZeroUsize {
     LISTING_READ_CONCURRENCY
 }
 
+fn default_reference_write_concurrency() -> NonZeroUsize {
+    DEFAULT_REFERENCE_WRITE_CONCURRENCY
+}
+
 fn default_revision_cache_entries() -> NonZeroUsize {
     DEFAULT_REVISION_CACHE_ENTRIES
 }
@@ -269,6 +278,7 @@ impl Default for GlobalConfig {
             shutdown_drain_secs: default_shutdown_drain_secs(),
             namespace_walk_concurrency: default_namespace_walk_concurrency(),
             listing_read_concurrency: default_listing_read_concurrency(),
+            reference_write_concurrency: default_reference_write_concurrency(),
             revision_cache_entries: default_revision_cache_entries(),
             namespace_counts: NamespaceCounts::default(),
             prune_orphan_namespaces: OrphanNamespaces::default(),

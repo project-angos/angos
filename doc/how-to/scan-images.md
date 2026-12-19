@@ -207,6 +207,7 @@ A new report supersedes the older ones, and retention reclaims them: `angos prun
 - **Trivy scans one image at a time.** It locks its cache directory, so the service ignores `max_concurrent_scans` for Trivy; run several services on several hosts to scan in parallel. Grype scans concurrently.
 - **The scanner service is stateless.** `POST /scan` with `{"namespace": ..., "digest": ...}` answers the SARIF report; the service holds only its pull identity and can be scaled or replaced independently of the registry.
 - **The report is a plain OCI artifact.** An empty config, one SARIF layer, `artifactType: application/sarif+json`, and the image as `subject`. Nothing is written under cosign's fallback tags, so nothing counts against `top_pushed` and `top_pulled` rankings.
+- **Only the registry's own scan job marks a report.** Angos keeps a referrer's `io.angos.scan.*` annotations in its referrer listing only when its scan job pushed it, so a client cannot forge a clean report. A report that arrives by replication or a pull-through fill lists without its severity counts, and the scan policy and retention of the registry that received it treat it like any other referrer.
 - **A scan is bounded by `timeout_secs`** (default 600) on the registry side; a scanner that overruns fails the job, which retries.
 
 ---

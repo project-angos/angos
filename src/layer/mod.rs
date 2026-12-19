@@ -406,12 +406,11 @@ impl SecretScanner {
             });
         }
         let mut kinds = Vec::new();
+        // A block opens its line, unless it is a GCP service account's JSON value.
+        let begins = line.trim_ascii_start().starts_with(b"-----BEGIN ");
+        let json_key = positions(line, b"\"private_key\"").next();
         for at in positions(line, KEY_MARKER) {
-            // A block opens its line, unless it is a GCP service account's JSON value.
-            let before = line[..at].trim_ascii_start();
-            if !before.starts_with(b"-----BEGIN ")
-                && positions(before, b"\"private_key\"").next().is_none()
-            {
+            if !begins && json_key.is_none_or(|key| key > at) {
                 continue;
             }
             let rest = &line[at + KEY_MARKER.len()..];

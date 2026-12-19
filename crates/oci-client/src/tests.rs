@@ -862,6 +862,59 @@ async fn test_put_upload_401_is_unauthorized_without_retry() {
     );
 }
 
+/// The fmt layer prints span fields on every event, so the upload spans must
+/// record neither the credential nor the session URL's signed state.
+#[tokio::test]
+async fn upload_spans_record_no_credential_or_signed_state() {
+    let mock_server = MockServer::start().await;
+    let content = b"replicated blob content";
+    let session_url = format!(
+        "{}/v2/test/blobs/uploads/session-1?_state=SIGNED",
+        mock_server.uri()
+    );
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&mock_server)
+        .await;
+
+    let client = client_for(&mock_server);
+    let log_capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::DEBUG)
+        .with_writer(log_capture.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    client
+        .put_upload(
+            &session_url,
+            Some("Basic SECRET"),
+            &Digest::from_bytes(Algorithm::Sha256, content),
+            content.len() as u64,
+            Cursor::new(content.to_vec()),
+        )
+        .await
+        .unwrap();
+    client.delete_upload(&session_url).await.unwrap();
+
+    drop(guard);
+
+    let logs = String::from_utf8(log_capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("put_upload") && logs.contains("delete_upload"),
+        "both upload spans must reach the log, logs were: {logs}"
+    );
+    assert!(
+        !logs.contains("SECRET") && !logs.contains("SIGNED"),
+        "a span leaked the credential or signed state, logs were: {logs}"
+    );
+}
+
 #[tokio::test]
 async fn test_blob_upload_reuses_session_open_bearer_token_on_put() {
     // The session URL never issues its own auth challenge, so the streamed PUT

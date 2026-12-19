@@ -156,6 +156,10 @@ is verified against a configured hash rather than discarded. Response timing the
 neither an unknown username from a wrong password nor one identity's hash cost from another's, and
 a guessing loop gets one attempt a second per connection.
 
+Angos runs these verifications off the request threads, at most one per CPU core, so a flood of
+`Authorization: Basic` headers queues instead of stalling other requests. A registry with no
+identity configured runs none at all.
+
 ### JWT Validation
 
 OIDC tokens are fully verified:

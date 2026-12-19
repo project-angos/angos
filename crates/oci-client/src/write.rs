@@ -188,7 +188,10 @@ impl RegistryClient {
     ///
     /// Returns an error when the request fails, access is rejected, or the
     /// response is not a success status.
-    #[instrument(skip(self, stream))]
+    #[instrument(
+        skip(self, session_url, auth_header, stream),
+        fields(session_url = without_query(session_url))
+    )]
     pub async fn put_upload<S>(
         &self,
         session_url: &str,
@@ -239,7 +242,7 @@ impl RegistryClient {
     ///
     /// Returns an error when the request fails, access is rejected, or the
     /// response is a non-2xx status other than `404`.
-    #[instrument(skip(self))]
+    #[instrument(skip(self, session_url), fields(session_url = without_query(session_url)))]
     pub async fn delete_upload(&self, session_url: &str) -> Result<(), Error> {
         let response = self
             .send_body_with_auth(&Method::DELETE, session_url, None, Vec::new(), None)

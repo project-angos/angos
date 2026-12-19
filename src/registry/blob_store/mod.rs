@@ -18,6 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, Stream, StreamExt, TryStreamExt};
+use tokio::io::AsyncReadExt;
 use tracing::{instrument, warn};
 
 use angos_oci::{Algorithm, Digest};
@@ -26,6 +27,7 @@ use angos_storage::{
 };
 
 use crate::registry::keys::{BLOBS_ROOT, DigestExt, namespace_dir};
+use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::{Error, pagination};
 pub use config::{BlobStoreConfig, FsBackendConfig, S3BackendConfig};
 pub use multipart_cleanup::OrphanMultipartUpload;
@@ -72,6 +74,8 @@ pub struct BlobStore {
     presign: Option<(Arc<dyn PresignedStore>, Duration)>,
     /// Concurrent directory scans an upload-namespace walk keeps in flight.
     namespace_walk_concurrency: NonZeroUsize,
+    /// The largest blob [`Self::read`] buffers: only manifests are read whole.
+    max_manifest_size_bytes: usize,
 }
 
 impl Debug for BlobStore {
@@ -92,6 +96,7 @@ impl BlobStore {
             object,
             presign,
             namespace_walk_concurrency: pagination::NAMESPACE_WALK_CONCURRENCY,
+            max_manifest_size_bytes: DEFAULT_MAX_MANIFEST_SIZE_BYTES,
         }
     }
 
@@ -99,6 +104,13 @@ impl BlobStore {
     #[must_use]
     pub fn with_namespace_walk_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.namespace_walk_concurrency = concurrency;
+        self
+    }
+
+    /// Set the size past which [`Self::read`] refuses a blob.
+    #[must_use]
+    pub fn with_max_manifest_size_bytes(mut self, limit: usize) -> Self {
+        self.max_manifest_size_bytes = limit;
         self
     }
 
@@ -178,14 +190,17 @@ impl BlobStore {
         })
     }
 
+    /// The whole blob, refused before any byte is buffered when it is larger
+    /// than a manifest may be, since clients choose some of the digests read.
     #[instrument(skip(self))]
     pub async fn read(&self, digest: &Digest) -> Result<Vec<u8>, Error> {
-        let body = self
-            .object
-            .get(&digest.blob_path())
-            .await
-            .map_err(blob_error)?;
-        present_size(digest, body.len() as u64)?;
+        let (reader, size) = self.reader(digest, None).await?;
+        let limit = self.max_manifest_size_bytes;
+        if size > limit as u64 {
+            return Err(Error::ManifestBodyTooLarge { limit });
+        }
+        let mut body = Vec::new();
+        reader.take(size).read_to_end(&mut body).await?;
         Ok(body)
     }
 

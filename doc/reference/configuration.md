@@ -205,7 +205,7 @@ listener.
 | `max_concurrent_index_jobs` | usize | `4` | Worker concurrency for the layer index queue; a job inflates one layer on one core |
 | `max_index_size`            | string   | `"50GiB"` | Uncompressed bytes an index job reads of one layer, which bounds how long it runs; a larger layer is not indexed |
 | `max_index_entries`         | usize    | `500000` | Entries one layer listing may hold, about 1 KiB of memory each while indexing; a layer with more is not indexed |
-| `max_manifest_size`         | string   | `"5MiB"` | Maximum manifest body size accepted from clients or upstream registries |
+| `max_manifest_size`         | string   | `"5MiB"` | Maximum manifest body size accepted from clients or upstream registries, and read back from storage; lowering it makes larger stored manifests unreadable |
 | `max_blob_size`             | string   | `"100GiB"` | Maximum total size of a single blob upload; a larger upload is rejected with `BLOB_UPLOAD_INVALID` (HTTP 413) |
 | `blob_stream_frame_size`    | string   | `"128KiB"` | Read buffer each frame of a streamed blob response is filled from; larger frames cost fewer allocations and body writes per blob served, at one buffer per in-flight response |
 | `update_pull_time`          | bool     | `false`  | Track pull times for retention policies     |
@@ -219,6 +219,7 @@ listener.
 | `shutdown_drain_secs`       | u64      | `30`     | Seconds to keep draining in-flight work on shutdown before forcing exit: the server stops accepting, lets the requests in flight finish, then drains the queued webhook deliveries. |
 | `namespace_walk_concurrency`| usize > 0| `128`    | Concurrent directory scans a catalog / upload-namespace walk keeps in flight, hiding per-request backend latency on S3. Zero is refused. |
 | `listing_read_concurrency`  | usize > 0| `16`     | Concurrent reads an admin listing behind the web UI keeps in flight per request: revision records, referrer descriptors, job records. Raise it on a high-latency store to shorten the manifest view's load; zero is refused. |
+| `reference_write_concurrency` | usize > 0 | `64` | Reference keys a manifest push or pull-through fill writes at once, one per digest the manifest names. A manifest naming more takes one more round trip per batch; zero is refused. |
 | `revision_cache_entries`    | usize > 0| `100000` | Manifests whose index children each replica keeps in memory, about 200 bytes each and more for an index, so paging the revision listing reads each manifest body once. A namespace with more revisions than this reads them all on every page; zero is refused. |
 | `namespace_counts`          | bool     | `true`   | Count each listed namespace's tags, manifests and uploads, three full enumerations per namespace the namespace listing returns. Set to `false` on a large store to make that listing, and the web UI's namespace pages, fast; the counts are then left out of the response and the UI hides those columns. |
 | `prune_orphan_namespaces`   | bool     | `true`   | Let `angos prune` clear the namespaces no configured repository owns. Set to `false` to keep them; their content then falls to the global retention policy. See [Clearing Orphan Namespaces](../how-to/run-storage-maintenance.md#clearing-orphan-namespaces). |

@@ -29,7 +29,7 @@ use crate::registry::{Error, Registry, Repository, record_pull_through, reposito
 use crate::replication::{
     ReplicationDownstream, ReplicationJob, ReplicationTarget, build_envelope,
 };
-use crate::scan::{self, ScanImagePayload};
+use crate::scan::{self, SCAN_ACTOR, SCAN_ANNOTATION_PREFIX, ScanImagePayload};
 
 pub const DEFAULT_MAX_MANIFEST_SIZE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -78,6 +78,7 @@ pub struct StoreManifest<'a> {
     pub reference_policy: ReferencePolicy,
     pub created_at: Option<DateTime<Utc>>,
     pub repository: Option<&'a Repository>,
+    pub actor: Option<&'a EventActor>,
 }
 
 /// What a replication job addresses, each variant carrying only the
@@ -121,16 +122,17 @@ where
     Ok(request_body)
 }
 
-/// The manifest stored at `digest`. `Ok(None)` when the blob is absent or its
-/// body does not parse; a backend fault propagates instead, so a caller
-/// cascading a delete cannot mistake an outage for a manifest with no children.
+/// The manifest stored at `digest`. `Ok(None)` when the blob is absent, too
+/// large to be a manifest, or does not parse; a backend fault propagates
+/// instead, so a caller cascading a delete cannot mistake an outage for a
+/// manifest with no children.
 pub async fn read_manifest(
     blob_store: &BlobStore,
     digest: &Digest,
 ) -> Result<Option<Manifest>, Error> {
     match blob_store.read(digest).await {
         Ok(body) => Ok(Manifest::from_slice(&body).ok()),
-        Err(Error::BlobUnknown) => Ok(None),
+        Err(Error::BlobUnknown | Error::ManifestBodyTooLarge { .. }) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -527,6 +529,7 @@ impl Registry {
 
         // Best effort: the client operation is the pull, so a delivery failure
         // must not fail it.
+        let actor = EventActor::internal(CACHE_ACTOR);
         let event = Event::new(
             EventSubject::ManifestPush {
                 digest: digest.clone(),
@@ -534,7 +537,7 @@ impl Registry {
             },
             namespace,
             &upstream.name,
-            Some(&EventActor::internal(CACHE_ACTOR)),
+            Some(&actor),
         );
         if let Err(error) = self.dispatch_events(&[event]).await {
             warn!("Cache-fill event delivery failed: {error}");
@@ -549,6 +552,7 @@ impl Registry {
                 reference_policy: ReferencePolicy::Trusted,
                 created_at: None,
                 repository: Some(upstream),
+                actor: Some(&actor),
             },
             &content,
         )
@@ -622,6 +626,7 @@ impl Registry {
             reference_policy,
             created_at,
             repository,
+            actor,
         } = write;
         let mut manifest =
             Manifest::from_pushed(body, content_type).map_err(|e| Error::manifest_invalid(&e))?;
@@ -670,9 +675,17 @@ impl Registry {
             .put_blob(&computed_digest, Bytes::copy_from_slice(body))
             .await?;
 
-        let descriptor = subject
-            .as_ref()
-            .map(|_| manifest.take_descriptor(computed_digest.clone(), body_len));
+        // Anyone may push a manifest carrying the report annotations, so only
+        // the scan job's own push records them where reports are looked up.
+        let descriptor = subject.as_ref().map(|_| {
+            let mut descriptor = manifest.take_descriptor(computed_digest.clone(), body_len);
+            if actor.and_then(|actor| actor.internal.as_deref()) != Some(SCAN_ACTOR) {
+                descriptor
+                    .annotations
+                    .retain(|key, _| !key.starts_with(SCAN_ANNOTATION_PREFIX));
+            }
+            descriptor
+        });
         let pins = push_pins(
             &computed_digest,
             &written_tags,
@@ -1262,6 +1275,7 @@ impl Registry {
                     reference_policy,
                     created_at: source_ts,
                     repository: resolved_repository,
+                    actor: actor.as_ref(),
                 },
                 &request_body,
             )
@@ -2510,7 +2524,7 @@ mod tests {
     impl StoreHook for FailReadsOf {
         async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
             match op {
-                StoreOp::Get { key } if key == self.key => {
+                StoreOp::Get { key } | StoreOp::GetStream { key } if key == self.key => {
                     Err(StorageError::Backend("store is down".to_string()))
                 }
                 StoreOp::List { prefix } if prefix == self.key => {
@@ -2840,6 +2854,24 @@ mod tests {
                 .await
                 .is_err()
             );
+        })
+        .await;
+    }
+
+    /// A digest delete reads the body to find its subject, and the client
+    /// chooses the digest, so a layer too large to be a manifest reads as none.
+    #[tokio::test]
+    async fn a_digest_delete_naming_a_layer_larger_than_a_manifest_is_accepted() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+            let layer = vec![b'x'; DEFAULT_MAX_MANIFEST_SIZE_BYTES + 1];
+            let digest = upload_blob(registry, namespace, &layer).await;
+
+            registry
+                .remove_manifest(None, None, namespace, &Reference::Digest(digest))
+                .await
+                .expect("a blob too large to be a manifest is no manifest to delete");
         })
         .await;
     }
