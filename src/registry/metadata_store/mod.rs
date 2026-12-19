@@ -138,6 +138,11 @@ pub const LIST_PAGE: u16 = 1000;
 /// adjacent-request gap on a write path plus clock skew.
 pub const DEFAULT_GC_GRACE_SECS: u64 = 300;
 
+/// Default count of reference keys a manifest push or pull-through fill writes
+/// at once: a manifest can list tens of thousands of digests.
+pub const DEFAULT_REFERENCE_WRITE_CONCURRENCY: NonZeroUsize =
+    NonZeroUsize::MIN.saturating_add(64 - 1);
+
 /// Default age past which a superseded access entry is compacted, when no
 /// compaction gate is configured.
 const DEFAULT_COMPACT_AFTER_SECS: u64 = 3600;
@@ -190,6 +195,8 @@ const DEFAULT_RELEASE_LINGER_MS: i64 = 5_000;
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub namespace_walk_concurrency: NonZeroUsize,
+    /// Reference keys one manifest's pin wave writes at once.
+    pub reference_write_concurrency: NonZeroUsize,
     /// How long fresh blob data and fresh reference keys are unconditionally
     /// live, and how long a collector's range marker outlives its last
     /// refresh. Writers and collectors over the same store share the value.
@@ -203,6 +210,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             namespace_walk_concurrency: pagination::NAMESPACE_WALK_CONCURRENCY,
+            reference_write_concurrency: DEFAULT_REFERENCE_WRITE_CONCURRENCY,
             gc_grace_secs: DEFAULT_GC_GRACE_SECS,
             pull_history: PullHistoryConfig::default(),
             release_linger_ms: DEFAULT_RELEASE_LINGER_MS,

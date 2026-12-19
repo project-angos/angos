@@ -6,12 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## 1.14.1 - Unreleased
 
+### Added
+
+- `[global] reference_write_concurrency`, 64 by default, sets how many reference keys a manifest push or pull-through fill writes at once.
+
 ### Security
 
 - Basic-auth password checks run off the request threads, at most one per CPU core, so a flood of `Authorization: Basic` headers no longer stalls other requests; a registry with no identity configured runs none.
 - Replication no longer records the downstream credential or the signed upload-session state in tracing spans.
 - A client can no longer forge a scan report: a referrer keeps its `io.angos.scan.*` annotations only when the scan job of the same registry pushed it, so a report copied by replication or a pull-through fill lists without severity counts.
 - The secret scanner runs in linear time per line, so a layer of repeated `PRIVATE KEY-----` markers no longer makes indexing burn CPU for hours.
+- A manifest naming tens of thousands of digests no longer makes Angos write one reference key per digest all at once.
 - Angos reads a stored manifest only up to `max_manifest_size`, so a client naming a large layer in a digest delete or an index can no longer make it buffer the layer; lowering the setting makes larger stored manifests unreadable.
 
 ## 1.14.0

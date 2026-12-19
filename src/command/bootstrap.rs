@@ -98,6 +98,7 @@ pub async fn build_context(
         build_object_store(&config.resolve_registry_storage())?,
         Settings {
             namespace_walk_concurrency: global.namespace_walk_concurrency,
+            reference_write_concurrency: global.reference_write_concurrency,
             gc_grace_secs: global.gc_grace_secs,
             pull_history: global.pull_history,
             // No configuration knob: the linger is bounded by the writer

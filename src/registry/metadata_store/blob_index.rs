@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use chrono::Utc;
-use futures_util::TryStreamExt;
-use futures_util::future::{try_join, try_join_all};
+use futures_util::future::try_join;
+use futures_util::stream::{self, TryStreamExt};
 use tracing::instrument;
 
 use angos_oci::{Digest, Namespace};
@@ -64,11 +64,12 @@ impl MetadataStore {
             return Ok(());
         }
         let started_at = Instant::now();
-        try_join_all(
-            pins.iter()
-                .map(|(digest, link)| self.insert_reference(namespace, digest, link)),
-        )
-        .await?;
+        stream::iter(pins.iter().map(Ok))
+            .try_for_each_concurrent(
+                self.settings.reference_write_concurrency.get(),
+                |(digest, link)| self.insert_reference(namespace, digest, link),
+            )
+            .await?;
 
         let digests: Vec<&Digest> = pins.iter().map(|(digest, _)| digest).collect();
         if !self.gc_clear(&digests).await? {
@@ -392,18 +393,73 @@ impl MetadataStore {
 #[cfg(test)]
 mod tests {
     use std::slice;
-    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use async_trait::async_trait;
     use futures_util::future::try_join_all;
+    use tokio::task::yield_now;
 
     use angos_oci::{Digest, Namespace, Tag};
-    use angos_storage::test_util::StoreOp;
+    use angos_storage::Error as StorageError;
+    use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
     use crate::registry::Error;
-    use crate::registry::metadata_store::LinkKind;
+    use crate::registry::metadata_store::{DEFAULT_REFERENCE_WRITE_CONCURRENCY, LinkKind};
     use crate::registry::test_utils::{
-        counting_metadata_store, create_link, drop_links, for_each_backend, put_blob_direct,
+        counting_metadata_store, create_link, drop_links, for_each_backend, fs_test_stack,
+        metadata_store_over, put_blob_direct,
     };
+
+    /// Records the most PUTs ever in flight at once.
+    struct PeakPuts {
+        in_flight: AtomicUsize,
+        peak: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl StoreHook for PeakPuts {
+        async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+            if matches!(op, StoreOp::Put { .. }) {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                yield_now().await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    /// A manifest listing many digests pins them in a bounded wave, not one
+    /// PUT per digest at once.
+    #[tokio::test]
+    async fn pin_references_bounds_the_put_wave() {
+        let stack = fs_test_stack();
+        let peak = Arc::new(AtomicUsize::new(0));
+        let m = metadata_store_over(Arc::new(HookedStore::new(
+            stack.metadata_store.object_store().clone(),
+            PeakPuts {
+                in_flight: AtomicUsize::new(0),
+                peak: peak.clone(),
+            },
+        )));
+        let manifest = Digest::sha256_of_bytes(b"a manifest listing many layers");
+        let pins: Vec<(Digest, LinkKind)> = (0..4 * DEFAULT_REFERENCE_WRITE_CONCURRENCY.get())
+            .map(|i| {
+                let layer = Digest::sha256_of_bytes(format!("layer {i}").as_bytes());
+                (layer, LinkKind::ReferencedBy(manifest.clone()))
+            })
+            .collect();
+
+        m.pin_references(&Namespace::new("pin-wave").unwrap(), &pins)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            DEFAULT_REFERENCE_WRITE_CONCURRENCY.get()
+        );
+    }
 
     /// A namespace referencing the blob through more keys than a page holds is
     /// listed past, not read through, and the namespaces after it still come
