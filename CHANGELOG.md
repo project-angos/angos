@@ -21,6 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The pods of the kustomize CronJobs no longer carry `app: angos`, so the `angos` Service stops routing registry traffic to a running scrub, prune or reconcile job.
 - The kustomize deployment reads its ConfigMap and the Secrets it references through the API, with a Role granting read on exactly those objects; `credentials-secret.yaml` holds plain keys instead of a `secrets.toml` document.
 
+### Removed
+
+- The kubelet credential provider lives in its own repository, [angos-kubelet-credential-provider](https://github.com/project-angos/angos-kubelet-credential-provider), which releases its binaries and carries its DaemonSet. Angos releases no longer ship the `angos-credential-provider-*` binaries, and the kustomize deployment drops its `kubelet-credential-provider` component.
+
 ### Fixed
 
 - A CEL rule that ends on an operator, such as `identity.username ==`, fails the configuration load with a syntax error instead of panicking.

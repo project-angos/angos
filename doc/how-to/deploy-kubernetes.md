@@ -51,9 +51,9 @@ kubectl apply -k contrib/kubernetes/kustomize/overlays/tls
 kubectl apply -k contrib/kubernetes/kustomize/overlays/tls-gateway-api
 ```
 
-Each overlay lists two optional components: `kubernetes-oidc`, which lets pods
-pull with their own service-account token, and `kubelet-credential-provider`,
-which installs the plugin those pulls need on every node. See
+Each overlay lists an optional `kubernetes-oidc` component, which lets pods pull
+with their own service-account token; [angos-kubelet-credential-provider](https://github.com/project-angos/angos-kubelet-credential-provider)
+installs the kubelet plugin those pulls need on every node. See
 [Configure Kubernetes OIDC](configure-kubernetes-oidc.md).
 
 ---

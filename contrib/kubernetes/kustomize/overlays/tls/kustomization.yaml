@@ -13,7 +13,6 @@ resources:
 
 # components:
 #   - ../../components/kubernetes-oidc
-#   - ../../components/kubelet-credential-provider
 
 configMapGenerator:
   - name: angos-config
