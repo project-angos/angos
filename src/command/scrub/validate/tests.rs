@@ -1396,6 +1396,48 @@ async fn demoted_entries_leave_the_listing_and_keep_their_bodies() {
     .await;
 }
 
+/// A deleted tag leaves the `!tag/` prefix once its tombstone is past the
+/// grace, so listings stop paging past it, and the history keeps the delete.
+#[tokio::test]
+async fn a_tombstone_past_the_grace_is_demoted() {
+    for_each_backend(async |test_case| {
+        let namespace = &Namespace::new("test-repo/deleted-tag").unwrap();
+        push_healthy_image(test_case, namespace).await;
+        let tag = Tag::new("v1").unwrap();
+        test_case
+            .registry()
+            .remove_manifest(None, None, namespace, &Reference::Tag(tag.clone()))
+            .await
+            .unwrap();
+        let store = test_case.metadata_store().object_store().clone();
+        let dir = namespace.tag_entry_dir(&tag);
+        let tombstone = store
+            .list(&dir, 1000, None)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|name| name.contains(".del."))
+            .unwrap();
+
+        scrub_apply(test_case).await;
+
+        let left = store.list(&dir, 1000, None).await.unwrap().items;
+        assert!(
+            left.is_empty(),
+            "no entry may stay under the tag, got {left:?}"
+        );
+        assert!(
+            store
+                .head(&namespace.tag_hist_path(&tag, &tombstone))
+                .await
+                .is_ok(),
+            "the history must keep the delete"
+        );
+    })
+    .await;
+}
+
 /// A referenced blob is pinned by its per-referrer entry alone; serving,
 /// `can_read`, and the blob delete gate run on records and reference keys.
 #[tokio::test]

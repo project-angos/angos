@@ -50,7 +50,8 @@ impl Validator {
     /// Demote entries superseded by the tag's winner group to the `!hist/`
     /// prefix. The whole lowest-ordinal group stays, so a same-millisecond tie
     /// is never split, and each strictly older candidate is age-gated so a
-    /// racing push's entry is out of scope.
+    /// racing push's entry is out of scope. A lone tombstone past the grace
+    /// goes last, once no entry it supersedes is left to win in its place.
     async fn demote_superseded_entries(
         &self,
         namespace: &Namespace,
@@ -59,6 +60,8 @@ impl Validator {
         let dir = namespace.tag_entry_dir(tag);
         let mut names = self.metadata_store.object_store().list_in_order(&dir);
         let mut winner_ord = None;
+        let mut group = Vec::new();
+        let mut superseded_kept = false;
         while let Some(name) = names.try_next().await.map_err(RegistryError::from)? {
             let Ok(entry) = name.parse::<TagEntry>() else {
                 continue;
@@ -67,15 +70,28 @@ impl Validator {
             // is the winner group's.
             let winner = *winner_ord.get_or_insert(entry.ord());
             if entry.ord() <= winner {
+                group.push((entry, name));
                 continue;
             }
             if self.younger_than_grace(&format!("{dir}/{name}")).await? {
+                superseded_kept = true;
                 continue;
             }
             self.emit(Action::DemoteTagEntry {
                 namespace: namespace.clone(),
                 tag: tag.clone(),
                 entry_name: name,
+            })
+            .await?;
+        }
+        if let [(TagEntry::Deletion { .. }, name)] = group.as_slice()
+            && !superseded_kept
+            && !self.younger_than_grace(&format!("{dir}/{name}")).await?
+        {
+            self.emit(Action::DemoteTagEntry {
+                namespace: namespace.clone(),
+                tag: tag.clone(),
+                entry_name: name.clone(),
             })
             .await?;
         }
