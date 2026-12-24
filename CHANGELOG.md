@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** replication jobs get 24 runs whatever `[global.job_queue] max_attempts` says, and the default `retry_backoff_max_ms` rises from 10 seconds to 5 minutes, so replication jobs retry for about an hour before they dead-letter and a downstream outage no longer drops a replicated delete after 3 seconds.
 - The TLS listener names the aws-lc-rs crypto provider instead of relying on the process default, so Angos builds with rustls 0.23.49 and rcgen 0.14.12.
 - **Breaking:** event webhooks sign deliveries with the new `[event_webhook.<name>] signing_secret` instead of `token`, which the same request carries. The signature covers `"{timestamp}.{body}"`, with the time in `X-Registry-Timestamp`, so a receiver can refuse forged and replayed events. A webhook without a `signing_secret` sends no signature, and Angos refuses one equal to `token`.
+- A blob reclaim deletes its gc run marker a few seconds after the delete instead of leaving it for the end of the run, so a manifest push during or after a large `angos scrub` or `angos prune` no longer lists one key per reclaimed blob.
 
 ### Removed
 
@@ -34,7 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A reload that switches the listener from TLS to insecure applies its non-listener changes, as the opposite switch already did.
 - The layer entries endpoint answers `422 Unprocessable Entity` for a layer the indexer cannot walk, instead of enqueueing a new index job on every request, until `angos reconcile index --force` walks it again.
 - The layer view of the web UI stops polling once you leave it.
-- A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind; scrub reaps the rest at the end of its run.
+- A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind.
 - `angos prune` keeps a child manifest pushed after the index naming it for as long as the index resolves, instead of deleting it as untagged content before scrub records its pin.
 - `angos scrub` verifies each blob reference with one existence check, so its time no longer grows quadratically with the number of revisions sharing a layer.
 - A slow or refused upstream token exchange delays only the requests waiting for the same token, and gives up after 30 seconds.
@@ -49,7 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A `_catalog` page lists the catalog index 1,000 names at a time whatever page size the client asks for, so names hidden from the caller no longer cost one listing per two names.
 - A manifest push checks at most 16 referenced blobs at once instead of all of them.
 - Access and retention rules share one CEL environment instead of building the standard library on every evaluation.
-- `angos prune` deletes an orphan manifest under a gc run marker, so a tag or index pushed onto it during the delete waits for the marker to expire and writes its references again, instead of naming a manifest the delete removes. A push that waits about ten seconds without the marker expiring answers `503 RECLAMATION_IN_PROGRESS` for the client to retry. Prune reaps the expired markers its deletions leave, as scrub does.
+- `angos prune` deletes an orphan manifest under a gc run marker, so a tag or index pushed onto it during the delete waits for the marker to expire and writes its references again, instead of naming a manifest the delete removes. A push that waits about ten seconds without the marker expiring answers `503 RECLAMATION_IN_PROGRESS` for the client to retry.
 - `angos prune` judges and deletes up to 16 tags and 16 revisions of a namespace at a time instead of one after the other.
 - Retention evaluation shares one copy of each tag ranking instead of copying it for every image, so its time no longer grows quadratically with the number of tags.
 - `angos scrub` and `angos reconcile index` keep an 8-byte hash per tag, namespace, pull history, referenced blob and indexed layer instead of the full name, so their memory grows far more slowly with the registry.
@@ -72,6 +73,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - "Load more" no longer shows a repository, namespace or upload twice when the listing changed between pages or a page loads twice.
 - Synchronous event webhooks receive each event at the same time, and an operation stops delivering its events at the first one a required webhook fails.
 - `query_timeout` counts from the start of each request instead of the connection, so it no longer cuts a long transfer on an old keep-alive connection.
+- A replica whose clock runs ahead no longer deletes a gc run marker that still protects pushes on other replicas; scrub and prune reap a leftover marker only once it is `gc_grace_secs` past its expiry.
 
 ### Security
 

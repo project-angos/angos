@@ -12,10 +12,14 @@
 //! writer's check.
 //!
 //! That last part is why a finished run expires its marker instead of removing
-//! it: a writer whose reference landed after the run's last liveness listing
-//! would otherwise find nothing and write onto reclaimed bytes. The expiry
-//! also stops a crashed collector from wedging writers, since a live one
+//! it at once: a writer whose reference landed after the run's last liveness
+//! listing would otherwise find nothing and write onto reclaimed bytes. The
+//! expiry also stops a crashed collector from wedging writers, since a live one
 //! fences itself by refreshing before each delete.
+//!
+//! The process that released a marker deletes it once the linger has passed;
+//! [`MetadataStore::gc_reap_expired`] collects what one that stopped first
+//! left behind.
 
 use std::time::{Duration as StdDuration, Instant};
 
@@ -23,6 +27,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
+use tokio::spawn;
 use tokio::time::sleep;
 use uuid::Uuid;
 
@@ -91,9 +96,10 @@ impl MetadataStore {
         self.gc_clear(digests).await
     }
 
-    /// Whether an unexpired collector run covers any of `digests`, reaping the
-    /// expired markers it reads on the way. A marker's name spells its range,
-    /// so only a covering marker, or a range-less one, costs a read.
+    /// Whether an unexpired collector run covers any of `digests`. A marker's
+    /// name spells its range, so only a covering marker, or a range-less one,
+    /// costs a read. An expired marker is left in place: this clock may run
+    /// ahead of the ones other writers judge it by.
     pub async fn gc_blocked(&self, digests: &[&Digest]) -> Result<bool, Error> {
         let covers = |start: &Digest, end: &Digest| {
             digests
@@ -119,23 +125,18 @@ impl MetadataStore {
             let Ok(run) = serde_json::from_slice::<GcRun>(&raw) else {
                 return Ok(true);
             };
-            if run.expires_at < Utc::now() {
-                // A released marker lingers by design, so whoever reads it
-                // expired reaps it.
-                let _ = self.object_store().delete(&key).await;
-                continue;
-            }
-            if covers(&run.start, &run.end) {
+            if run.expires_at >= Utc::now() && covers(&run.start, &run.end) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Delete every expired run marker. A writer only reaps the markers
-    /// covering its own digests, so scrub and prune reap the rest at the end of
-    /// a run.
+    /// Delete the run markers whose process stopped before deleting them. They
+    /// may bear another host's clock, so each must be a grace period past its
+    /// expiry.
     pub async fn gc_reap_expired(&self) -> Result<(), Error> {
+        let grace = i64::try_from(self.settings.gc_grace_secs).unwrap_or(i64::MAX);
         let mut runs = self.object_store().list_all(GC_ROOT);
         while let Some(run) = runs.try_next().await? {
             let key = format!("{GC_ROOT}/{run}");
@@ -144,7 +145,12 @@ impl MetadataStore {
                 Err(StorageError::NotFound) => continue,
                 Err(e) => return Err(e.into()),
             };
-            if serde_json::from_slice::<GcRun>(&raw).is_ok_and(|run| run.expires_at < Utc::now()) {
+            if serde_json::from_slice::<GcRun>(&raw).is_ok_and(|run| {
+                Utc::now()
+                    .signed_duration_since(run.expires_at)
+                    .num_seconds()
+                    > grace
+            }) {
                 let _ = self.object_store().delete(&key).await;
             }
         }
@@ -212,17 +218,19 @@ impl MetadataStore {
         Ok(true)
     }
 
-    /// Expire the claim rather than remove it (see the module docs). The
-    /// linger must outlast one listing plus the [`Self::gc_clear`] budget.
+    /// Expire the claim rather than remove it (see the module docs), and delete
+    /// its marker in the background once the linger has passed. The linger must
+    /// outlast one listing plus the [`Self::gc_clear`] budget.
     async fn gc_release(&self, claim: GcClaim) -> Result<(), Error> {
-        let body = self.gc_run_body(
-            &claim,
-            Some(Utc::now() + Duration::milliseconds(self.settings.release_linger_ms)),
-        )?;
-        self.object_store()
-            .put(&claim.key, body)
-            .await
-            .map_err(Error::from)
+        let linger = Duration::milliseconds(self.settings.release_linger_ms);
+        let body = self.gc_run_body(&claim, Some(Utc::now() + linger))?;
+        let store = self.object_store().clone();
+        store.put(&claim.key, body).await?;
+        spawn(async move {
+            sleep(linger.to_std().unwrap_or_default()).await;
+            let _ = store.delete(&claim.key).await;
+        });
+        Ok(())
     }
 
     /// The claim's marker body, expiring at `expires_at`. `None` takes twice
@@ -271,7 +279,7 @@ mod tests {
     use crate::command::maintenance::test_helper::test_executor;
     use crate::registry::Error;
     use crate::registry::blob_ownership::{GrantOutcome, grant_existing, promote_and_grant};
-    use crate::registry::keys::{GC_ROOT, NamespaceExt};
+    use crate::registry::keys::{GC_ROOT, NamespaceExt, gc_run_name};
     use crate::registry::metadata_store::gc::GcRun;
     use crate::registry::metadata_store::{LinkKind, MetadataStore, Settings};
     use crate::registry::test_utils::{
@@ -354,15 +362,77 @@ mod tests {
             !store.gc_blocked(&[&digest]).await.unwrap(),
             "an expired run must unblock writers"
         );
+    }
+
+    /// A run deletes each marker it released once the linger has passed and
+    /// never before, so reclaiming many blobs leaves writers a short listing.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_keeps_only_the_markers_inside_their_linger() {
+        let case = FSRegistryTestCase::new();
+        let store = case.metadata_store();
+        let executor = test_executor(case.blob_store(), store.clone());
+        let step = linger(&store) / 10;
+
+        for wave in 0..3 {
+            for blob in 0..4 {
+                let content = format!("gc-wave-{wave}-{blob}");
+                let digest = put_blob_direct(&case.blob_store(), content.as_bytes()).await;
+                executor
+                    .apply(Action::DeleteOrphanBlob(digest))
+                    .await
+                    .unwrap();
+            }
+
+            sleep(step * 9).await;
+            let lingering = store.object_store().list(GC_ROOT, 100, None).await.unwrap();
+            assert_eq!(
+                lingering.items.len(),
+                4,
+                "a marker must stay for its whole linger, and an earlier wave's must be gone"
+            );
+            sleep(step * 2).await;
+        }
+
+        let left = store.object_store().list(GC_ROOT, 100, None).await.unwrap();
         assert!(
-            store
-                .object_store()
-                .list(GC_ROOT, 10, None)
-                .await
-                .unwrap()
-                .items
-                .is_empty(),
-            "the writer that read the marker expired must have reaped it"
+            left.items.is_empty(),
+            "a marker past its linger must be deleted, got {left:?}"
+        );
+    }
+
+    /// A marker expired by less than the grace period may still protect a
+    /// writer whose clock runs behind, so neither a writer nor the reap at the
+    /// end of a maintenance run deletes it.
+    #[tokio::test]
+    async fn a_marker_expired_on_one_clock_is_kept_for_the_others() {
+        let case = FSRegistryTestCase::new();
+        let store = MetadataStore::new(
+            case.metadata_store().object_store().clone(),
+            Settings::default(),
+        );
+        let digest = Digest::sha256_of_bytes(b"gc-skewed-clock");
+        let key = format!(
+            "{GC_ROOT}/{}",
+            gc_run_name(&digest, &digest, Uuid::new_v4())
+        );
+        let body = serde_json::to_vec(&GcRun {
+            start: digest.clone(),
+            end: digest.clone(),
+            expires_at: Utc::now() - TimeDelta::seconds(5),
+            instance: "skewed".to_string(),
+        })
+        .unwrap();
+        store
+            .object_store()
+            .put(&key, Bytes::from(body))
+            .await
+            .unwrap();
+
+        assert!(!store.gc_blocked(&[&digest]).await.unwrap());
+        store.gc_reap_expired().await.unwrap();
+        assert!(
+            store.object_store().get(&key).await.is_ok(),
+            "a marker barely past its expiry must be left to its own run"
         );
     }
 

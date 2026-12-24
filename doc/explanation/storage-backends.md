@@ -490,19 +490,19 @@ The one place a writer and a collector must agree is blob reclamation, and it
 is a marker protocol rather than a lock. A collector about to delete blob
 data publishes a run marker under `v2/gc/` whose key names the digest range
 it is working on, re-reads its own marker before the irreversible delete, and
-expires it a few seconds afterwards rather than removing it, so a writer whose
-reference landed after the run's last liveness listing still finds it. A
+deletes the marker a few seconds afterwards rather than at once, so a writer
+whose reference landed after the run's last liveness listing still finds it. A
 writer that has just written its reference keys lists `v2/gc/` once and reads
 only the markers whose key covers one of its digests: an unexpired one means
-back off, and the writer reaps an expired one where it finds it. A manifest
-push waits for the marker to expire and writes its reference keys again, since
-the run may have swept them. Prune deletes an orphan revision under the same
-kind of marker, so a push naming the revision after the delete's liveness check
-waits instead. Scrub and prune
-reap every other expired marker at the end of their runs. A push then re-checks
-that the blobs it references still have their
-bytes, so a reclaim that missed its keys is caught however long they took to
-land and whatever the writer's clock says. Freshly written blob data and fresh reference keys are
+back off. A manifest push waits for the marker to expire and writes its
+reference keys again, since the run may have swept them. Prune deletes an orphan
+revision under the same kind of marker, so a push naming the revision after the
+delete's liveness check waits instead. A collector that stops before it deletes
+a marker leaves it behind; the marker still expires, and scrub and prune reap it
+at the end of a later run, once it is a grace period past its expiry. A push
+then re-checks that the blobs it references still have their bytes, so a reclaim
+that missed its keys is caught however long they took to land and whatever the
+writer's clock says. Freshly written blob data and fresh reference keys are
 unconditionally live for a grace period, which is what lets uploads and
 pushes skip any coordination for new bytes. Deletes only remove records and
 ownership keys; the bytes wait for a collector sweep (`angos scrub`), which
