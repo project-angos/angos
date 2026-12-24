@@ -382,7 +382,8 @@ Detect anomalies:
 
 ## Vulnerability Reporting
 
-Report security issues to:
-https://github.com/project-angos/angos/security
-
-Do not open public issues for security vulnerabilities.
+Report a vulnerability privately through
+[GitHub Security Advisories](https://github.com/project-angos/angos/security/advisories/new),
+not in a public issue.
+[SECURITY.md](https://github.com/project-angos/angos/blob/main/SECURITY.md)
+lists the supported versions.

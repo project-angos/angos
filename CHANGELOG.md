@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - `[global] reference_write_concurrency`, 64 by default, sets how many reference keys a manifest push or pull-through fill writes at once.
+- `SECURITY.md` names the supported versions and takes vulnerability reports through GitHub's private advisory form.
 
 ### Fixed
 
