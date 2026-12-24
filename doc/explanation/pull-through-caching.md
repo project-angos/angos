@@ -76,14 +76,15 @@ When content is cached:
 - Registry checks upstream for updates
 - If same digest, serves from cache
 - If different, refreshes cache
-- If no upstream can answer, serves from cache
+- If no upstream can answer, or none answers within 10 seconds, serves from cache
 
 ### Upstream Unavailable
 
 An upstream is unavailable when it cannot be reached, answers a server error (`5xx`) or
 `429 Too Many Requests` (the registry or its token service), or sends a response Angos cannot
-read. With several upstreams, a request is unavailable unless one of them serves it or every one
-of them answers.
+read. The check of a cached mutable tag also treats the upstreams as unavailable when none
+answers within 10 seconds. With several upstreams, a request is unavailable unless one of them
+serves it or every one of them answers.
 
 - **Cached content keeps being served.** A mutable tag no upstream can check is served as
   cached. A tag the upstream reports as moved but then fails to serve, such as a throttled `GET`
@@ -388,7 +389,7 @@ connect_timeout_secs = 30  # TCP + TLS handshake (default: 30)
 read_timeout_secs = 300    # Inactivity between reads (default: 300)
 ```
 
-`read_timeout_secs` bounds the stall between two reads, not the whole transfer: a slow but progressing blob download is never cut off by a total deadline. A token request is the exception: it fails after 30 seconds, and a stalled token service delays only the requests that wait for the same token.
+`read_timeout_secs` bounds the stall between two reads, not the whole transfer: a slow but progressing blob download is never cut off by a total deadline. A token request is the exception: it fails after 30 seconds, and a stalled token service delays only the requests that wait for the same token. The check of a cached mutable tag is another: after 10 seconds without an answer, Angos serves the cached copy.
 
 ### Redirects
 

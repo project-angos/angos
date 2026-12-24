@@ -1,6 +1,7 @@
 use std::iter::once;
 use std::pin::pin;
 use std::slice;
+use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -8,6 +9,7 @@ use futures_util::future::{join_all, try_join_all};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::join;
+use tokio::time::timeout;
 use tracing::{debug, error, instrument, warn};
 
 use angos_oci::request::{
@@ -33,6 +35,10 @@ pub const DEFAULT_MAX_MANIFEST_SIZE_BYTES: usize = 5 * 1024 * 1024;
 
 /// Referenced digests a push checks the ownership of at once.
 const REFERENCE_CHECK_CONCURRENCY: usize = 16;
+
+/// How long a pull of a cached mutable tag waits for the upstream to say
+/// whether the tag moved, before serving the copy unchecked.
+const UPSTREAM_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How a manifest push treats newly-referenced digests the target namespace
 /// does not already own, enforced by
@@ -293,7 +299,16 @@ async fn needs_upstream_pull(
 
     // An upstream that omits `Docker-Content-Digest` reads as re-pointed, so
     // the body is refetched rather than served unverified.
-    let head = upstream.head_manifest(namespace, reference).await?;
+    let head = timeout(
+        UPSTREAM_CHECK_TIMEOUT,
+        upstream.head_manifest(namespace, reference),
+    )
+    .await
+    .map_err(|_| {
+        Error::UpstreamUnavailable(format!(
+            "no upstream answered within {UPSTREAM_CHECK_TIMEOUT:?}"
+        ))
+    })??;
     Ok(head.digest.as_ref() != Some(local_digest))
 }
 
@@ -1395,12 +1410,14 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration as StdDuration;
 
     use chrono::{Duration, SubsecRound};
     use futures_util::future::join_all;
     use http::StatusCode;
     use http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
     use serde_json::{Value, json};
+    use tokio::time::{Instant, pause};
     use wiremock::matchers::{any, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2424,6 +2441,41 @@ mod tests {
                 .collect();
             assert_eq!(accepted, expected, "{} {}", request.method, request.url);
         }
+    }
+
+    /// A freshness check the upstream never answers gives up after
+    /// `UPSTREAM_CHECK_TIMEOUT` and serves the cached tag, instead of holding
+    /// the pull for the upstream's read timeout.
+    #[tokio::test]
+    async fn a_hung_freshness_check_serves_the_cached_tag() {
+        const REPOSITORY: &str = "pull-through-hung";
+        let case = FSRegistryTestCase::new();
+        let registry = case.registry();
+        let (content, _) = create_raw_test_manifest();
+        let (upstream, repository) = cache_latest(registry, REPOSITORY, &content).await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(200).set_delay(StdDuration::from_secs(60)))
+            .mount(&upstream)
+            .await;
+
+        pause();
+        let started = Instant::now();
+        let manifest = get_manifest(
+            registry,
+            Some(&repository),
+            &[],
+            &Namespace::new(REPOSITORY).unwrap(),
+            latest(),
+            false,
+            &EventActor::default(),
+        )
+        .await
+        .expect("a cached tag must be served past a hung freshness check");
+
+        assert_eq!(expect_content(manifest).bytes, content);
+        let waited = started.elapsed();
+        assert!(waited < UPSTREAM_CHECK_TIMEOUT * 2, "waited {waited:?}");
+        assert_eq!(pull_through_count(REPOSITORY, "stale"), 1);
     }
 
     /// A delete cascades the manifest's config, layer and child links, which it can
