@@ -259,6 +259,24 @@ pub fn create_test_registry_recording_pulls(
     Registry::new(blob_store, metadata_store, resolver, config)
 }
 
+/// Like [`create_test_registry`] but with its own manifest size limit.
+pub fn create_test_registry_with_max_manifest_size(
+    blob_store: Arc<BlobStore>,
+    metadata_store: Arc<MetadataStore>,
+    max_manifest_size_bytes: usize,
+) -> Arc<Registry> {
+    let resolver = Arc::new(
+        RepositoryResolver::new(create_test_repositories())
+            .expect("test repositories must not have overlapping prefixes"),
+    );
+    let config = RegistryConfig {
+        max_manifest_size_bytes,
+        ..RegistryConfig::new(test_job_store(&metadata_store))
+    };
+
+    Registry::new(blob_store, metadata_store, resolver, config)
+}
+
 /// Parse a media type that tests know to be valid.
 pub fn media_type(value: &str) -> MediaType {
     MediaType::new(value).unwrap()

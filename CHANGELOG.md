@@ -51,6 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Of two `PATCH` requests at one upload offset, only the first writes and the other answers `416 Range Not Satisfiable`, so a pusher can no longer store bytes on S3 under a digest computed from other bytes.
 - A manifest push no longer builds a JSON tree of its body before parsing it, so a body of tiny objects costs about its own size in memory instead of up to a hundred times that.
 - The revision listing names each parent once, however often an index lists the child, so an index with repeated children and many tags no longer makes it use gigabytes of memory.
+- A referrers page ends before the referrer whose annotations would carry it past `max_manifest_size`, so heavily annotated referrers no longer make one listing take hundreds of megabytes; the web UI's referrer lists use the same cut.
 - CI tags and signs images only after the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
 
 ## 1.14.0

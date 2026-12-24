@@ -32,7 +32,7 @@ use crate::configuration::RegexPattern;
 use crate::configuration::global::NamespaceCounts;
 use crate::jobs::store::{Error as JobStoreError, parse_not_before};
 use crate::jobs::{JobState, Queue};
-use crate::registry::content_discovery::{DEFAULT_PAGE_SIZE, REFERRER_RESOLVE_CONCURRENCY};
+use crate::registry::content_discovery::DEFAULT_PAGE_SIZE;
 use crate::registry::manifest::read_manifest;
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry};
@@ -963,10 +963,10 @@ impl Registry {
     }
 
     /// Each subject's referrers as the listing serves them. Recorded referrers
-    /// that fit one page resolve directly with no cursor; any other subject
-    /// takes the OCI listing path, merging the fallback tag and a pull-through
-    /// upstream, so the cursor the UI follows through that path cuts the same
-    /// candidates.
+    /// that fit one page resolve straight from their records, cut as a
+    /// referrers page is; any other subject takes the OCI listing path, merging
+    /// the fallback tag and a pull-through upstream, so the cursor the UI
+    /// follows through that path cuts the same candidates.
     async fn resolve_subject_referrers(
         &self,
         namespace: &Namespace,
@@ -987,20 +987,9 @@ impl Registry {
                     && !tag_names.contains(&subject.referrers_fallback_tag())
                 {
                     recorded.sort();
-                    let subject = &subject;
-                    let items: Vec<Descriptor> = stream::iter(recorded)
-                        .map(|referrer| async move {
-                            self.resolve_referrer_descriptor(namespace, subject, referrer, None)
-                                .await
-                        })
-                        .buffered(REFERRER_RESOLVE_CONCURRENCY)
-                        .filter_map(|descriptor| async move { descriptor })
-                        .collect()
-                        .await;
-                    Page {
-                        items,
-                        next_token: None,
-                    }
+                    let candidates = stream::iter(recorded).map(|referrer| Ok((referrer, None)));
+                    self.fill_referrer_page(namespace, &subject, None, candidates)
+                        .await
                 } else {
                     let listing = GetReferrersRequest {
                         namespace: namespace.clone(),
@@ -1008,13 +997,12 @@ impl Registry {
                         artifact_type: None,
                         last: None,
                     };
-                    self.list_referrers(upstream, &listing)
-                        .await
-                        .unwrap_or(Page {
-                            items: Vec::new(),
-                            next_token: None,
-                        })
+                    self.list_referrers(upstream, &listing).await
                 };
+                let listed = listed.unwrap_or(Page {
+                    items: Vec::new(),
+                    next_token: None,
+                });
                 (subject, listed)
             })
             .buffer_unordered(self.config.listing_read_concurrency.get())
@@ -1131,9 +1119,10 @@ mod tests {
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
         FSRegistryTestCase, FsTestStack, RegistryTestCase, create_test_blob, create_test_registry,
-        create_test_registry_recording_pulls, create_test_repositories, for_each_backend,
-        fs_test_stack, media_type, metadata_store_over, put_access_entry_at, put_blob_direct,
-        response_json, seed_links, single_repo_resolver, test_job_store,
+        create_test_registry_recording_pulls, create_test_registry_with_max_manifest_size,
+        create_test_repositories, for_each_backend, fs_test_stack, media_type, metadata_store_over,
+        put_access_entry_at, put_blob_direct, response_json, seed_links, single_repo_resolver,
+        test_job_store,
     };
     use crate::registry::{Error as RegistryError, Registry, RegistryConfig};
     use crate::test_fixtures::client::test_client_config;
@@ -2165,6 +2154,50 @@ mod tests {
                 referrers[0]["artifactType"], "application/vnd.docker.attestation.manifest.v1+json",
                 "the referrers-index entry carries the artifact type the annotation does not"
             );
+        })
+        .await;
+    }
+
+    /// A subject's referrers list as one referrers page would serve them: cut
+    /// before the one whose annotations pass the manifest size limit, with the
+    /// cursor the UI follows for the rest.
+    #[tokio::test]
+    async fn a_subject_lists_the_referrers_that_fit_one_manifest() {
+        for_each_backend(async |test_case| {
+            let registry = create_test_registry_with_max_manifest_size(
+                test_case.blob_store(),
+                test_case.metadata_store(),
+                100,
+            );
+            let namespace = Namespace::new("test-repo/annotated").unwrap();
+            let subject = digest("50b1");
+            seed_tagged_revision(&registry.metadata_store, &namespace, &subject, &["v1"]).await;
+            let referrers = [digest("a1"), digest("a2")];
+            for referrer in &referrers {
+                let descriptor = Descriptor {
+                    media_type: media_type("application/vnd.oci.image.manifest.v1+json"),
+                    digest: referrer.clone(),
+                    size: 1,
+                    annotations: HashMap::from([("k".to_string(), "v".repeat(60))]),
+                    artifact_type: None,
+                    platform: None,
+                };
+                registry
+                    .metadata_store
+                    .put_referrer(&namespace, &subject, referrer, Some(&descriptor))
+                    .await
+                    .unwrap();
+            }
+
+            let body = registry
+                .handle_list_revisions(&namespace, RevisionSelection::Digest(subject))
+                .await
+                .unwrap();
+
+            let entry = &body.manifests[0];
+            let served: Vec<&str> = entry.referrers.iter().map(|r| r.digest.as_str()).collect();
+            assert_eq!(served, [referrers[0].to_string()]);
+            assert_eq!(entry.referrers_next, Some(referrers[0].to_string()));
         })
         .await;
     }
