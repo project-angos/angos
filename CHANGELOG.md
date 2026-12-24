@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A blob reclaim deletes its gc run marker a few seconds after the delete instead of leaving it for the end of the run, so a manifest push during or after a large `angos scrub` or `angos prune` no longer lists one key per reclaimed blob.
 - Listing one repository's namespaces stops at the end of that repository instead of also reading every namespace whose name merely starts the same way, such as `library/*` for `lib`.
 - `angos prune` walks the upload tree once instead of twice, and a dry run lists each upload of an orphan namespace once.
+- **Breaking:** a pull-through repository indexes a layer on demand only when it has an index policy, its own or `[global.index]`, so a reader can no longer have the registry fetch and index every layer the upstream holds. Without one, the layer entries endpoint answers `404` for a layer that has no listing; `default = "skip"` restores indexing on first open.
 
 ### Removed
 

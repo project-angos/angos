@@ -317,7 +317,7 @@ Compaction changes only how pulls are stored: each uncompacted pull is one key u
 
 ### Index (`global.index`)
 
-The index policy of every repository without an [`index`](#index-repositorynamespaceindex) table of its own: which images have their filesystem indexed as they land, and whose listings `angos reconcile index` keeps. An image outside the policy is indexed the first time someone opens its filesystem.
+The index policy of every repository without an [`index`](#index-repositorynamespaceindex) table of its own: which images have their filesystem indexed as they land, and whose listings `angos reconcile index` keeps. An image outside the policy is indexed the first time someone opens its filesystem; in a pull-through repository, only when the repository has an index policy, this one or its own.
 
 | Option    | Type     | Default | Description                                                  |
 |-----------|----------|---------|--------------------------------------------------------------|
@@ -659,6 +659,8 @@ The scan policy of this repository's images, in place of the one in [`global.sca
 ### Index (`repository."<namespace>".index`)
 
 The index policy of this repository's images, in place of [`global.index`](#index-globalindex): the same `default`, `index` or `skip`, and `rules`. Sets at least one of the two keys.
+
+A pull-through repository needs an index policy, this one or `global.index`, to index anything: without one, [opening an image](api-endpoints.md#layer-entries) neither fetches nor indexes its layers, since any reader could otherwise have the registry fetch and index every layer the upstream holds. `default = "skip"` indexes such a repository's images on first open and none as they land.
 
 ---
 

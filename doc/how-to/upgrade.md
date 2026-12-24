@@ -1149,3 +1149,27 @@ to answer `401`, with the webhook's URL in the message and a challenge that sent
 client to sign in again. Angos still refuses the request.
 
 **Who is affected:** scripts and alerts that read a `401` as a webhook outage.
+
+### Mirrored Images Need an Index Policy to Be Browsed (Breaking Change)
+
+In a pull-through repository, opening an image's filesystem fetches and
+indexes its layers only when the repository has an `index` table, its own or
+`[global.index]`. Without one, the layer entries endpoint answers
+`404 BLOB_UNKNOWN` for a layer that has no listing. It used to accept every
+request, so any reader could have the registry fetch and index every layer the
+upstream holds. The endpoint still serves a stored listing until `angos scrub`
+or `angos reconcile index` reclaims it. Hosted repositories keep indexing on
+first open.
+
+**Who is affected:** deployments browsing the images of a pull-through
+repository in the web UI without an index policy.
+
+#### Migration
+
+Give each such repository an `index` table. `default = "skip"` keeps the
+earlier behaviour, indexing an image only when someone opens it:
+
+```toml
+[repository."hub".index]
+default = "skip"
+```

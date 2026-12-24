@@ -492,12 +492,21 @@ walk, one that is not a tar stream, holds a malformed archive, names a path or l
 longer than 4096 bytes, or runs past `max_index_size` or `max_index_entries`, answers
 `422 Unprocessable Entity` with an `UNSUPPORTED` error that says
 why, and keeps that answer until `angos reconcile index --force` walks it again or a reclaim
-drops its listing. On a pull-through
-namespace, a layer the upstream has and the cache does not is fetched first, behind the
-same `202`. A listing an older version wrote, its `content` missing or judged by older
+drops its listing. A layer the namespace does not own is `404`, like the blob itself.
+
+On a pull-through namespace, the request starts work only when the repository has an
+[index policy](configuration.md#index-repositorynamespaceindex), its own or `[global.index]`,
+whatever that policy's `default` and `rules` say: a layer the upstream has and the cache does
+not is then fetched first, behind the same `202`. Without a policy, a layer that has no listing
+is `404 BLOB_UNKNOWN`, whether the cache holds it or not, and the request neither reaches the
+upstream nor enqueues a job.
+
+A listing an older version wrote, its `content` missing or judged by older
 rules, is served as it is, with `refreshing` set, while an index job walks the layer again;
-ask again until it is not. A layer the namespace does not own is `404`, like the blob
-itself. The listing is gzipped for a client whose `Accept-Encoding` takes it. It carries a weak
+ask again until it is not. On a pull-through namespace without an index policy no job runs, so
+`refreshing` stays unset.
+
+The listing is gzipped for a client whose `Accept-Encoding` takes it. It carries a weak
 `ETag` that changes when a newer version indexes the layer again, and a request whose
 `If-None-Match` names it gets `304 Not Modified` with no body.
 

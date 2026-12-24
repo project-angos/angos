@@ -197,7 +197,7 @@ pub struct Repository {
     /// `None` scans nothing.
     pub scan: Option<ImagePolicy>,
     /// Which images have their filesystem indexed as they land; `None`
-    /// indexes on demand only.
+    /// indexes on demand only, and not at all in a pull-through repository.
     pub index: Option<ImagePolicy>,
 }
 

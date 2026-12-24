@@ -37,9 +37,11 @@ use crate::layer::{
     classify, elf, extract_gzip, index_stream, mime_type, pem,
 };
 use crate::policy::{ImagePolicy, PolicyConfig};
+use crate::registry::blob_store::BlobStore;
 use crate::registry::keys::DigestExt;
 use crate::registry::layers::{DECODE_STALL, MAX_DECODE_SKIP};
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
+use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository::Config;
 use crate::registry::test_utils::{
     FsTestStack, RegistryTestCase, for_each_backend, fs_test_stack, repository_with_replication,
@@ -1361,28 +1363,22 @@ async fn a_push_enqueues_an_index_job_per_tar_layer_of_an_indexing_repository() 
     );
 }
 
-/// A pull-through layer the namespace holds no grant for is asked of the
-/// upstream, one the manifest pull linked before its bytes were fetched is
-/// not; both get the cache fill enqueued behind 202, and a layer the upstream
-/// does not have stays as unknown as the blob.
-#[tokio::test]
-async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
-    let stack = fs_test_stack();
-    let namespace = Namespace::new("mirror/app").unwrap();
-    let digest = Digest::sha256_of_bytes(b"never fetched");
-    let upstream = MockServer::start().await;
-    Mock::given(method("HEAD"))
-        .and(path(format!("/v2/app/blobs/{digest}")))
-        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "13"))
-        .mount(&upstream)
-        .await;
+/// A `mirror` registry pulling through `upstream` and the job store it
+/// enqueues into.
+async fn mirror_registry(
+    blob_store: Arc<BlobStore>,
+    metadata_store: Arc<MetadataStore>,
+    upstream: &MockServer,
+    index: Option<PolicyConfig<IndexAction>>,
+) -> (Arc<Registry>, Arc<JobStore>) {
     let job_store = Arc::new(JobStore::new(
-        &stack.metadata_store,
-        "fill-test",
+        &metadata_store,
+        "mirror-test",
         ClaimMode::Atomic,
     ));
     let config = Config {
         upstream: vec![test_client_config(upstream.uri())],
+        index,
         ..Default::default()
     };
     let cache_backend = CacheConfig::Memory.to_backend().unwrap();
@@ -1395,11 +1391,41 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
     .await
     .unwrap();
     let registry = Registry::new(
-        stack.blob_store.clone(),
-        stack.metadata_store.clone(),
+        blob_store,
+        metadata_store,
         single_repo_resolver("mirror", repository),
         RegistryConfig::new(job_store.clone()),
     );
+    (registry, job_store)
+}
+
+/// A pull-through layer the namespace holds no grant for is asked of the
+/// upstream, one the manifest pull linked before its bytes were fetched is
+/// not; both get the cache fill enqueued behind 202, and a layer the upstream
+/// does not have stays as unknown as the blob. An `index` table allows it
+/// whatever its default is.
+#[tokio::test]
+async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("mirror/app").unwrap();
+    let digest = Digest::sha256_of_bytes(b"never fetched");
+    let upstream = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/app/blobs/{digest}")))
+        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "13"))
+        .mount(&upstream)
+        .await;
+    let skip = PolicyConfig {
+        default: Some(IndexAction::Skip),
+        rules: Vec::new(),
+    };
+    let (registry, job_store) = mirror_registry(
+        stack.blob_store.clone(),
+        stack.metadata_store.clone(),
+        &upstream,
+        Some(skip),
+    )
+    .await;
     let entries = |digest: &Digest| {
         registry.handle_list_layer_entries(LayerEntriesRequest {
             namespace: namespace.clone(),
@@ -1436,4 +1462,63 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(job_store.count_pending(Queue::Cache, 0).await.unwrap(), 1);
     assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 0);
+}
+
+/// Without an index policy, no request of a pull-through namespace reaches the
+/// upstream or enqueues a job, whether the layer is cached or not; a stored
+/// listing is served, an older version's without the promise of a newer one.
+#[tokio::test]
+async fn a_pull_through_layer_is_not_indexed_on_demand_without_an_index_policy() {
+    for_each_backend(async |case: &dyn RegistryTestCase| {
+        let namespace = Namespace::new("mirror/app").unwrap();
+        let (blob_store, metadata_store) = (case.blob_store(), case.metadata_store());
+        let layer = gzip(&layer_tar(16));
+        let digest = Digest::sha256_of_bytes(&layer);
+        blob_store.put_blob(&digest, layer.into()).await.unwrap();
+        let upstream = MockServer::start().await;
+        let (registry, job_store) =
+            mirror_registry(blob_store.clone(), metadata_store.clone(), &upstream, None).await;
+        let entries = || {
+            registry.handle_list_layer_entries(LayerEntriesRequest {
+                namespace: namespace.clone(),
+                digest: digest.clone(),
+                gzip: false,
+                if_none_match: Vec::new(),
+            })
+        };
+
+        assert!(matches!(entries().await, Err(RegistryError::BlobUnknown)));
+        metadata_store.grant(&namespace, &digest).await.unwrap();
+        assert!(matches!(entries().await, Err(RegistryError::BlobUnknown)));
+
+        IndexLayerJobHandler::new(blob_store, metadata_store.clone(), LIMITS)
+            .index(&digest, false)
+            .await
+            .unwrap();
+        let Some(Indexed::Listing(mut listing)) =
+            metadata_store.read_listing(&digest).await.unwrap()
+        else {
+            panic!("the job must store a listing");
+        };
+        listing.version = 0;
+        metadata_store
+            .put_listing(&digest, &Indexed::Listing(listing))
+            .await
+            .unwrap();
+        let response = entries()
+            .await
+            .unwrap()
+            .into_response(registry.blob_stream_frame_size())
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let served: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(served["refreshing"], false);
+
+        for queue in [Queue::Cache, Queue::Index] {
+            assert_eq!(job_store.count_pending(queue, 0).await.unwrap(), 0);
+        }
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    })
+    .await;
 }

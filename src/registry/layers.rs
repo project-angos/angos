@@ -49,7 +49,8 @@ impl Registry {
     /// The listing, or 202 while the index job it enqueues runs; 304 when
     /// `If-None-Match` names its entity tag, 422 for a layer that job could not
     /// walk, and 404 for a layer the namespace does not own, like the blob
-    /// itself.
+    /// itself, or one without a listing in a pull-through repository that has
+    /// no index policy.
     #[instrument(skip(self))]
     pub async fn handle_list_layer_entries(
         &self,
@@ -65,15 +66,21 @@ impl Registry {
             .resolver
             .resolve(&namespace)
             .filter(|repository| repository.is_pull_through());
+        // Any reader can name any layer the upstream has, so without an index
+        // policy a request starts neither a fetch nor a job.
+        let indexes = upstream.is_none_or(|repository| repository.index.is_some());
         if !self.can_read_local(&namespace, &digest).await? {
             // A pull-through namespace reads only what it fetched; the upstream
             // decides the rest, as it does for a blob GET.
-            let upstream = upstream.ok_or(Error::BlobUnknown)?;
+            let upstream = upstream.filter(|_| indexes).ok_or(Error::BlobUnknown)?;
             upstream.head_blob(&[], &namespace, &digest).await?;
             self.dispatch_cache_fill(&namespace, &digest).await;
             return Ok(LayerEntries::Indexing);
         }
         let Some(listing) = self.metadata_store.read_listing(&digest).await? else {
+            if !indexes {
+                return Err(Error::BlobUnknown);
+            }
             match self.blob_store.size(&digest).await {
                 Ok(_) => {}
                 // Owned but the bytes are gone: fetch them again, and a later
@@ -102,7 +109,7 @@ impl Registry {
         };
         // An older version's listing serves as it is while a job walks the layer
         // again, unless another did first.
-        if listing.is_outdated() {
+        if listing.is_outdated() && indexes {
             self.dispatch_index(&namespace, &digest).await;
         }
         // A digest's listing changes only with the version that indexed it.
@@ -120,7 +127,7 @@ impl Registry {
                 .try_concat()
                 .await?;
             let listing = LayerListing {
-                refreshing: true,
+                refreshing: indexes,
                 compressed: listing.compressed,
                 uncompressed_size: listing.uncompressed_size,
                 entries,
