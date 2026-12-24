@@ -16,10 +16,13 @@ use crate::jobs::store::{
 /// Floor on the wait for a backed-off job due at a known instant.
 const IDLE_POLL: Duration = Duration::from_secs(1);
 
+/// Ceiling on the wait between polls of an empty queue, before jitter.
+pub const IDLE_POLL_CEILING: Duration = Duration::from_secs(15);
+
 /// Wait between polls of an empty queue. Each poll is a `LIST`, so the wait
 /// grows while the queue stays empty; this process's enqueues cut it short.
 const IDLE_BACKOFF: Backoff =
-    Backoff::exponential(Duration::from_secs(1), Duration::from_secs(15)).with_jitter();
+    Backoff::exponential(Duration::from_secs(1), IDLE_POLL_CEILING).with_jitter();
 
 /// One in-process claim loop over `queue`, where `handler` is the handler bound
 /// to it. Cancellation races the claim and the idle wait only, so a job already
