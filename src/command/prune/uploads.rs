@@ -14,10 +14,12 @@ use crate::command::maintenance::action::Action;
 use crate::command::maintenance::categorize::{KeyCategory, categorize};
 use crate::command::maintenance::executor::{ActionSink, object_younger_than_grace};
 use crate::command::maintenance::{Error, walk};
+use crate::configuration::global::OrphanNamespaces;
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::{BlobStore, UploadSummary};
 use crate::registry::keys::{DigestExt, REF_ROOT};
 use crate::registry::metadata_store::MetadataStore;
+use crate::registry::repository_resolver::RepositoryResolver;
 
 /// Whether an upload session is past the window or its state is broken.
 fn upload_reapable(
@@ -40,16 +42,24 @@ fn upload_reapable(
     }
 }
 
-/// Delete every upload session older than the window or with broken state.
-/// Sessions of one namespace are checked up to `concurrency` at a time.
+/// Delete every upload session older than the window or with broken state, and
+/// one of any age in a namespace no configured repository owns, unless
+/// `orphans` keeps those. Sessions of one namespace are checked up to
+/// `concurrency` at a time.
 pub async fn sweep_upload_sessions(
     blob_store: &Arc<BlobStore>,
+    resolver: &RepositoryResolver,
+    orphans: OrphanNamespaces,
     window: Duration,
     sink: &dyn ActionSink,
     concurrency: usize,
 ) -> Result<(), Error> {
+    // With no repositories configured every namespace looks like an orphan.
+    let clear_orphans = orphans == OrphanNamespaces::Cleared && !resolver.is_empty();
     for namespace in blob_store.collect_upload_namespaces(None).await? {
         let namespace = &namespace;
+        let orphaned = clear_orphans && resolver.resolve(namespace).is_none();
+        let window = (!orphaned).then_some(window);
         blob_store
             .stream_uploads(namespace)
             .err_into::<Error>()
@@ -66,16 +76,20 @@ pub async fn sweep_upload_sessions(
     Ok(())
 }
 
+/// Delete the session once it is reapable under `window`; `None` deletes it
+/// whatever its age.
 async fn sweep_one_upload(
     blob_store: &Arc<BlobStore>,
     namespace: &Namespace,
     session_id: &UploadSessionId,
-    window: Duration,
+    window: Option<Duration>,
     sink: &dyn ActionSink,
 ) -> Result<(), Error> {
-    let summary = blob_store.upload_summary(namespace, session_id).await;
-    if !upload_reapable(summary.as_ref(), window, Utc::now()) {
-        return Ok(());
+    if let Some(window) = window {
+        let summary = blob_store.upload_summary(namespace, session_id).await;
+        if !upload_reapable(summary.as_ref(), window, Utc::now()) {
+            return Ok(());
+        }
     }
     debug!("prune: reaping upload '{namespace}/{session_id}'");
     sink.apply(Action::DeleteExpiredUpload {
@@ -198,6 +212,7 @@ async fn sweep_one_ref(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration as StdDuration;
 
@@ -209,7 +224,12 @@ mod tests {
     use crate::command::maintenance::test_helper::test_executor;
     use crate::registry::keys::NamespaceExt;
     use crate::registry::metadata_store::LinkKind;
-    use crate::registry::test_utils::for_each_backend;
+    use crate::registry::test_utils::{create_test_repositories, for_each_backend};
+
+    fn resolver() -> RepositoryResolver {
+        RepositoryResolver::new(create_test_repositories())
+            .expect("test repositories must not overlap")
+    }
 
     #[test]
     fn upload_reapable_past_the_window_or_on_broken_state() {
@@ -248,9 +268,16 @@ mod tests {
             let executor = test_executor(blob_store.clone(), test_case.metadata_store());
 
             // Zero window: the just-created upload is already past it.
-            sweep_upload_sessions(&blob_store, Duration::zero(), &executor, 4)
-                .await
-                .unwrap();
+            sweep_upload_sessions(
+                &blob_store,
+                &resolver(),
+                OrphanNamespaces::Cleared,
+                Duration::zero(),
+                &executor,
+                4,
+            )
+            .await
+            .unwrap();
             assert!(
                 blob_store
                     .upload_summary(&namespace, &old_uuid)
@@ -264,9 +291,16 @@ mod tests {
                 .create_upload(&namespace, &fresh_uuid, None)
                 .await
                 .unwrap();
-            sweep_upload_sessions(&blob_store, Duration::days(1), &executor, 4)
-                .await
-                .unwrap();
+            sweep_upload_sessions(
+                &blob_store,
+                &resolver(),
+                OrphanNamespaces::Cleared,
+                Duration::days(1),
+                &executor,
+                4,
+            )
+            .await
+            .unwrap();
             assert!(
                 blob_store
                     .upload_summary(&namespace, &fresh_uuid)
@@ -274,6 +308,48 @@ mod tests {
                     .is_ok(),
                 "an upload within the window must be kept"
             );
+        })
+        .await;
+    }
+
+    /// A namespace no repository owns loses its sessions whatever their age,
+    /// each deleted once, unless orphans are kept or no repository is
+    /// configured to tell an orphan by.
+    #[tokio::test]
+    async fn sweep_clears_the_fresh_uploads_of_an_orphan_namespace() {
+        for_each_backend(async |test_case| {
+            let blob_store = test_case.blob_store();
+            let ghost = Namespace::new("ghost/app").unwrap();
+            let owned = Namespace::new("test-repo/app").unwrap();
+            for namespace in [&ghost, &owned] {
+                blob_store
+                    .create_upload(namespace, &UploadSessionId::generate(), None)
+                    .await
+                    .unwrap();
+            }
+
+            let unconfigured =
+                RepositoryResolver::new(Arc::new(HashMap::new())).expect("empty resolver");
+            for (resolver, orphans, cleared) in [
+                (resolver(), OrphanNamespaces::Cleared, vec![&ghost]),
+                (resolver(), OrphanNamespaces::Kept, vec![]),
+                (unconfigured, OrphanNamespaces::Cleared, vec![]),
+            ] {
+                let sink: Mutex<Vec<Action>> = Mutex::new(Vec::new());
+                sweep_upload_sessions(&blob_store, &resolver, orphans, Duration::days(1), &sink, 4)
+                    .await
+                    .unwrap();
+
+                let actions = sink.into_inner().unwrap();
+                let namespaces: Vec<&Namespace> = actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        Action::DeleteExpiredUpload { namespace, .. } => Some(namespace),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(namespaces, cleared, "with orphans {orphans:?}");
+            }
         })
         .await;
     }
@@ -307,9 +383,16 @@ mod tests {
                 .unwrap();
 
             let executor = test_executor(blob_store.clone(), test_case.metadata_store());
-            sweep_upload_sessions(&blob_store, Duration::hours(1), &executor, 4)
-                .await
-                .unwrap();
+            sweep_upload_sessions(
+                &blob_store,
+                &resolver(),
+                OrphanNamespaces::Cleared,
+                Duration::hours(1),
+                &executor,
+                4,
+            )
+            .await
+            .unwrap();
 
             assert!(
                 blob_store

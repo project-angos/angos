@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** event webhooks sign deliveries with the new `[event_webhook.<name>] signing_secret` instead of `token`, which the same request carries. The signature covers `"{timestamp}.{body}"`, with the time in `X-Registry-Timestamp`, so a receiver can refuse forged and replayed events. A webhook without a `signing_secret` sends no signature, and Angos refuses one equal to `token`.
 - A blob reclaim deletes its gc run marker a few seconds after the delete instead of leaving it for the end of the run, so a manifest push during or after a large `angos scrub` or `angos prune` no longer lists one key per reclaimed blob.
 - Listing one repository's namespaces stops at the end of that repository instead of also reading every namespace whose name merely starts the same way, such as `library/*` for `lib`.
+- `angos prune` walks the upload tree once instead of twice, and a dry run lists each upload of an orphan namespace once.
 
 ### Removed
 

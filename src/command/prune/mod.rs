@@ -127,15 +127,21 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
     // best-effort, so a failure warns and the run continues.
     let sweeps = [
         orphan_namespaces::sweep_orphan_namespaces(
-            &blob_backend,
             &metadata_store,
             &repositories,
             config.global.prune_orphan_namespaces,
             sink.as_ref(),
         )
         .await,
-        uploads::sweep_upload_sessions(&blob_backend, window, sink.as_ref(), options.concurrency)
-            .await,
+        uploads::sweep_upload_sessions(
+            &blob_backend,
+            &repositories,
+            config.global.prune_orphan_namespaces,
+            window,
+            sink.as_ref(),
+            options.concurrency,
+        )
+        .await,
         uploads::sweep_orphan_multiparts(blob_backend.as_ref(), window, sink.as_ref()).await,
         checker
             .sweep_orphan_grants(
