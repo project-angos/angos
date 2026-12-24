@@ -320,12 +320,12 @@ The table sets at least one of the two keys.
 
 ## Cache (`cache`)
 
-What the registry caches: the JWKS and discovery documents of each OIDC provider,
-and the bearer tokens it holds against pull-through upstreams. All of it is derived and bounded by a TTL, so the
-default in-memory cache is safe across any number of replicas: nothing in it
-decides what a replica serves. Redis is optional, and shares those entries so a
-new replica starts warm and every replica refetches a JWKS once rather than
-once each.
+What the registry caches: the bearer tokens it holds against pull-through
+upstreams. Each expires after a TTL and Angos can fetch it again, so the default
+in-memory cache is safe across any number of replicas: nothing in it decides
+what a replica serves. Redis is optional, and shares those tokens so a new replica starts warm.
+Each process keeps the JWKS and discovery documents of its OIDC providers in its
+own memory whatever this setting, so a write to Redis cannot plant a signing key.
 
 ### Redis Cache (`cache.redis`)
 

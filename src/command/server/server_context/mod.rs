@@ -8,7 +8,6 @@ use hyper::{Request, Uri};
 use serde::Deserialize;
 use tracing::instrument;
 
-use angos_cache::Cache;
 use angos_oci::request::BlobMount;
 use angos_oci::{Namespace, namespace_belongs_to};
 
@@ -31,15 +30,10 @@ pub struct ServerContext {
 }
 
 impl ServerContext {
-    /// Build the per-request context over the already-built `registry` and the
-    /// shared `cache` the bootstrap constructed from the same configuration.
-    pub fn new(
-        config: &Configuration,
-        cache: &Arc<Cache>,
-        registry: Arc<Registry>,
-    ) -> Result<Self, Error> {
+    /// Build the per-request context over the already-built `registry`.
+    pub fn new(config: &Configuration, registry: Arc<Registry>) -> Result<Self, Error> {
         Ok(Self {
-            authenticator: Authenticator::new(config, cache)?,
+            authenticator: Authenticator::new(config)?,
             authorizer: Authorizer::new(config)?,
             token_issuer: config
                 .auth

@@ -77,7 +77,7 @@ impl Command {
             depth_refresh,
             claim_pools,
         } = setup::build_registry(config, &auth_cache).await?;
-        let context = ServerContext::new(config, &auth_cache, registry)?;
+        let context = ServerContext::new(config, registry)?;
 
         let listener = match &config.server {
             ServerConfig::Insecure(server_config) => {
@@ -122,7 +122,7 @@ impl Command {
             depth_refresh,
             claim_pools,
         } = setup::build_registry(config, &auth_cache).await?;
-        let context = ServerContext::new(config, &auth_cache, registry)?;
+        let context = ServerContext::new(config, registry)?;
 
         // The TLS reload is the last step that can fail, and it fails before
         // swapping anything, so a refused configuration changes nothing.

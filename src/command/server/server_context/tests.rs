@@ -8,9 +8,13 @@ use hyper::{Request, StatusCode, Uri};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use angos_cache::Config as CacheConfig;
+use angos_cache::redis_backend::{BackendConfig, RedisUrl};
 use angos_oci::{Digest, Namespace, Reference, Tag};
 use angos_oci_service::{Endpoint as OciEndpoint, ManifestEndpoint};
+use angos_secret::Secret;
 
+use crate::auth::oidc::validator::tests::{make_token, valid_claims};
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::server::router::Route;
 use crate::command::server::server_context::{
@@ -23,6 +27,9 @@ use crate::identity::RequestScheme;
 use crate::registry::test_utils::test_job_store;
 use crate::registry::{Error as RegistryError, Registry, RegistryConfig};
 use crate::test_fixtures::configuration::{load_config, minimal_config};
+use crate::test_fixtures::mocks::{mount_jwks, static_jwks_response};
+use crate::test_fixtures::oidc::KID;
+use crate::test_fixtures::requests::parts_with_authorization;
 
 pub async fn create_test_server_context() -> ServerContext {
     create_test_server_context_from_config(&minimal_config()).await
@@ -47,7 +54,7 @@ pub async fn create_test_server_context_from_config(config: &Configuration) -> S
         ..RegistryConfig::new(test_job_store(&metadata_store))
     };
     let registry = Registry::new(blob_store, metadata_store, repositories, registry_config);
-    ServerContext::new(config, &cache, registry).unwrap()
+    ServerContext::new(config, registry).unwrap()
 }
 
 pub fn create_test_event() -> Event {
@@ -89,6 +96,45 @@ async fn test_authenticate_request_with_basic_auth() {
     let identity = context.authenticate_request(&parts, None).await.unwrap();
     assert_eq!(identity.username, Some("testuser".to_string()));
     assert_eq!(identity.id, Some("testuser".to_string()));
+}
+
+/// Whoever can write to the shared cache must not be able to plant a signing
+/// key, so each context fetches the JWKS itself. Needs Redis on
+/// `localhost:6379`, where two contexts sharing the cache would see each
+/// other's entries.
+#[tokio::test]
+async fn oidc_keys_are_never_read_from_the_shared_cache() {
+    let issuer = MockServer::start().await;
+    mount_jwks(&issuer, static_jwks_response()).await;
+    let mut config = load_config(&format!(
+        r#"
+        [auth.oidc.ci]
+        issuer = "{0}"
+        jwks_uri = "{0}/.well-known/jwks"
+        allowed_algorithms = ["ES256"]
+    "#,
+        issuer.uri()
+    ));
+    config.cache = CacheConfig::Redis(BackendConfig {
+        url: Secret::new(RedisUrl::try_from("redis://localhost:6379".to_string()).unwrap()),
+        key_prefix: "angos-test:".to_string(),
+    });
+    let cache = config.cache.to_backend().unwrap();
+    cache.store_value("probe", "1", 1).await.unwrap();
+    let token = make_token(&valid_claims(&issuer.uri(), "unused"), KID);
+    let parts = parts_with_authorization(&format!("Bearer {token}"));
+
+    for _ in 0..2 {
+        let context = create_test_server_context_from_config(&config).await;
+        let identity = context.authenticate_request(&parts, None).await.unwrap();
+        assert!(identity.oidc.is_some());
+    }
+
+    assert_eq!(
+        issuer.received_requests().await.unwrap().len(),
+        2,
+        "each context must fetch the JWKS rather than read one another wrote"
+    );
 }
 
 /// Only a peer inside `trusted_proxies` may name the client IP via headers.

@@ -59,7 +59,6 @@ kubectl apply -k contrib/kubernetes/kustomize/overlays/gateway-api
   key by its shape, and a newer server's keys read as unknown to an older
   scrub. Run `scrub -d` after an upgrade before the next scheduled run.
 - Replicas need nothing shared: the metadata store coordinates them through
-  S3 conditional requests, and the in-process cache holds only derived data
-  (each provider's JWKS, upstream tokens, webhook decisions) that every
-  replica may keep its own copy of. `[cache.redis]` is optional and only
-  shares those entries.
+  S3 conditional requests, and the in-process cache holds only upstream
+  tokens, which every replica may keep its own copy of. `[cache.redis]` is
+  optional and only shares those tokens.

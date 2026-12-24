@@ -426,7 +426,7 @@ prune under the retention policies.
 
 ### Caching
 
-Token and key caching reduces external requests:
+Upstream token caching reduces external requests:
 
 ```toml
 [cache.redis]

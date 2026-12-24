@@ -13,7 +13,7 @@ Deploy Angos on Kubernetes as a stateless service. Angos requires only configura
 - Kubernetes cluster
 - `kubectl` configured
 - S3-compatible storage (AWS S3, Exoscale SOS, etc.) for production deployments
-- Optional: Redis, to share the JWKS and token caches between replicas
+- Optional: Redis, to share upstream tokens between replicas
 - Optional: Ingress controller for external access
 
 ---
@@ -332,9 +332,19 @@ kubectl apply -f ingress.yaml
 
 ## With Redis for Caching
 
-Replicas need no coordination backend, and no shared cache: every tag, revision and referrer read goes to the metadata store, so a replica never serves what a peer has already moved. The cache holds only each provider's JWKS, upstream tokens and webhook decisions, all TTL-bounded, so a per-replica copy is safe. An optional Redis shares those entries, so a new replica starts warm and a JWKS is fetched once for all rather than once per replica.
+Replicas need no coordination backend, and no shared cache: every tag, revision and referrer read goes to the metadata store, so a replica never serves what a peer has already moved. The cache holds only upstream tokens, each bounded by a TTL, so a per-replica copy is safe. An optional Redis shares them, so a new replica starts warm.
 
 ### Deploy Redis
+
+Create a Secret holding the Redis password and the URL Angos connects with:
+
+```bash
+REDIS_PASSWORD=$(openssl rand -hex 32)
+kubectl create secret generic registry-redis \
+  --namespace registry \
+  --from-literal=password="$REDIS_PASSWORD" \
+  --from-literal=url="redis://:$REDIS_PASSWORD@redis:6379"
+```
 
 ```yaml
 # redis.yaml
@@ -356,6 +366,13 @@ spec:
       containers:
         - name: redis
           image: redis:7-alpine
+          args: ["--requirepass", "$(REDIS_PASSWORD)"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: registry-redis
+                  key: password
           ports:
             - containerPort: 6379
 ---
@@ -377,9 +394,12 @@ Add Redis to `config.toml`:
 
 ```toml
 [cache.redis]
-url = "redis://redis:6379"
+url = { from_secret = "registry-redis", key = "url" }
 key_prefix = "angos"
 ```
+
+Add `registry-redis` to the `resourceNames` of the `secrets` rule in
+`rbac.yaml`, so the registry can read it.
 
 ---
 
