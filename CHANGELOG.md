@@ -45,6 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - On S3, resolving a tag lists 8 entry names per request instead of 1,000.
 - A `_catalog` page lists the catalog index 1,000 names at a time whatever page size the client asks for, so names hidden from the caller no longer cost one listing per two names.
 - Access and retention rules share one CEL environment instead of building the standard library on every evaluation.
+- `angos prune` deletes an orphan manifest under a gc run marker, so a tag or index pushed onto it during the delete waits briefly, then answers `503 RECLAMATION_IN_PROGRESS` for the client to retry, instead of naming a manifest the delete removes. Prune reaps the expired markers its deletions leave, as scrub does.
 - Retention evaluation shares one copy of each tag ranking instead of copying it for every image, so its time no longer grows quadratically with the number of tags.
 - `angos scrub` and `angos reconcile index` keep an 8-byte hash per tag, namespace, pull history, referenced blob and indexed layer instead of the full name, so their memory grows far more slowly with the registry.
 - The scanner service kills a scanner that runs past the new `[scanner] timeout_secs` (540 by default) or whose request the registry dropped, and its error carries only the last 4 KiB of the scanner's stderr.

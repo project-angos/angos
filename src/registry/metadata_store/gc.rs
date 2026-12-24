@@ -115,7 +115,8 @@ impl MetadataStore {
     }
 
     /// Delete every expired run marker. A writer only reaps the markers
-    /// covering its own digests, so scrub reaps the rest at the end of a run.
+    /// covering its own digests, so scrub and prune reap the rest at the end of
+    /// a run.
     pub async fn gc_reap_expired(&self) -> Result<(), Error> {
         let mut runs = self.object_store().list_all(GC_ROOT);
         while let Some(run) = runs.try_next().await? {

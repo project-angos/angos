@@ -162,6 +162,8 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
     // Drains in-flight async webhook deliveries before the process exits.
     if let Some(registry) = registry {
         registry.shutdown().await;
+        // A writer only reaps the expired run markers covering its digests.
+        metadata_store.gc_reap_expired().await?;
     }
     Ok(())
 }
