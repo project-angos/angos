@@ -1,16 +1,21 @@
 use std::fs;
 use std::process::Output;
 use std::str::FromStr;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::json;
 use tempfile::{Builder, TempDir};
 use tokio::process::Command;
+use tokio::time::timeout;
 
 use angos_mtls_client::BasicAuth;
 
 use super::Error;
+
+/// The tail of a failed run's stderr its error keeps, where the cause is.
+const MAX_STDERR_BYTES: usize = 4096;
 
 /// The registry credentials a scanner pulls with, in the form it reads them.
 pub enum PullCredentials {
@@ -71,18 +76,25 @@ impl Scanner {
     }
 
     /// Scans `image_ref` (a `host/namespace@digest` string) and returns the
-    /// SARIF report bytes. `plain_http` reaches a registry served over HTTP.
+    /// SARIF report bytes, killing the scanner past `limit`. `plain_http`
+    /// reaches a registry served over HTTP.
     pub async fn scan(
         self,
         image_ref: &str,
         plain_http: bool,
         credentials: Option<&PullCredentials>,
+        limit: Duration,
     ) -> Result<Vec<u8>, Error> {
         let mut command = Command::new(self.as_str());
         self.arguments(&mut command, image_ref);
         self.environment(&mut command, image_ref, plain_http, credentials);
 
-        let output = self.run(command).await?;
+        let output = timeout(limit, self.run(command))
+            .await
+            .map_err(|_| Error::Scanner {
+                scanner: self.as_str(),
+                message: format!("timed out after {}s", limit.as_secs()),
+            })??;
         if output.stdout.is_empty() {
             return Err(Error::Scanner {
                 scanner: self.as_str(),
@@ -101,12 +113,17 @@ impl Scanner {
     }
 
     async fn run(self, mut command: Command) -> Result<Output, Error> {
-        let output = command.output().await.map_err(|e| Error::Scanner {
-            scanner: self.as_str(),
-            message: format!("failed to run: {e}"),
-        })?;
+        let output = command
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| Error::Scanner {
+                scanner: self.as_str(),
+                message: format!("failed to run: {e}"),
+            })?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = output.stderr.len().saturating_sub(MAX_STDERR_BYTES);
+            let stderr = String::from_utf8_lossy(&output.stderr[tail..]);
             return Err(Error::Scanner {
                 scanner: self.as_str(),
                 message: format!("exited with {}: {}", output.status, stderr.trim()),
@@ -185,9 +202,12 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::path::Path;
+    use std::time::Duration;
 
     use serde_json::{Value, json};
+    use tempfile::tempdir;
     use tokio::process::Command;
+    use tokio::time::{sleep, timeout};
 
     use angos_mtls_client::BasicAuth;
     use angos_secret::Secret;
@@ -311,5 +331,39 @@ mod tests {
             config,
             json!({ "auths": { "registry.example.com:8000": { "auth": "c2Nhbm5lcjpwdw==" } } })
         );
+    }
+
+    /// A scan whose request is dropped takes its process down with it, so
+    /// retried scans do not pile up.
+    #[tokio::test]
+    async fn a_dropped_run_kills_its_process() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 0.5 && touch \"$0\""])
+            .arg(&marker);
+        assert!(
+            timeout(Duration::from_millis(50), Scanner::Grype.run(command))
+                .await
+                .is_err(),
+            "the run must still be going when its future drops"
+        );
+        sleep(Duration::from_secs(1)).await;
+        assert!(!marker.exists(), "the process outlived its run");
+    }
+
+    /// The error, which the service answers with, keeps the end of stderr,
+    /// where the cause is, and not all of it.
+    #[tokio::test]
+    async fn a_failed_run_keeps_the_tail_of_its_stderr() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "head -c 100000 /dev/zero | tr '\\0' x >&2; echo cause >&2; exit 1",
+        ]);
+        let error = Scanner::Grype.run(command).await.unwrap_err().to_string();
+        assert!(error.len() < 5000, "{} bytes", error.len());
+        assert!(error.ends_with("xcause"), "{error}");
     }
 }

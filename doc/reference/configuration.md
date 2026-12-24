@@ -720,6 +720,7 @@ Read by `angos scanner` alone, so a scanner host's configuration can hold this s
 | `port`                 | u16    | `8766`    | Port the service listens on                                  |
 | `token`                | string | required  | Bearer token a scan request must carry                       |
 | `max_concurrent_scans` | usize  | `2`       | Scanner processes run at once; further requests wait. Trivy locks its cache and runs one at a time whatever the value |
+| `timeout_secs`         | u64    | `540`     | Bound on one scan: the service kills a scanner that runs longer. Keep it below the registry's `[global.scan]` `timeout_secs` |
 | `registry.url`         | string | required  | Registry the scanner pulls images from                       |
 | `registry.username`    | string | -         | Identity the scanner pulls with; set with `registry.password` or not at all |
 | `registry.password`    | string | -         | Its password                                                 |

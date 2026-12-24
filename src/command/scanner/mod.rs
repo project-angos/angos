@@ -86,6 +86,7 @@ struct Service {
     plain_http: bool,
     credentials: Option<PullCredentials>,
     scans: Arc<Semaphore>,
+    scan_timeout: Duration,
     /// Held shared by a scan and exclusively while the database is replaced.
     database: RwLock<()>,
 }
@@ -121,6 +122,7 @@ pub async fn run(options: &Options, config: Option<ScannerConfig>) -> Result<(),
         plain_http: config.registry.url.starts_with("http://"),
         credentials,
         scans: Arc::new(Semaphore::new(permits)),
+        scan_timeout: Duration::from_secs(config.timeout_secs),
         database: RwLock::new(()),
     });
     if service.scanner.owns_database() {
@@ -231,7 +233,12 @@ async fn handle(
     };
     match service
         .scanner
-        .scan(&image, service.plain_http, service.credentials.as_ref())
+        .scan(
+            &image,
+            service.plain_http,
+            service.credentials.as_ref(),
+            service.scan_timeout,
+        )
         .await
     {
         Ok(report) => {
