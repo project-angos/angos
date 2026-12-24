@@ -9,10 +9,10 @@ root_dir = "./data"
 url = "https://registry-1.docker.io"
 
 [repository."hub".access_policy]
-default_allow = true
+default = "allow"
 
 [[repository."ghcr".upstream]]
 url = "https://ghcr.io"
 
 [repository."ghcr".access_policy]
-default_allow = true
+default = "allow"

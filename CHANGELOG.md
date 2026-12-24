@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A job whose worker dies before it finishes spends one of its `max_attempts` when another worker takes it over, so the queue dead-letters a job that keeps crashing its worker instead of running it forever.
 - Uploads to S3 hold at most 8 part buffers per replica, so upload memory stays under 8 × `multipart_part_size` and further uploads wait instead of exhausting memory.
 - The Kustomize manifests under `contrib/kubernetes/` run `ghcr.io/project-angos/angos:1.14.0` instead of 1.8.0, which could not read their `configmap:` config source, and a release build fails when they name another version.
+- The Docker Compose example sets `default = "allow"` on its two pull-through repositories, which the retired `default_allow` key left denying every request.
 
 ### Security
 
