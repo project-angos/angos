@@ -488,8 +488,9 @@ the Linux `capabilities` its `security.capability` extended attribute permits, s
 holds credentials, its `secrets`.
 The first request for a layer that was never indexed enqueues the index job and answers
 `202 Accepted` with `{"status": "indexing"}`; ask again once it ran. A layer the job cannot
-walk, one that is not a tar stream, holds a malformed archive or runs past `max_index_size` or
-`max_index_entries`, answers `422 Unprocessable Entity` with an `UNSUPPORTED` error that says
+walk, one that is not a tar stream, holds a malformed archive, names a path or link target
+longer than 4096 bytes, or runs past `max_index_size` or `max_index_entries`, answers
+`422 Unprocessable Entity` with an `UNSUPPORTED` error that says
 why, and keeps that answer until `angos reconcile index --force` walks it again or a reclaim
 drops its listing. On a pull-through
 namespace, a layer the upstream has and the cache does not is fetched first, behind the
@@ -523,9 +524,9 @@ A file's `mime_type` is `application/x-executable` for an ELF binary and
 `application/x-pem-file` for one opening with a PEM block, otherwise follows the extension, then the interpreter of a `#!` line, and falls back to `text/plain`, or
 `application/octet-stream` when its first 8 KiB hold a NUL byte.
 
-`secrets` lists, in line order, each credential anywhere in a text file, one whose first
-8 KiB hold no NUL byte, as its `kind` and the `line` it is on from 1; a line is read up to
-its first 64 KiB:
+`secrets` lists, in line order, the first 100 credentials anywhere in a text file, one whose
+first 8 KiB hold no NUL byte, each as its `kind` and the `line` it is on from 1; a line is
+read up to its first 64 KiB:
 
 - `private-key`: a PEM, OpenSSH or PGP private key block opening a line or set as a JSON
   `private_key`, with base64 key material after its `BEGIN` line.

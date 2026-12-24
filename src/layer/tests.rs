@@ -311,6 +311,14 @@ fn secrets_are_found_past_the_first_bytes_however_they_arrive() {
 }
 
 #[test]
+fn a_file_records_its_first_hundred_secrets() {
+    let text = format!("aws_secret_access_key = {}\n", "A1b2".repeat(10)).repeat(150);
+    let found = scan("root/.aws/credentials", text.as_bytes(), 8192);
+    assert_eq!(found.len(), 100);
+    assert_eq!(found.last(), Some(&(AwsCredentials, 100)));
+}
+
+#[test]
 fn service_tokens_count_when_they_look_random() {
     // Assembled here, so nothing token-shaped is committed.
     let random = "q7Rk2Vx9LmP4sT8wZc3Nf6Hj1Bd5Gy0Ea2Ku";
@@ -516,7 +524,8 @@ fn a_read_finds_the_chunk_holding_it() {
 }
 
 /// A layer past its size or entry count is refused, and so is a long name the
-/// tar reader would load whole ahead of its entry, however large the limits.
+/// tar reader would load whole ahead of its entry, however large the limits,
+/// or a path or link name past `PATH_MAX`.
 #[test]
 fn indexing_refuses_a_layer_past_its_limits() {
     let refused = |tar: &[u8], limits| {
@@ -547,6 +556,28 @@ fn indexing_refuses_a_layer_past_its_limits() {
         .unwrap();
     builder
         .append_data(&mut Header::new_gnu(), "file", io::empty())
+        .unwrap();
+    assert!(refused(&builder.into_inner().unwrap(), LIMITS));
+
+    let name = "a".repeat(4097);
+    let header = |kind: EntryType| {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header
+    };
+    let mut builder = Builder::new(Vec::new());
+    builder
+        .append_data(&mut header(EntryType::Regular), &name, io::empty())
+        .unwrap();
+    assert!(refused(&builder.into_inner().unwrap(), LIMITS));
+    let mut builder = Builder::new(Vec::new());
+    builder
+        .append_link(&mut header(EntryType::Symlink), "link", &name)
         .unwrap();
     assert!(refused(&builder.into_inner().unwrap(), LIMITS));
 }
