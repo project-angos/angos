@@ -5,6 +5,8 @@
 
 use std::io::{self, Cursor, Read, Write};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use flate2::Compression;
@@ -12,8 +14,10 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::io::{AsyncRead, AsyncReadExt, empty};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
+use tokio::time::timeout;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tracing::instrument;
 
@@ -30,6 +34,12 @@ use crate::registry::{Error, Registry};
 /// The boxed reader a layer file streams through. The gzip decode path is
 /// `!Unpin`, so this is a pinned box rather than the storage `BoxedReader`.
 pub type LayerFileReader = Pin<Box<dyn AsyncRead + Send>>;
+
+/// Gzipped-layer reads decoding at once: well below tokio's 512 blocking
+/// threads, so storage calls and indexing keep theirs.
+pub const CONCURRENT_DECODES: usize = 64;
+/// How long a decode waits on a client that reads nothing before it gives up.
+pub const DECODE_STALL: Duration = Duration::from_secs(30);
 
 impl Registry {
     /// The listing, or 202 while the index job it enqueues runs; 304 when
@@ -317,24 +327,35 @@ impl Registry {
         let start = checkpoint
             .as_ref()
             .map_or(0, |checkpoint| checkpoint.in_offset);
+        let permit = Arc::clone(&self.decodes)
+            .acquire_owned()
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let (reader, _) = self.blob_store.reader(digest, Some(start)).await?;
         // The inflater is blocking; its output crosses to the response
         // through a bounded channel, so a slow client holds the decode back
-        // rather than filling memory, and a gone client ends it.
+        // rather than filling memory, and a gone or stalled client ends it.
         let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(4);
+        let runtime = Handle::current();
         spawn_blocking(move || {
+            // Held here so a dropped request keeps its permit until the decode ends.
+            let _permit = permit;
+            let send = |chunk| match runtime.block_on(timeout(DECODE_STALL, tx.send(chunk))) {
+                Ok(sent) => sent.map_err(|_| io::Error::other("the client went away")),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the client stopped reading",
+                )),
+            };
             let result = layer::extract_gzip(
                 SyncIoBridge::new(reader),
                 checkpoint.as_ref(),
                 offset,
                 size,
-                |chunk| {
-                    tx.blocking_send(Ok(Bytes::copy_from_slice(chunk)))
-                        .map_err(|_| io::Error::other("the client went away"))
-                },
+                |chunk| send(Ok(Bytes::copy_from_slice(chunk))),
             );
             if let Err(e) = result {
-                let _ = tx.blocking_send(Err(e));
+                let _ = send(Err(e));
             }
         });
         let chunks = stream::unfold(rx, |mut rx| async move {

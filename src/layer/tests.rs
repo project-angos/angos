@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::fs::create_dir_all;
 use std::io::{self, Cursor, Read, Write};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -10,6 +12,8 @@ use http::StatusCode;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tar::{Builder, EntryType, Header};
+use tokio::io::AsyncReadExt;
+use tokio::time::advance;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -34,6 +38,7 @@ use crate::layer::{
 };
 use crate::policy::{ImagePolicy, PolicyConfig};
 use crate::registry::keys::DigestExt;
+use crate::registry::layers::DECODE_STALL;
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::repository::Config;
 use crate::registry::test_utils::{
@@ -950,6 +955,37 @@ async fn the_file_endpoint_serves_a_range() {
         file("bytes=21-").await,
         Err(RegistryError::RangeNotSatisfiable)
     ));
+}
+
+/// A client that stops reading a file of a gzipped layer frees the blocking
+/// thread decoding it once the stall timeout passes, its body cut short.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_reader_gives_its_decode_up() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let size = 1024 * 1024;
+    let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(size))).await;
+    indexer(&stack).index(&digest, false).await.unwrap();
+    let (registry, _) = apps_registry(&stack);
+    let mut file = registry
+        .handle_get_layer_file(LayerFileRequest {
+            namespace,
+            digest,
+            path: "filler.bin".to_string(),
+            download: false,
+            range: None,
+        })
+        .await
+        .unwrap();
+    // Real time for the decode to fill its channel, then the clock past the
+    // stall, for the chunk it waits to send and for the error after it.
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(20));
+        advance(DECODE_STALL).await;
+    }
+    let mut body = Vec::new();
+    let _ = file.reader.read_to_end(&mut body).await;
+    assert!(body.len() < size, "{} of {size} bytes", body.len());
 }
 
 /// A layer of more entries than one chunk holds finds each file, and a hard

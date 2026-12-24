@@ -3,6 +3,7 @@ use std::fmt::{self, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::Semaphore;
 use tracing::{instrument, warn};
 
 pub mod admin;
@@ -106,6 +107,9 @@ pub struct Registry {
     config: RegistryConfig,
     /// The revision listing's manifest analyses, keyed by digest.
     manifest_analyses: Mutex<HashMap<Digest, Arc<ManifestAnalysis>>>,
+    /// Where a flood of gzipped-layer reads queues instead of taking every
+    /// blocking thread.
+    decodes: Arc<Semaphore>,
 }
 
 impl fmt::Debug for Registry {
@@ -178,6 +182,7 @@ impl Registry {
             resolver,
             config,
             manifest_analyses: Mutex::new(HashMap::new()),
+            decodes: Arc::new(Semaphore::new(layers::CONCURRENT_DECODES)),
         })
     }
 

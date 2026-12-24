@@ -560,8 +560,9 @@ without one, and `download` adds a `Content-Disposition: attachment` header. A
 response carries `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so
 an HTML or SVG file opened from a link runs no script on the registry's origin. A gzipped
 layer is decoded from the nearest of the checkpoints the index job recorded, every 4 MiB of
-output, rather than from its start. A path that is not a file, or a layer not yet indexed,
-is `404`.
+output, rather than from its start. At most 64 such decodes run at once, the next requests
+waiting their turn, and the registry cuts short the body of a client that reads nothing for
+30 s. A path that is not a file, or a layer not yet indexed, is `404`.
 
 ### Layer File Details
 
