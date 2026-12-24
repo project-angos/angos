@@ -1,17 +1,22 @@
 use std::io::Cursor;
 use std::num::NonZeroU32;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
+use tokio::time::sleep;
 use uuid::Uuid;
 
 use angos_oci::request::{DeleteBlobRequest, PutManifestRequest};
 use angos_oci::{Digest, Namespace, Reference, Tag};
+use angos_storage::Error as StorageError;
+use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
-use crate::command::maintenance::action::{Action, LOST_AND_FOUND_PREFIX};
+use crate::command::maintenance::action::{ATIME_CONCURRENCY, Action, LOST_AND_FOUND_PREFIX};
 use crate::command::maintenance::executor::ActionSink;
 use crate::command::maintenance::test_helper::test_executor;
 use crate::command::maintenance::walk;
@@ -1975,4 +1980,80 @@ fn chunk_writes_fill_every_chunk_but_the_newest() {
         chunks.windows(2).all(|pair| pair[0].0 > pair[1].0),
         "the oldest chunk comes first"
     );
+}
+
+/// Records the peak overlapping reads and deletes under `dir`, holding each
+/// one open long enough for a whole batch to pile up.
+struct PeakAtimeOps {
+    dir: String,
+    in_flight: AtomicUsize,
+    gets: Arc<AtomicUsize>,
+    deletes: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl StoreHook for PeakAtimeOps {
+    async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+        let peak = match op {
+            StoreOp::Get { key } if key.starts_with(&self.dir) => &self.gets,
+            StoreOp::Delete { key } if key.starts_with(&self.dir) => &self.deletes,
+            _ => return Ok(()),
+        };
+        let overlapping = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(overlapping, Ordering::SeqCst);
+        sleep(StdDuration::from_millis(20)).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn atime_reads_and_retires_overlap_within_the_fixed_fan_out() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("test-repo/atime-fanout").unwrap();
+    let tag_link = LinkKind::Tag(Tag::new("v1").unwrap());
+    let now = Utc::now();
+    for minutes in 0..ATIME_CONCURRENCY * 3 {
+        put_atime_entry(
+            &stack.metadata_store,
+            &namespace,
+            &tag_link,
+            &format!("client-{minutes}"),
+            now - Duration::minutes(i64::try_from(minutes).unwrap()),
+        )
+        .await;
+    }
+    let (gets, deletes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let hook = PeakAtimeOps {
+        dir: namespace.atime_dir(&tag_link).unwrap(),
+        in_flight: AtomicUsize::new(0),
+        gets: gets.clone(),
+        deletes: deletes.clone(),
+    };
+    let store = Arc::new(MetadataStore::new(
+        Arc::new(HookedStore::new(
+            stack.metadata_store.object_store().clone(),
+            hook,
+        )),
+        Settings {
+            pull_history: PullHistoryConfig {
+                compact_after_pulls: NonZeroU32::new(1),
+                ..PullHistoryConfig::default()
+            },
+            ..Settings::default()
+        },
+    ));
+    let sink = Arc::new(test_executor(stack.blob_store.clone(), store.clone()));
+    Validator::new(stack.blob_store.clone(), store, sink, false)
+        .collect_atime_entries(&namespace, &tag_link)
+        .await
+        .unwrap();
+
+    for (kind, peak) in [("read", gets), ("retire", deletes)] {
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            peak > 1 && peak <= ATIME_CONCURRENCY,
+            "{kind}s must overlap within the fixed fan-out, got {peak}"
+        );
+    }
 }

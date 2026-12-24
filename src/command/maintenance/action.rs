@@ -32,6 +32,10 @@ impl fmt::Display for WalkedStore {
     }
 }
 
+/// Access-entry reads and retires in flight at once within one target. Fixed
+/// rather than derived from `--concurrency`, which already bounds the walk.
+pub const ATIME_CONCURRENCY: usize = 16;
+
 /// One step of a target's access-entry compaction: the chunks to write, in
 /// order, and the entry and chunk keys to retire once they land.
 pub struct AtimeCompaction {

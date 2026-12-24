@@ -4,14 +4,15 @@
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::TryStreamExt;
-use futures_util::stream::TryChunksError;
+use futures_util::stream::{self, StreamExt, TryChunksError, TryStreamExt};
 use tracing::{debug, warn};
 
 use angos_oci::{Digest, Manifest, Namespace, Tag};
 
 use crate::command::maintenance::Error;
-use crate::command::maintenance::action::{Action, AtimeCompaction, WalkedStore};
+use crate::command::maintenance::action::{
+    ATIME_CONCURRENCY, Action, AtimeCompaction, WalkedStore,
+};
 use crate::command::scrub::validate::Validator;
 use crate::registry::Error as RegistryError;
 use crate::registry::keys::{
@@ -149,14 +150,25 @@ impl Validator {
             .await
             .map_err(|TryChunksError(_, e)| RegistryError::from(e))?
         {
+            // `buffered` keeps the newest-first order the gates below count in.
+            let reads: Vec<_> = stream::iter(page.into_iter().filter_map(|name| {
+                let at = parse_atime_entry(&name)?;
+                Some((name, at))
+            }))
+            .map(|(name, at)| {
+                let key = format!("{dir}/{name}");
+                async move {
+                    let raw = self.read_metadata_object(&key).await?;
+                    Ok::<_, Error>((name, at, key, raw))
+                }
+            })
+            .buffered(ATIME_CONCURRENCY)
+            .try_collect()
+            .await?;
             // Nothing the new chunk holds, so these go at once.
             let mut dropped = Vec::new();
-            for name in &page {
-                let Some(at) = parse_atime_entry(name) else {
-                    continue;
-                };
-                let key = format!("{dir}/{name}");
-                let Some(raw) = self.read_metadata_object(&key).await? else {
+            for (name, at, key, raw) in reads {
+                let Some(raw) = raw else {
                     continue;
                 };
                 let Ok(entry) = serde_json::from_slice::<AccessEntry>(&raw) else {
@@ -166,7 +178,7 @@ impl Validator {
                 };
                 let leftover = packed_through
                     .as_ref()
-                    .is_some_and(|through| name >= through);
+                    .is_some_and(|through| &name >= through);
                 let ranked_out = history
                     .compact_after_pulls
                     .is_some_and(|max| kept >= usize::try_from(max.get()).unwrap_or(usize::MAX));

@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Retention evaluation shares one copy of each tag ranking instead of copying it for every image, so its time no longer grows quadratically with the number of tags.
 - `angos scrub` and `angos reconcile index` keep an 8-byte hash per tag, namespace, pull history, referenced blob and indexed layer instead of the full name, so their memory grows far more slowly with the registry.
 - `angos scrub` moves a deleted tag's tombstone to the tag history once it is older than `gc_grace_secs`, so tag listings stop paging past deleted tags. After the move, a late replicated push authored before the delete recreates the tag.
+- `angos scrub` reads and retires up to 16 pull records of a tag or revision at a time when it compacts pull history.
 - The scanner service kills a scanner that runs past the new `[scanner] timeout_secs` (540 by default) or whose request the registry dropped, and its error carries only the last 4 KiB of the scanner's stderr.
 - The revision listing reads a Docker attestation's in-toto predicate from its cached analysis instead of reading the attestation manifest on every request.
 - Each replica empties its revision-analysis cache once the manifest bodies its analyses came from pass 256 MiB, and never caches a larger one.

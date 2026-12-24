@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
+use futures_util::stream::{self, TryStreamExt};
 use tracing::{debug, info};
 use uuid::Uuid;
 
@@ -10,7 +11,7 @@ use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::command::bootstrap;
 use crate::command::maintenance::action::{
-    Action, AtimeCompaction, JobAction, LOST_AND_FOUND_PREFIX, WalkedStore,
+    ATIME_CONCURRENCY, Action, AtimeCompaction, JobAction, LOST_AND_FOUND_PREFIX, WalkedStore,
 };
 use crate::command::maintenance::error::Error;
 use crate::configuration::Configuration;
@@ -632,9 +633,11 @@ impl Executor {
         for (key, body) in chunks {
             store.put(&key, body).await.map_err(RegistryError::from)?;
         }
-        for key in retired {
-            store.delete(&key).await.map_err(RegistryError::from)?;
-        }
+        stream::iter(retired.into_iter().map(Ok))
+            .try_for_each_concurrent(ATIME_CONCURRENCY, |key: String| async move {
+                store.delete(&key).await.map_err(RegistryError::from)
+            })
+            .await?;
         Ok(())
     }
 }
