@@ -42,6 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The Docker Compose example sets `default = "allow"` on its two pull-through repositories, which the retired `default_allow` key left denying every request.
 - While Redis is unreachable, a cache call gives up within about a second instead of waiting out a full reconnect schedule, and concurrent calls share one connection attempt instead of queueing.
 - The S3 client sends a request body over 1 MiB as `UNSIGNED-PAYLOAD` instead of hashing it on every attempt, and completing an S3 upload streams its staged remainder into the last part or copies it server-side instead of reading it into memory.
+- On S3, resolving a tag lists 8 entry names per request instead of 1,000.
 - The scanner service kills a scanner that runs past the new `[scanner] timeout_secs` (540 by default) or whose request the registry dropped, and its error carries only the last 4 KiB of the scanner's stderr.
 - The revision listing reads a Docker attestation's in-toto predicate from its cached analysis instead of reading the attestation manifest on every request.
 - Each replica empties its revision-analysis cache once the manifest bodies its analyses came from pass 256 MiB, and never caches a larger one.
