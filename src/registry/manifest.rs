@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::future::{join_all, try_join_all};
+use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::join;
@@ -35,7 +35,7 @@ use crate::scan::{self, SCAN_ACTOR, SCAN_ANNOTATION_PREFIX, ScanImagePayload};
 
 pub const DEFAULT_MAX_MANIFEST_SIZE_BYTES: usize = 5 * 1024 * 1024;
 
-/// Referenced digests a push checks the ownership of at once.
+/// Referenced digests a push checks at once, for ownership and for bytes.
 const REFERENCE_CHECK_CONCURRENCY: usize = 16;
 
 /// How long a pull of a cached mutable tag waits for the upstream to say
@@ -814,14 +814,15 @@ impl Registry {
     ) -> Result<(bool, bool), Error> {
         let store = &self.metadata_store;
         store.pin_references(namespace, pins).await?;
-        try_join_all(keys.stored.iter().map(
-            async |digest| match self.blob_store.size(digest).await {
-                Ok(_) => Ok(()),
-                Err(Error::BlobUnknown | Error::NotFound) => Err(Error::ManifestBlobUnknown),
-                Err(error) => Err(error),
-            },
-        ))
-        .await?;
+        stream::iter(keys.stored.iter().map(Ok))
+            .try_for_each_concurrent(REFERENCE_CHECK_CONCURRENCY, async |digest| {
+                match self.blob_store.size(digest).await {
+                    Ok(_) => Ok(()),
+                    Err(Error::BlobUnknown | Error::NotFound) => Err(Error::ManifestBlobUnknown),
+                    Err(error) => Err(error),
+                }
+            })
+            .await?;
 
         let digest_moved = store
             .put_revision(namespace, digest, keys.media_type, keys.authored_at)
@@ -1457,6 +1458,7 @@ mod tests {
     use http::StatusCode;
     use http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
     use serde_json::{Value, json};
+    use tokio::task::yield_now;
     use tokio::time::{Instant, pause};
     use wiremock::matchers::{any, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -4348,6 +4350,75 @@ mod tests {
             created_at,
             "a same-digest re-push must not bump the tag's created_at"
         );
+    }
+
+    /// Records the most blob HEADs ever in flight at once.
+    struct PeakHeads {
+        in_flight: AtomicUsize,
+        peak: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl StoreHook for PeakHeads {
+        async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+            if matches!(op, StoreOp::Head { .. }) {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                yield_now().await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    /// A push re-checks the bytes of what it references in a bounded wave, not
+    /// one HEAD per reference at once.
+    #[tokio::test]
+    async fn a_push_rechecks_its_references_in_a_bounded_wave() {
+        let case = FSRegistryTestCase::new();
+        let namespace = Namespace::new("test-repo/wide").unwrap();
+        let mut blobs = Vec::new();
+        for i in 0..4 * REFERENCE_CHECK_CONCURRENCY {
+            let content = format!("blob {i}");
+            let digest = upload_blob(case.registry(), &namespace, content.as_bytes()).await;
+            blobs.push(json!({
+                "mediaType": LAYER_MEDIA_TYPE,
+                "digest": digest,
+                "size": content.len()
+            }));
+        }
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": IMAGE_MANIFEST_MEDIA_TYPE,
+            "config": blobs[0],
+            "layers": blobs[1..],
+        }))
+        .unwrap();
+
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
+            case.blob_store().object_store().clone(),
+            PeakHeads {
+                in_flight: AtomicUsize::new(0),
+                peak: peak.clone(),
+            },
+        ));
+        let registry = create_test_registry(
+            Arc::new(BlobStore::new(hooked, None)),
+            case.metadata_store(),
+        );
+        push_tag(
+            &registry,
+            &namespace,
+            "latest",
+            &MediaType::new(IMAGE_MANIFEST_MEDIA_TYPE).unwrap(),
+            &manifest,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(peak.load(Ordering::SeqCst), REFERENCE_CHECK_CONCURRENCY);
     }
 
     #[tokio::test]

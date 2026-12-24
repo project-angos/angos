@@ -45,6 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The S3 client sends a request body over 1 MiB as `UNSIGNED-PAYLOAD` instead of hashing it on every attempt, and completing an S3 upload streams its staged remainder into the last part or copies it server-side instead of reading it into memory.
 - On S3, resolving a tag lists 8 entry names per request instead of 1,000.
 - A `_catalog` page lists the catalog index 1,000 names at a time whatever page size the client asks for, so names hidden from the caller no longer cost one listing per two names.
+- A manifest push checks at most 16 referenced blobs at once instead of all of them.
 - Access and retention rules share one CEL environment instead of building the standard library on every evaluation.
 - `angos prune` deletes an orphan manifest under a gc run marker, so a tag or index pushed onto it during the delete waits briefly, then answers `503 RECLAMATION_IN_PROGRESS` for the client to retry, instead of naming a manifest the delete removes. Prune reaps the expired markers its deletions leave, as scrub does.
 - `angos prune` judges and deletes up to 16 tags and 16 revisions of a namespace at a time instead of one after the other.
