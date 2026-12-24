@@ -175,8 +175,8 @@ Total webhook authorization requests.
 - `webhook`: Name of the webhook
 - `result`: `allow` and `deny` for a `2xx` or a `401`/`403` answer; `unavailable` when the
   webhook answered any other status and `transport_error` when it could not be reached. Both
-  of the last two deny the request. Every request is authorized by the webhook, so this counter
-  also gives the webhook's request rate.
+  of the last two fail the request with a `503`. Every request is authorized by the webhook,
+  so this counter also gives the webhook's request rate.
 
 **Example:**
 ```promql

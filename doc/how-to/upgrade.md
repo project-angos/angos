@@ -1118,3 +1118,12 @@ or scan retries.
 
 None for replication. Set `retry_backoff_max_ms = 10000` under
 `[global.job_queue]` to keep the old ceiling for the other queues.
+
+### An Authorization Webhook Outage Is a `503`, Not a `401`
+
+A request whose authorization webhook times out, cannot be reached, or answers
+anything but `2xx`, `401` or `403` fails with `503 PROVIDER_UNAVAILABLE`. It used
+to answer `401`, with the webhook's URL in the message and a challenge that sent the
+client to sign in again. Angos still refuses the request.
+
+**Who is affected:** scripts and alerts that read a `401` as a webhook outage.

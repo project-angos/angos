@@ -270,17 +270,10 @@ async fn the_request_carries_the_configured_credential_and_context_headers() {
     }
 }
 
-/// 2xx allows, 401/403 are decisions the webhook made, and any other status is
-/// an unavailable webhook, which fails closed with an error.
+/// 2xx allows and 401/403 are decisions the webhook made.
 #[tokio::test]
 async fn the_status_decides_the_outcome() {
-    for (status, expected) in [
-        (200, Some(true)),
-        (401, Some(false)),
-        (403, Some(false)),
-        (404, None),
-        (500, None),
-    ] {
+    for (status, expected) in [(200, true), (401, false), (403, false)] {
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(status))
@@ -292,21 +285,35 @@ async fn the_status_decides_the_outcome() {
         let result = webhook
             .authorize(&Action::ApiVersion, &ClientIdentity::new(None), &parts)
             .await;
-        assert_eq!(result.ok(), expected, "status {status}");
+        assert_eq!(result.unwrap(), expected, "status {status}");
     }
 }
 
+/// Any other status and a refused connection fail closed as an outage, not as a
+/// denial, whose answer would carry the message to the client.
 #[tokio::test]
-async fn test_authorize_returns_err_on_unreachable_url() {
-    let webhook = build_test_webhook("http://127.0.0.1:1", None);
-    let parts = parts_with_uri("https://example.com/v2/");
+async fn an_outage_is_unavailable_rather_than_a_denial() {
+    let mut urls = vec!["http://127.0.0.1:1".to_string()];
+    let mut servers = Vec::new();
+    for status in [404, 429, 500] {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&mock_server)
+            .await;
+        urls.push(mock_server.uri());
+        servers.push(mock_server);
+    }
 
-    let err = webhook
-        .authorize(&Action::ApiVersion, &ClientIdentity::new(None), &parts)
-        .await
-        .expect_err("unreachable URL must produce Err, not Ok(false)");
-    assert!(
-        err.to_string().contains("unreachable"),
-        "a transport failure must read differently from an unavailable status: {err}"
-    );
+    for url in urls {
+        let webhook = build_test_webhook(&url, None);
+        let parts = parts_with_uri("https://example.com/v2/");
+        let result = webhook
+            .authorize(&Action::ApiVersion, &ClientIdentity::new(None), &parts)
+            .await;
+        assert!(
+            matches!(result, Err(Error::ProviderUnavailable(_))),
+            "{url}: {result:?}"
+        );
+    }
 }

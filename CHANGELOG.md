@@ -102,6 +102,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The web UI sends a Content-Security-Policy that admits only its own scripts and previews pushed images as `data:` URLs, and the layer file endpoint serves JavaScript as `text/plain`.
 - Building from source runs `npm ci`, so the binary and image embed exactly the UI dependencies in `ui/package-lock.json`.
 - CI pins grcov, cargo-audit, the OCI conformance suite and the Redis test image, checks the zot benchmark download against its sha256, and Renovate pins GitHub Actions by digest.
+- A request whose authorization webhook is down answers `503 PROVIDER_UNAVAILABLE` instead of a `401` that carried the webhook's URL and a sign-in challenge, and a cross-repository mount answers the same instead of falling back to an upload.
 
 ## 1.14.0
 
