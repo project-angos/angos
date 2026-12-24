@@ -150,6 +150,39 @@ async fn a_rejection_is_held_to_the_floor() {
     }
 }
 
+/// A login verified a moment ago passes without Argon2, here closed off, and
+/// the same username with another password does not.
+#[tokio::test]
+async fn a_repeated_login_skips_the_verification() {
+    let auth = BasicAuthValidator::new(&build_test_config().identity).unwrap();
+    let login = async |password| {
+        auth.authenticate(
+            &parts_with_basic_auth("user1", password),
+            &mut ClientIdentity::default(),
+        )
+        .await
+    };
+    assert!(
+        matches!(login("wrong-password").await, Err(Error::Unauthorized(_))),
+        "a wrong password must be refused"
+    );
+    assert!(matches!(
+        login("password1").await,
+        Ok(AuthResult::Authenticated)
+    ));
+
+    auth.verifications.close();
+
+    assert!(
+        matches!(login("password1").await, Ok(AuthResult::Authenticated)),
+        "a verified login must not wait for a verification"
+    );
+    assert!(
+        !matches!(login("wrong-password").await, Ok(AuthResult::Authenticated)),
+        "a verified login must not admit another password"
+    );
+}
+
 #[tokio::test]
 async fn valid_credentials_set_the_identity() {
     let auth = BasicAuthValidator::new(&build_test_config().identity).unwrap();
