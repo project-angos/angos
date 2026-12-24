@@ -922,6 +922,64 @@ async fn start_upload_refuses_a_cross_origin_location() {
     }
 }
 
+/// A host the registry redirects to is not the registry: its challenge gets
+/// none of the registry's credentials, and its upload `Location` is refused.
+#[tokio::test]
+async fn a_host_the_registry_redirects_to_gets_no_credentials() {
+    let registry = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    let elsewhere_url = elsewhere.uri();
+    for (verb, route) in [
+        ("GET", "/v2/test/manifests/latest"),
+        ("POST", "/v2/test/blobs/uploads/"),
+    ] {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{elsewhere_url}{route}")),
+            )
+            .mount(&registry)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/v2/test/manifests/latest"))
+        .respond_with(bearer_challenge(&format!(
+            r#"realm="{elsewhere_url}/token",service="registry""#
+        )))
+        .mount(&elsewhere)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/test/blobs/uploads/"))
+        .respond_with(
+            ResponseTemplate::new(202).insert_header("Location", "/v2/test/blobs/uploads/s1"),
+        )
+        .mount(&elsewhere)
+        .await;
+    Mock::given(path("/token"))
+        .respond_with(token_response("harvested"))
+        .expect(0)
+        .mount(&elsewhere)
+        .await;
+    let client = client_with(&basic_auth_config(registry.uri(), "pass"));
+
+    let fetch = client
+        .get_manifest(get_manifest_request())
+        .await
+        .map(|_| ());
+    assert!(matches!(fetch, Err(Error::Unauthorized(_))), "{fetch:?}");
+
+    let upload = client
+        .start_upload(StartUploadRequest {
+            namespace: test_namespace(),
+            digest_algorithm: None,
+            target: None,
+        })
+        .await
+        .map(|_| ());
+    assert!(matches!(upload, Err(Error::Denied(_))), "{upload:?}");
+}
+
 #[tokio::test]
 async fn test_put_upload_401_is_unauthorized_without_retry() {
     // A single-use streamed body cannot be replayed, so a 401 must not trigger

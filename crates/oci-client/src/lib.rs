@@ -201,6 +201,14 @@ impl RegistryClient {
         self.basic_auth.as_ref().map(|auth| auth.username.as_str())
     }
 
+    /// Whether `url` is an http(s) URL on the configured registry's origin,
+    /// the only place its credentials and upload sessions may go. The scheme
+    /// goes first, as a `blob:` URL takes its inner URL's origin.
+    fn on_registry_origin(&self, url: &Url) -> bool {
+        matches!(url.scheme(), "http" | "https")
+            && Url::parse(&self.url).is_ok_and(|registry| registry.origin() == url.origin())
+    }
+
     #[must_use]
     pub fn new(
         url: String,
@@ -319,6 +327,14 @@ impl RegistryClient {
         response: &Response,
         attempted_auth: Option<&str>,
     ) -> Result<String, Error> {
+        // The challenge of a host the registry redirected to names a realm
+        // that host chose, so the registry's credentials never answer it.
+        if !self.on_registry_origin(response.url()) {
+            return Err(Error::Unauthorized(format!(
+                "refusing a challenge from {}, off the registry's origin",
+                without_query(response.url().as_str())
+            )));
+        }
         if let Some(auth_header) = self.cached_auth_header_for_url(response.url()).await
             && Some(auth_header.as_str()) != attempted_auth
         {
@@ -533,7 +549,7 @@ impl RegistryClient {
                 )));
             }
 
-            next = Self::parse_next_link(&response);
+            next = self.parse_next_link(&response);
 
             let body = read_capped(response, budget).await?.ok_or_else(|| {
                 Error::Internal(format!(
@@ -549,16 +565,14 @@ impl RegistryClient {
     }
 
     /// The `Link` rel="next" URL, resolved against the response's final URL.
-    fn parse_next_link(response: &Response) -> Option<String> {
+    fn parse_next_link(&self, response: &Response) -> Option<String> {
         let header = response.headers().get(LINK)?.to_str().ok()?;
         let target = client::next_page_target(header)?;
-        let base = response.url();
-        let joined = base.join(target).ok()?;
-        // A cross-origin next link would send the paging request, and its auth,
-        // to a host the upstream chose; stop paging rather than follow it. The
-        // scheme goes first, as a `blob:` URL takes its inner URL's origin.
-        if !matches!(joined.scheme(), "http" | "https") || joined.origin() != base.origin() {
-            warn!("refusing cross-origin pagination Link '{joined}' from {base}");
+        let joined = response.url().join(target).ok()?;
+        // A next link off the registry would send the paging request, and its
+        // auth, to a host the upstream chose; stop paging rather than follow it.
+        if !self.on_registry_origin(&joined) {
+            warn!("refusing pagination Link '{joined}' off {}", self.url);
             return None;
         }
         Some(joined.to_string())

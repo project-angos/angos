@@ -80,7 +80,7 @@ impl RegistryClient {
 
     /// Reads the `Location` response header, resolving a relative value (which
     /// OCI registries may return) against the response's final URL.
-    fn parse_location(response: &Response) -> Result<String, Error> {
+    fn parse_location(&self, response: &Response) -> Result<String, Error> {
         let location = response
             .headers()
             .get(LOCATION)
@@ -89,16 +89,16 @@ impl RegistryClient {
                 Error::Internal("upstream response is missing Location header".into())
             })?;
 
-        let base = response.url();
-        let joined = base
+        let joined = response
+            .url()
             .join(location)
             .map_err(|e| Error::Internal(format!("invalid Location header '{location}': {e}")))?;
-        // Following a cross-origin Location would carry the session's auth to
-        // a host the registry named, so a hostile upstream could harvest it. The
-        // scheme goes first, as a `blob:` URL takes its inner URL's origin.
-        if !matches!(joined.scheme(), "http" | "https") || joined.origin() != base.origin() {
+        // Following a Location off the registry would carry the session's auth
+        // to a host the upstream named, so a hostile upstream could harvest it.
+        if !self.on_registry_origin(&joined) {
             return Err(Error::Denied(format!(
-                "upstream Location '{joined}' points to a different origin than {base}"
+                "upstream Location '{joined}' is off the registry's origin {}",
+                self.url
             )));
         }
         Ok(joined.to_string())
@@ -124,7 +124,7 @@ impl RegistryClient {
         }
 
         Ok(UploadSession {
-            url: Self::parse_location(&response)?,
+            url: self.parse_location(&response)?,
             auth,
         })
     }
@@ -177,7 +177,7 @@ impl RegistryClient {
         }
 
         Ok(Some(UploadSession {
-            url: Self::parse_location(&response)?,
+            url: self.parse_location(&response)?,
             auth,
         }))
     }

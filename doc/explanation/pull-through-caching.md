@@ -391,6 +391,10 @@ url = "https://registry-1.docker.io"
 max_redirect = 5
 ```
 
+Credentials and upload sessions stay on the upstream URL's origin. Angos answers no `401`
+challenge from a host the upstream redirected to, and follows no upload `Location` or pagination
+`Link` to another origin. Replication downstreams follow the same rules.
+
 ---
 
 ## Troubleshooting
