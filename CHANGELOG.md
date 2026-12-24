@@ -46,6 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A `_catalog` page lists the catalog index 1,000 names at a time whatever page size the client asks for, so names hidden from the caller no longer cost one listing per two names.
 - Access and retention rules share one CEL environment instead of building the standard library on every evaluation.
 - Retention evaluation shares one copy of each tag ranking instead of copying it for every image, so its time no longer grows quadratically with the number of tags.
+- `angos scrub` and `angos reconcile index` keep an 8-byte hash per tag, namespace, pull history, referenced blob and indexed layer instead of the full name, so their memory grows far more slowly with the registry.
 - The scanner service kills a scanner that runs past the new `[scanner] timeout_secs` (540 by default) or whose request the registry dropped, and its error carries only the last 4 KiB of the scanner's stderr.
 - The revision listing reads a Docker attestation's in-toto predicate from its cached analysis instead of reading the attestation manifest on every request.
 - Each replica empties its revision-analysis cache once the manifest bodies its analyses came from pass 256 MiB, and never caches a larger one.

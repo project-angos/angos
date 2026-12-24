@@ -6,6 +6,7 @@
 //! repositories that do not index.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,7 +15,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use tracing::info;
 
-use angos_oci::{Digest, Namespace};
+use angos_oci::Namespace;
 
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::maintenance::Error;
@@ -49,15 +50,17 @@ pub struct Options {
 /// Enqueues one index job per unlisted tar layer of the images an index
 /// policy applies to; `force` drops the listing check, `enqueue` off only
 /// collects. A layer shared by several images is enqueued once per run, and
-/// `seen` ends up holding every layer those images use, the ones whose
-/// listing is kept.
+/// `seen` ends up holding the `hasher` hash of every layer those images use,
+/// the ones whose listing is kept; a collision only keeps a listing or skips
+/// an enqueue.
 pub struct IndexChecker {
     pub blob_store: Arc<BlobStore>,
     pub metadata_store: Arc<MetadataStore>,
     pub resolver: Arc<RepositoryResolver>,
     pub force: bool,
     pub enqueue: bool,
-    pub seen: Mutex<HashSet<Digest>>,
+    pub hasher: RandomState,
+    pub seen: Mutex<HashSet<u64>>,
 }
 
 #[async_trait]
@@ -93,7 +96,7 @@ impl NamespaceChecker for IndexChecker {
                     .seen
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(layer.clone());
+                    .insert(self.hasher.hash_one(&layer));
                 if !first || !self.enqueue {
                     continue;
                 }
@@ -112,11 +115,12 @@ impl NamespaceChecker for IndexChecker {
     }
 }
 
-/// Reclaims the listing of every layer outside `kept`: one an image indexed
-/// on demand comes back the next time the image is opened.
+/// Reclaims the listing of every layer whose `hasher` hash is outside `kept`:
+/// one an image indexed on demand comes back the next time the image is opened.
 async fn reclaim_listings(
     metadata_store: &MetadataStore,
-    kept: &HashSet<Digest>,
+    kept: &HashSet<u64>,
+    hasher: &RandomState,
     sink: &dyn ActionSink,
 ) -> Result<(), Error> {
     let unwanted = Mutex::new(HashSet::new());
@@ -126,7 +130,9 @@ async fn reclaim_listings(
         LAYERS_ROOT,
         1,
         |key| async move {
-            if let Some(digest) = parse_layer_key(&key).filter(|digest| !kept.contains(digest)) {
+            if let Some(digest) =
+                parse_layer_key(&key).filter(|digest| !kept.contains(&hasher.hash_one(digest)))
+            {
                 found
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -156,7 +162,7 @@ async fn check_and_reclaim(
         .seen
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
-    reclaim_listings(metadata_store, &kept, sink).await
+    reclaim_listings(metadata_store, &kept, &checker.hasher, sink).await
 }
 
 /// Reclaims the listings no image an index policy applies to uses,
@@ -173,6 +179,7 @@ pub async fn reclaim_unused_listings(
         resolver,
         force: false,
         enqueue: false,
+        hasher: RandomState::new(),
         seen: Mutex::new(HashSet::new()),
     };
     check_and_reclaim(checker, metadata_store, sink).await
@@ -190,6 +197,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         resolver: repositories,
         force: options.force,
         enqueue: true,
+        hasher: RandomState::new(),
         seen: Mutex::new(HashSet::new()),
     };
     let sink = run_sink(options.dry_run, || {
@@ -208,6 +216,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::hash::{BuildHasher, RandomState};
     use std::sync::Mutex;
 
     use bytes::Bytes;
@@ -271,6 +280,7 @@ mod tests {
                 resolver: single_repo_resolver("apps", repository),
                 force,
                 enqueue: true,
+                hasher: RandomState::new(),
                 seen: Mutex::new(HashSet::new()),
             }
         };
@@ -324,7 +334,9 @@ mod tests {
         }
 
         let sink = Mutex::new(Vec::new());
-        reclaim_listings(&stack.metadata_store, &HashSet::from([kept]), &sink)
+        let hasher = RandomState::new();
+        let kept = HashSet::from([hasher.hash_one(&kept)]);
+        reclaim_listings(&stack.metadata_store, &kept, &hasher, &sink)
             .await
             .unwrap();
         let reclaimed: Vec<String> = sink

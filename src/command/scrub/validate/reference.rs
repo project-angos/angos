@@ -2,6 +2,7 @@
 //! link backing it. Runs after the link pass, so every grant a manifest implies
 //! has been re-issued before entries are pruned against the links.
 
+use std::hash::BuildHasher;
 use std::sync::PoisonError;
 
 use tracing::{debug, warn};
@@ -35,7 +36,7 @@ impl Validator {
             self.seen_refs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(digest.clone());
+                .insert(self.hasher.hash_one(digest));
             return dangling.map(|_| ());
         }
         self.emit(Action::RemoveBlobIndexLink {
