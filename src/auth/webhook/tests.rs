@@ -8,7 +8,8 @@ use url::Url;
 use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use angos_oci::{Namespace, Reference, Tag};
+use angos_oci::request::ManifestPutTarget;
+use angos_oci::{Digest, Namespace, Reference, Tag};
 
 use crate::metrics_provider::initialize_metrics;
 
@@ -183,6 +184,40 @@ fn test_build_headers_optional_and_multi_valued_fields() {
     assert_eq!(cns, ["cn1", "cn2"]);
     let orgs: Vec<_> = headers.get_all("X-Registry-Certificate-O").iter().collect();
     assert_eq!(orgs, ["org1", "org2"]);
+}
+
+/// The reference of a by-digest push is the digest, so a webhook guarding a tag
+/// needs every tag the push creates.
+#[test]
+fn a_manifest_push_names_every_tag_it_creates() {
+    let digest: Digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        .parse()
+        .unwrap();
+    for (target, expected) in [
+        (ManifestPutTarget::Tag(Tag::new("v1").unwrap()), vec!["v1"]),
+        (
+            ManifestPutTarget::Digest {
+                digest,
+                tags: vec![Tag::new("prod").unwrap(), Tag::new("v1").unwrap()],
+            },
+            vec!["prod", "v1"],
+        ),
+    ] {
+        let action = Action::PutManifest {
+            namespace: Namespace::new("ns").unwrap(),
+            target,
+        };
+        let parts = parts_with_uri("https://example.com/v2/ns/manifests/v1");
+
+        let headers = build_headers(&[], &action, &ClientIdentity::new(None), &parts).unwrap();
+
+        let tags: Vec<&str> = headers
+            .get_all("X-Registry-Tag")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(tags, expected);
+    }
 }
 
 fn build_test_webhook(url: &str, auth: Option<WebhookAuth>) -> WebhookAuthorizer {

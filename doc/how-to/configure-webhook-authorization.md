@@ -152,8 +152,13 @@ The registry sends GET requests with headers containing request context.
 |------------------------|---------------------------------------------------|
 | `X-Registry-Action`    | Operation type (get-manifest, put-manifest, etc.) |
 | `X-Registry-Namespace` | Repository namespace                              |
-| `X-Registry-Reference` | Tag or digest reference                           |
+| `X-Registry-Reference` | Tag or digest in the request path                 |
+| `X-Registry-Tag`       | A tag a manifest push creates, one header per tag |
 | `X-Registry-Digest`    | Blob digest                                       |
+
+A push by digest carries the digest in `X-Registry-Reference` and its `?tag=`
+tags only in `X-Registry-Tag`, so a webhook guarding a tag must check every
+`X-Registry-Tag` value.
 
 ### Identity (when authenticated)
 

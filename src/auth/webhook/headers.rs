@@ -55,6 +55,13 @@ pub fn build_headers(
             build_header_value(&reference.to_string())?,
         );
     }
+    // The reference of a by-digest push is the digest, so its `?tag=` tags
+    // travel here.
+    if let Action::PutManifest { target, .. } = action {
+        for tag in target.created_tags() {
+            headers.append("X-Registry-Tag", build_header_value(tag)?);
+        }
+    }
     if let Some(digest) = action.digest() {
         headers.insert(
             "X-Registry-Digest",
