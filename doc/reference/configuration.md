@@ -671,7 +671,8 @@ HTTP POST notifications for registry operations. See [Event Webhooks Reference](
 | `url`               | string   | required | HTTP/HTTPS endpoint URL                          |
 | `policy`            | string   | required | Delivery policy: `required`, `optional`, `async` |
 | `events`            | [string] | required | Event types to deliver (at least one)            |
-| `token`             | string   | -        | Bearer token and HMAC signing secret             |
+| `token`             | string   | -        | Bearer token sent with each delivery             |
+| `signing_secret`    | string   | -        | HMAC key signing each delivery, never sent       |
 | `timeout_ms`        | u64      | `5000`   | HTTP request timeout in milliseconds             |
 | `max_retries`       | u32      | policy   | Maximum retry attempts after initial failure (max 16); defaults to `3` for `required`, `0` otherwise |
 | `repository_filter` | [string] | -        | Regex patterns to match repository names         |
@@ -679,8 +680,9 @@ HTTP POST notifications for registry operations. See [Event Webhooks Reference](
 | `client_certificate_bundle` | string | - | Client certificate for mTLS                      |
 | `client_private_key` | string  | -        | Client key for mTLS                              |
 
-`url`, `events`, `token`, and `repository_filter` are validated when the
-configuration is loaded. If `token` is set, it must not be empty.
+`url`, `events`, `token`, `signing_secret`, and `repository_filter` are
+validated when the configuration is loaded. `token` and `signing_secret` must
+not be empty when set, and must differ from each other.
 
 Webhooks are enabled by referencing their names:
 

@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** the scanner service requires `[scanner] token` and the registry requires `[global.scan] token`, so the scanner no longer answers a scan request without the bearer token.
 - **Breaking:** replication jobs get 24 runs whatever `[global.job_queue] max_attempts` says, and the default `retry_backoff_max_ms` rises from 10 seconds to 5 minutes, so replication jobs retry for about an hour before they dead-letter and a downstream outage no longer drops a replicated delete after 3 seconds.
 - The TLS listener names the aws-lc-rs crypto provider instead of relying on the process default, so Angos builds with rustls 0.23.49 and rcgen 0.14.12.
+- **Breaking:** event webhooks sign deliveries with the new `[event_webhook.<name>] signing_secret` instead of `token`, which the same request carries. The signature covers `"{timestamp}.{body}"`, with the time in `X-Registry-Timestamp`, so a receiver can refuse forged and replayed events. A webhook without a `signing_secret` sends no signature, and Angos refuses one equal to `token`.
 
 ### Removed
 

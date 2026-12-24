@@ -162,7 +162,8 @@ password = "$argon2id$v=19$m=16,t=2,p=1$MTIzNDU2Nzg$lurg6dYCXXrJP3zaFwu35w" # te
 #[event_webhook.audit]
 #url = "https://audit.example.com/events"
 #policy = "required"
-#token = "audit-secret"
+#token = "audit-token"  # sent as a bearer token
+#signing_secret = "audit-signing-secret"  # signs each delivery, never sent
 #events = ["manifest.push", "manifest.delete"]
 #timeout_ms = 3000
 #max_retries = 2

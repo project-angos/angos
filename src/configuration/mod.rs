@@ -90,14 +90,18 @@ impl Configuration {
     }
 
     fn validate(self) -> Result<Self, Error> {
-        if let Some(name) = self
-            .event_webhook
-            .iter()
-            .find_map(|(name, hook)| hook.events.is_empty().then_some(name))
-        {
-            return Err(Error::InvalidFormat(format!(
-                "event_webhook.{name} must have at least one event"
-            )));
+        for (name, hook) in &self.event_webhook {
+            if hook.events.is_empty() {
+                return Err(Error::InvalidFormat(format!(
+                    "event_webhook.{name} must have at least one event"
+                )));
+            }
+            // Every delivery carries the token, so whoever read one could sign with it.
+            if hook.signing_secret.is_some() && hook.signing_secret == hook.token {
+                return Err(Error::InvalidFormat(format!(
+                    "event_webhook.{name}.signing_secret must differ from token"
+                )));
+            }
         }
         validate_ui(&self.ui, &self.auth.oidc)?;
         validate_global(&self.global, &self.auth.webhook, &self.event_webhook)?;

@@ -21,8 +21,11 @@ pub enum DeliveryPolicy {
 pub struct EventWebhookConfig {
     pub url: Url,
     pub policy: DeliveryPolicy,
-    #[serde(default, deserialize_with = "deserialize_token")]
+    #[serde(default, deserialize_with = "deserialize_secret")]
     pub token: Option<Secret<String>>,
+    /// Signs each delivery; never sent, unlike `token`.
+    #[serde(default, deserialize_with = "deserialize_secret")]
+    pub signing_secret: Option<Secret<String>>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// The explicit retry budget; [`Self::max_retries`] fills in the policy's
@@ -55,18 +58,18 @@ fn default_timeout_ms() -> u64 {
     5000
 }
 
-fn deserialize_token<'de, D>(deserializer: D) -> Result<Option<Secret<String>>, D::Error>
+fn deserialize_secret<'de, D>(deserializer: D) -> Result<Option<Secret<String>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let token = Option::<Secret<String>>::deserialize(deserializer)?;
-    if token
+    let secret = Option::<Secret<String>>::deserialize(deserializer)?;
+    if secret
         .as_ref()
-        .is_some_and(|token| token.expose().is_empty())
+        .is_some_and(|secret| secret.expose().is_empty())
     {
-        return Err(D::Error::custom("event webhook token must not be empty"));
+        return Err(D::Error::custom("event webhook secret must not be empty"));
     }
-    Ok(token)
+    Ok(secret)
 }
 
 fn deserialize_max_retries<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
@@ -100,8 +103,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_token_fails_at_deserialize_time() {
+    fn empty_secrets_fail_at_deserialize_time() {
         assert!(parse("policy = \"required\"\ntoken = \"\"").is_err());
+        assert!(parse("policy = \"required\"\nsigning_secret = \"\"").is_err());
     }
 
     /// Only a `required`-policy webhook defaults to a short retry burst; an

@@ -59,6 +59,7 @@ pub fn build_endpoint(config: EventWebhookConfig) -> WebhookEndpoint {
         url: config.url,
         policy: config.policy,
         token: config.token,
+        signing_secret: config.signing_secret,
         events: config.events,
         repository_filter: config.repository_filter,
     }
@@ -74,6 +75,7 @@ pub fn create_test_webhook_config(
         url: Url::parse(url).unwrap(),
         policy,
         token: token.map(|t| Secret::new(t.to_string())),
+        signing_secret: None,
         timeout_ms: 5000,
         max_retries: Some(max_retries),
         events: vec![EventKind::ManifestPush],

@@ -21,7 +21,8 @@ Webhooks are defined in the `[event_webhook.<name>]` section of the configuratio
 | `url`               | string   | required | HTTP/HTTPS endpoint URL                          |
 | `policy`            | string   | required | Delivery policy: `required`, `optional`, `async` |
 | `events`            | [string] | required | Event types to deliver (at least one)            |
-| `token`             | string   | -        | Bearer token and HMAC signing secret             |
+| `token`             | string   | -        | Bearer token sent with each delivery             |
+| `signing_secret`    | string   | -        | HMAC key signing each delivery, never sent       |
 | `timeout_ms`        | u64      | `5000`   | HTTP request timeout in milliseconds             |
 | `max_retries`       | u32      | policy   | Maximum retry attempts after initial failure (max 16); defaults to `3` for `required`, `0` otherwise |
 | `repository_filter` | [string] | -        | Regex patterns to match repository names         |
@@ -169,32 +170,46 @@ with `internal = "prune"`, and pull-through cache fills emit `manifest.push` /
 
 ### Headers
 
-| Header                     | Always sent | Description                             |
-|----------------------------|-------------|-----------------------------------------|
-| `Content-Type`             | yes         | `application/json`                      |
-| `X-Registry-Event`         | yes         | Event type (e.g., `manifest.push`)      |
-| `Authorization`            | when token set | `Bearer <token>`                     |
-| `X-Registry-Signature-256` | when token set | `sha256=<hmac-hex-digest>`           |
+| Header                     | Sent                      | Description                        |
+|----------------------------|---------------------------|------------------------------------|
+| `Content-Type`             | always                    | `application/json`                 |
+| `X-Registry-Event`         | always                    | Event type (e.g., `manifest.push`) |
+| `Authorization`            | when `token` set          | `Bearer <token>`                   |
+| `X-Registry-Timestamp`     | when `signing_secret` set | Sending time, in Unix seconds      |
+| `X-Registry-Signature-256` | when `signing_secret` set | `sha256=<hmac-hex-digest>`         |
 
 ### HMAC Signature
 
-When `token` is configured, the payload is signed with HMAC-SHA256:
+With a `signing_secret`, the registry signs each delivery:
 
 - **Algorithm**: HMAC-SHA256
-- **Key**: The `token` value (UTF-8 encoded)
-- **Message**: The raw JSON request body
+- **Key**: The `signing_secret` value (UTF-8 encoded)
+- **Message**: The `X-Registry-Timestamp` value, a `.`, and the raw JSON request body
 - **Format**: `sha256=` followed by the hex-encoded digest
 
-The signature is sent in the `X-Registry-Signature-256` header.
+The registry never sends the key, and stamps and signs each retry anew. Without
+a `signing_secret` a delivery carries neither the signature nor the timestamp
+header: a `token` alone signs nothing. The signature covers no header but the
+timestamp, so read the event type from the body's `kind` rather than from
+`X-Registry-Event`.
+
+Refuse a delivery whose timestamp is too old, so that nobody can replay a
+captured one later. See
+[Verify Signatures](../how-to/configure-event-webhooks.md#verify-signatures).
 
 **Test vector:**
 
 ```
-HMAC-SHA256("test-secret", "hello world")
-= 046e2496e13e0bfd8dbef84244dd188311a48086646355161bc4ad0769a49cf4
+HMAC-SHA256("test-secret", "1735689600.hello world")
+= ea7c7ad47c4234dfc969f0364c8e2e0bfdaea8328d82339d6e3eefcad0e44bac
 ```
 
-Header value: `sha256=046e2496e13e0bfd8dbef84244dd188311a48086646355161bc4ad0769a49cf4`
+Header values:
+
+```
+X-Registry-Timestamp: 1735689600
+X-Registry-Signature-256: sha256=ea7c7ad47c4234dfc969f0364c8e2e0bfdaea8328d82339d6e3eefcad0e44bac
+```
 
 ### Response
 
@@ -251,7 +266,7 @@ The following conditions are validated at configuration load time:
 
 - `url` must be a valid URI
 - `events` must contain at least one event type
-- `token`, when set, must not be empty
+- `token` and `signing_secret`, when set, must not be empty and must differ from each other
 - `repository_filter` patterns must be valid regex
 - Webhook names referenced in `global.event_webhooks` and `repository.*.event_webhooks` must exist in `[event_webhook.*]`
 

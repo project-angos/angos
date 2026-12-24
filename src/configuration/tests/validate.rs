@@ -125,6 +125,26 @@ fn event_webhook_bad_global_reference_fails_load() {
     );
 }
 
+/// The token travels with every delivery, so a signature keyed by it proves
+/// nothing.
+#[test]
+fn event_webhook_signing_secret_must_differ_from_the_token() {
+    let hook = |secrets: &str| {
+        config_toml(&format!(
+            r#"
+    [event_webhook.hook]
+    url = "https://example.com/hook"
+    policy = "optional"
+    events = ["manifest.push"]
+    {secrets}
+    "#
+        ))
+    };
+
+    parse_config(&hook("signing_secret = \"s\"\ntoken = \"t\"")).unwrap();
+    assert!(parse_config(&hook("signing_secret = \"s\"\ntoken = \"s\"")).is_err());
+}
+
 #[test]
 fn event_webhook_bad_repo_reference_fails_load() {
     let config = config_toml(

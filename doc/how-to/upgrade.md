@@ -1119,6 +1119,28 @@ or scan retries.
 None for replication. Set `retry_backoff_max_ms = 10000` under
 `[global.job_queue]` to keep the old ceiling for the other queues.
 
+### Event Webhook Signatures Need a `signing_secret` (Breaking Change)
+
+An event delivery carries `X-Registry-Signature-256` only when its
+`[event_webhook.<name>]` sets `signing_secret`. The registry used to sign with
+`token`, which the same request carries, so whoever saw one delivery could forge
+others. The signature now covers `"{timestamp}.{body}"` instead of the body
+alone, with the timestamp in the new `X-Registry-Timestamp` header.
+
+**Who is affected:** receivers verifying `X-Registry-Signature-256`, which refuse
+every delivery until you update them. Under the `required` policy a refused
+delivery fails the client operation. Receivers checking only the bearer token
+need no change.
+
+#### Migration
+
+1. Update each verifying receiver to check the new signature with a new secret,
+   as in [Verify Signatures](configure-event-webhooks.md#verify-signatures).
+   Until you upgrade the registry, let it accept the old signature too.
+2. Upgrade Angos with that secret as `signing_secret` on the webhook. It must
+   differ from `token`, which stays the bearer token.
+3. Stop accepting the old signature.
+
 ### An Authorization Webhook Outage Is a `503`, Not a `401`
 
 A request whose authorization webhook times out, cannot be reached, or answers

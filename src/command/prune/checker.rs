@@ -1172,6 +1172,7 @@ mod tests {
             url: Url::parse(&server.uri()).unwrap(),
             policy: DeliveryPolicy::Required,
             token: None,
+            signing_secret: None,
             timeout_ms: 5_000,
             max_retries: Some(0),
             events: vec![EventKind::ManifestDelete, EventKind::TagDelete],

@@ -322,7 +322,7 @@ Embedded policy engine for:
 Notify external systems on registry operations:
 - Three delivery policies: `required` (blocks response), `optional` (best-effort), `async` (fire-and-forget)
 - Scoped to specific repositories with regex filters
-- HMAC-signed payloads when a token is configured
+- HMAC-signed, timestamped payloads when a `signing_secret` is configured
 
 ### Multiple OIDC Providers
 
