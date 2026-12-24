@@ -88,7 +88,7 @@ impl Validator {
         }
         match artifact {
             UploadArtifact::SessionJson => self.validate_session_json(key).await,
-            UploadArtifact::Data | UploadArtifact::Staged => Ok(()),
+            UploadArtifact::Data | UploadArtifact::Staged | UploadArtifact::ChunkClaim => Ok(()),
         }
     }
 

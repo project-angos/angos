@@ -513,7 +513,10 @@ startup probe checks the backend's create-if-absent is honest before
 `[global.job_queue]` is served, degrading claims to an advisory
 put-settle-verify sequence (with a logged warning) when it is not. A blob upload session persists as its assembled
 `data` object plus one `session.json` record (last activity, committed offset,
-hasher checkpoint) under `v2/repositories/<namespace>/_uploads/<uuid>/`;
+hasher checkpoint) under `v2/repositories/<namespace>/_uploads/<uuid>/`. Each
+chunk first takes a `chunk/<offset>` claim with the same create-if-absent, so of
+two `PATCH` requests at one offset only the first writes and the other answers
+`416 Range Not Satisfiable`;
 `complete` publishes exactly the verified bytes at its content-addressed key as
 an idempotent effect, and a crash mid-promotion leaves a re-drivable state that the caller's
 retry or scrub reconciles. A session with no `session.json` cannot complete, so

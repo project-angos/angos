@@ -368,9 +368,8 @@ impl Registry {
             )
             .await?;
         // PATCH only needs the running size, the digest being finalized at the
-        // PUT. Concurrent PATCHes on one session are unserialized: the PUT's
-        // size check rejects an interleaving, and it promotes only the bytes it
-        // verified.
+        // PUT. Of concurrent PATCHes at one offset only the first writes; the
+        // others answer 416.
         let (_, size) = self
             .blob_store
             .append_upload(
@@ -563,6 +562,8 @@ mod tests {
     use async_trait::async_trait;
     use http::StatusCode;
     use http::header::{LOCATION, RANGE};
+    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::join;
 
     use angos_oci::http_range::ByteWindow;
     use angos_oci::request::{
@@ -1429,6 +1430,66 @@ mod tests {
                 summary.size, offset,
                 "the refused chunk must not have been committed"
             );
+        })
+        .await;
+    }
+
+    /// Of two `PATCH` requests racing at one offset only the first writes, so
+    /// the blob the session completes into holds the bytes its digest names.
+    #[tokio::test]
+    async fn a_patch_racing_another_at_its_offset_is_refused() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+            let session_id = UploadSessionId::generate();
+            let winner = b"the winning body";
+            let loser = b"the losing body!";
+
+            registry
+                .blob_store
+                .create_upload(namespace, &session_id, None)
+                .await
+                .unwrap();
+            let patch = || PatchUploadRequest {
+                namespace: namespace.clone(),
+                session_id: session_id.clone(),
+                content_range: None,
+                content_length: Some(winner.len() as u64),
+            };
+
+            // Through a one-byte pipe, the second byte goes in only once the
+            // first PATCH reads its body, by which time it holds the offset.
+            let (body, mut writer) = duplex(1);
+            let (won, lost) = join!(registry.handle_patch_upload(patch(), body), async {
+                writer.write_all(&winner[..2]).await.unwrap();
+                let lost = registry
+                    .handle_patch_upload(patch(), Cursor::new(loser.to_vec()))
+                    .await;
+                writer.write_all(&winner[2..]).await.unwrap();
+                lost
+            });
+
+            assert!(
+                matches!(lost, Err(Error::RangeNotSatisfiable)),
+                "a PATCH at an offset another is writing must be refused, got {lost:?}"
+            );
+            won.unwrap();
+            let digest = Digest::sha256_of_bytes(winner);
+            registry
+                .handle_complete_upload(
+                    None,
+                    CompleteUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        digest: digest.clone(),
+                        content_range: None,
+                        content_length: Some(0),
+                    },
+                    Cursor::new(Vec::new()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(registry.blob_store.read(&digest).await.unwrap(), winner);
         })
         .await;
     }

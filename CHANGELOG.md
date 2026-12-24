@@ -45,6 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Angos sends an OIDC provider's bearer token only to an `http` or `https` URL, and the registry client refuses a pagination `Link` or upload `Location` with another scheme, even one naming the registry's own origin.
 - The authorization webhook receives one `X-Registry-Tag` header per tag a manifest push creates, so it can guard the `?tag=` tags of a push by digest, whose `X-Registry-Reference` is the digest.
 - The registry client reads at most 64 KiB of a token or conflict response, and at most `max_manifest_size` of a whole tag or referrers listing, so a hostile upstream or downstream can no longer exhaust memory with a huge response.
+- Of two `PATCH` requests at one upload offset, only the first writes and the other answers `416 Range Not Satisfiable`, so a pusher can no longer store bytes on S3 under a digest computed from other bytes.
 - A manifest push no longer builds a JSON tree of its body before parsing it, so a body of tiny objects costs about its own size in memory instead of up to a hundred times that.
 - CI tags and signs images only after the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
 
