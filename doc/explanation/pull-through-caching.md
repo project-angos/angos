@@ -60,6 +60,9 @@ When content isn't cached:
 4. For blobs: streams to client while caching in background
 5. Subsequent requests serve from cache
 
+Angos asks the upstream for every manifest type it serves, whatever the client's `Accept` header
+lists. It therefore caches a multi-platform tag as its index, and every client gets that index.
+
 ### Cache Hit
 
 When content is cached:

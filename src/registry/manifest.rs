@@ -13,9 +13,7 @@ use tracing::{debug, error, instrument, warn};
 use angos_oci::request::{
     DeleteManifestRequest, GetManifestRequest, HeadManifestRequest, PutManifestRequest,
 };
-use angos_oci::{
-    Content, Descriptor, Digest, Manifest, MediaRange, MediaType, Namespace, Reference, Tag,
-};
+use angos_oci::{Content, Descriptor, Digest, Manifest, MediaType, Namespace, Reference, Tag};
 use angos_oci_service::{Accepted, ManifestDescriptor, ManifestGet, ManifestWritten};
 
 use crate::cache_fill::CACHE_ACTOR;
@@ -284,7 +282,6 @@ async fn serve_cached<T>(
 /// re-pointed it; a digest or an immutable tag never moves.
 async fn needs_upstream_pull(
     upstream: &Repository,
-    accepted_types: &[MediaRange],
     namespace: &Namespace,
     reference: &Reference,
     is_tag_immutable: bool,
@@ -296,9 +293,7 @@ async fn needs_upstream_pull(
 
     // An upstream that omits `Docker-Content-Digest` reads as re-pointed, so
     // the body is refetched rather than served unverified.
-    let head = upstream
-        .head_manifest(accepted_types, namespace, reference)
-        .await?;
+    let head = upstream.head_manifest(namespace, reference).await?;
     Ok(head.digest.as_ref() != Some(local_digest))
 }
 
@@ -349,7 +344,6 @@ impl Registry {
         let serveable = serveable_cached(local, async |meta| {
             needs_upstream_pull(
                 upstream,
-                &request.accepted_types,
                 &request.namespace,
                 &request.reference,
                 is_tag_immutable,
@@ -478,13 +472,12 @@ impl Registry {
         let GetManifestRequest {
             namespace,
             reference,
-            accepted_types,
+            ..
         } = request;
         let local = self.get_local_manifest(namespace, reference, client).await;
         let serveable = serveable_cached(local, async |body| {
             needs_upstream_pull(
                 upstream,
-                accepted_types,
                 namespace,
                 reference,
                 is_tag_immutable,
@@ -509,11 +502,9 @@ impl Registry {
         let GetManifestRequest {
             namespace,
             reference,
-            accepted_types,
+            ..
         } = request;
-        let fetched = upstream
-            .get_manifest(accepted_types, namespace, reference)
-            .await?;
+        let fetched = upstream.get_manifest(namespace, reference).await?;
 
         // `Docker-Content-Digest` may be omitted, so hash the body under the
         // algorithm the reference asked for; a tag names none and takes sha256.
@@ -1408,7 +1399,7 @@ mod tests {
     use chrono::{Duration, SubsecRound};
     use futures_util::future::join_all;
     use http::StatusCode;
-    use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+    use http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
     use serde_json::{Value, json};
     use wiremock::matchers::{any, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1417,7 +1408,7 @@ mod tests {
     use angos_oci::header::{DOCKER_CONTENT_DIGEST, OCI_TAG};
     use angos_oci::request::{DeleteBlobRequest, PutManifestRequest};
     use angos_oci::response::REPLICATION_SUPERSEDED_CODE;
-    use angos_oci::{Algorithm, MediaType, Namespace, Tag};
+    use angos_oci::{Algorithm, MediaRange, MediaType, Namespace, Tag, manifest_accept_types};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -2388,6 +2379,51 @@ mod tests {
             manifest.digest, requested,
             "the recomputed digest must use the requested algorithm, not a sha256 default"
         );
+    }
+
+    /// The upstream is asked for every manifest type whatever the client
+    /// accepts, on the fill and on the freshness check alike, since the copy it
+    /// answers with is served to every later client.
+    #[tokio::test]
+    async fn the_upstream_is_asked_for_every_manifest_type() {
+        const REPOSITORY: &str = "pull-through-accept";
+        let case = FSRegistryTestCase::new();
+        let (content, _) = create_raw_test_manifest();
+        let upstream = MockServer::start().await;
+        mount_manifest_without_digest_header(&upstream, REPOSITORY, "latest", &content).await;
+        mount_moved_latest(&upstream, REPOSITORY).await;
+        let repository = pull_through_repository(&upstream, REPOSITORY).await;
+
+        for _ in 0..2 {
+            get_manifest(
+                case.registry(),
+                Some(&repository),
+                &[MediaRange::from(MediaType::docker_manifest())],
+                &Namespace::new(REPOSITORY).unwrap(),
+                latest(),
+                false,
+                &EventActor::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let expected: Vec<String> = manifest_accept_types()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let requests = upstream.received_requests().await.unwrap();
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, ["GET", "HEAD", "GET"]);
+        for request in &requests {
+            let accepted: Vec<String> = request
+                .headers
+                .get_all(ACCEPT)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .collect();
+            assert_eq!(accepted, expected, "{} {}", request.method, request.url);
+        }
     }
 
     /// A delete cascades the manifest's config, layer and child links, which it can
