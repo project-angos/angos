@@ -59,6 +59,8 @@ pub struct CacheFillJobHandler {
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
     event_dispatcher: Option<Arc<EventDispatcher>>,
+    /// A fill the upstream declares longer is refused unread.
+    max_blob_size: u64,
 }
 
 impl CacheFillJobHandler {
@@ -68,12 +70,14 @@ impl CacheFillJobHandler {
         blob_store: Arc<BlobStore>,
         metadata_store: Arc<MetadataStore>,
         event_dispatcher: Option<Arc<EventDispatcher>>,
+        max_blob_size: u64,
     ) -> Self {
         Self {
             resolver,
             blob_store,
             metadata_store,
             event_dispatcher,
+            max_blob_size,
         }
     }
 
@@ -108,6 +112,11 @@ impl CacheFillJobHandler {
         // Even when the bytes are already stored, only the upstream's own copy
         // proves the namespace may read them; `cache_blob` drops the duplicate.
         let fetched = repository.get_blob(&[], namespace, digest, None).await?;
+        if fetched.length > self.max_blob_size {
+            return Err(RegistryError::BlobBodyTooLarge {
+                limit: usize::try_from(self.max_blob_size).unwrap_or(usize::MAX),
+            });
+        }
         cache_blob(
             &self.blob_store,
             &self.metadata_store,

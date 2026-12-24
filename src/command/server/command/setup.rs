@@ -122,6 +122,7 @@ fn in_process_pools(
                 blob_store.clone(),
                 metadata_store.clone(),
                 event_dispatcher,
+                global.max_blob_size.as_u64(),
             )),
             Queue::Cache,
             global.max_concurrent_cache_jobs,

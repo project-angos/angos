@@ -239,6 +239,7 @@ struct WorkerContext {
     claim_mode: ClaimMode,
     scan: Option<ScanConfig>,
     index_limits: IndexLimits,
+    max_blob_size: u64,
 }
 
 impl WorkerContext {
@@ -278,6 +279,7 @@ impl WorkerContext {
             claim_mode,
             scan: config.global.scan.clone(),
             index_limits: config.global.index_limits(),
+            max_blob_size: config.global.max_blob_size.as_u64(),
         })
     }
 
@@ -301,6 +303,7 @@ impl WorkerContext {
                 self.blob_store.clone(),
                 self.metadata_store.clone(),
                 self.registry.event_dispatcher(),
+                self.max_blob_size,
             )),
             Queue::Scan => {
                 let scan = self.scan.as_ref().ok_or_else(|| {
@@ -427,6 +430,7 @@ mod tests {
             registry,
             scan: None,
             index_limits: GlobalConfig::default().index_limits(),
+            max_blob_size: GlobalConfig::default().max_blob_size.as_u64(),
         };
         (context, dir)
     }

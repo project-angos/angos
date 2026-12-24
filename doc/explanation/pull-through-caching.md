@@ -167,7 +167,9 @@ sequenceDiagram
 
 A namespace serves a blob from the cache only once its own cache fill has fetched that blob from the
 upstream and checked its digest. Angos still downloads a layer another namespace already stores, once
-per namespace, and keeps the stored copy: an upstream cannot claim a blob it does not serve.
+per namespace, and keeps the stored copy: an upstream cannot claim a blob it does not serve. A fill
+refuses a blob the upstream declares larger than `global.max_blob_size`; the client still receives
+it from the upstream, and the cache stays without it.
 
 ---
 

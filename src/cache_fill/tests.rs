@@ -96,6 +96,7 @@ async fn cache_fill_emits_blob_push_with_internal_actor() {
         blob_store,
         metadata_store.clone(),
         Some(Arc::new(dispatcher)),
+        u64::MAX,
     );
     let envelope = build_envelope(&namespace, &digest).unwrap();
     handler.execute(&envelope).await.expect("cache fill");
@@ -130,6 +131,7 @@ async fn a_fill_grants_no_stored_bytes_the_upstream_does_not_serve() {
         stack.blob_store.clone(),
         stack.metadata_store.clone(),
         None,
+        u64::MAX,
     );
     let result = handler.fill(&namespace, &digest).await;
 
@@ -144,5 +146,34 @@ async fn a_fill_grants_no_stored_bytes_the_upstream_does_not_serve() {
             .await
             .unwrap(),
         "the namespace must not read bytes its upstream never served"
+    );
+}
+
+/// The upstream's declared length is refused against `max_blob_size` before a
+/// byte is staged.
+#[tokio::test]
+async fn a_fill_refuses_a_blob_past_max_blob_size() {
+    let stack = fs_test_stack();
+    let content = b"nine byte";
+    let upstream = upstream_serving(content).await;
+    let namespace = Namespace::new("mirror/app").unwrap();
+    let digest = Digest::sha256_of_bytes(content);
+
+    let handler = CacheFillJobHandler::new(
+        mirror(&upstream).await,
+        stack.blob_store.clone(),
+        stack.metadata_store.clone(),
+        None,
+        8,
+    );
+    let result = handler.fill(&namespace, &digest).await;
+
+    assert!(
+        matches!(result, Err(RegistryError::BlobBodyTooLarge { limit: 8 })),
+        "got: {result:?}"
+    );
+    assert!(
+        stack.blob_store.size(&digest).await.is_err(),
+        "a refused fill must store nothing"
     );
 }
