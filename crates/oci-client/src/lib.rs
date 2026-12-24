@@ -5,11 +5,11 @@ mod auth;
 mod error;
 mod write;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
@@ -189,7 +189,9 @@ pub struct RegistryClient {
     client: Client,
     basic_auth: Option<BasicAuth>,
     cache: Arc<Cache>,
-    token_refresh: Mutex<()>,
+    /// One lock per token cache key, so an exchange only queues requests
+    /// waiting for the same token.
+    token_refresh_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     max_manifest_size_bytes: usize,
 }
 
@@ -212,7 +214,7 @@ impl RegistryClient {
             client,
             basic_auth,
             cache,
-            token_refresh: Mutex::new(()),
+            token_refresh_locks: Mutex::default(),
             max_manifest_size_bytes,
         }
     }
@@ -317,8 +319,6 @@ impl RegistryClient {
         response: &Response,
         attempted_auth: Option<&str>,
     ) -> Result<String, Error> {
-        let _guard = self.token_refresh.lock().await;
-
         if let Some(auth_header) = self.cached_auth_header_for_url(response.url()).await
             && Some(auth_header.as_str()) != attempted_auth
         {

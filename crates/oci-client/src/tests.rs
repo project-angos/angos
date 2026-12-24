@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
+use tokio::spawn;
+use tokio::time::{sleep, timeout};
 use tracing::Level;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
@@ -719,6 +721,61 @@ async fn an_oversized_token_response_is_refused() {
         .await;
 
     assert!(matches!(result, Err(Error::Internal(_))), "got {result:?}");
+}
+
+/// A stalled token exchange holds only its own scope's lock, so a request for
+/// another scope gets its token meanwhile.
+#[tokio::test]
+async fn a_stalled_token_exchange_does_not_block_other_scopes() {
+    let mock_server = MockServer::start().await;
+    let auth_server = MockServer::start().await;
+    for (name, delay) in [("alpha", Duration::from_mins(1)), ("beta", Duration::ZERO)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{name}/manifests/latest")))
+            .and(header("Authorization", format!("Bearer token-{name}")))
+            .respond_with(manifest_response())
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{name}/manifests/latest")))
+            .respond_with(bearer_challenge(&format!(
+                r#"realm="{}",service="registry",scope="repository:{name}:pull""#,
+                auth_server.uri()
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("scope", format!("repository:{name}:pull")))
+            .respond_with(token_response(&format!("token-{name}")).set_delay(delay))
+            .mount(&auth_server)
+            .await;
+    }
+    let request = |name| GetManifestRequest {
+        namespace: Namespace::new(name).unwrap(),
+        reference: latest(),
+        accepted_types: Vec::new(),
+    };
+
+    let client = Arc::new(client_for(&mock_server));
+    let stalled = spawn({
+        let client = Arc::clone(&client);
+        async move { client.get_manifest(request("alpha")).await }
+    });
+    while auth_server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty()
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let other_scope = timeout(Duration::from_secs(5), client.get_manifest(request("beta"))).await;
+    stalled.abort();
+
+    assert!(
+        matches!(other_scope, Ok(Ok(_))),
+        "the beta scope must not wait on alpha's exchange: {other_scope:?}"
+    );
 }
 
 #[tokio::test]

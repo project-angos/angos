@@ -379,7 +379,7 @@ connect_timeout_secs = 30  # TCP + TLS handshake (default: 30)
 read_timeout_secs = 300    # Inactivity between reads (default: 300)
 ```
 
-`read_timeout_secs` bounds the stall between two reads, not the whole transfer: a slow but progressing blob download is never cut off by a total deadline.
+`read_timeout_secs` bounds the stall between two reads, not the whole transfer: a slow but progressing blob download is never cut off by a total deadline. A token request is the exception: it fails after 30 seconds, and a stalled token service delays only the requests that wait for the same token.
 
 ### Redirects
 
