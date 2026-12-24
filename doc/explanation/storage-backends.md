@@ -249,7 +249,7 @@ multipart_uniform_parts = false  # Default
 
 A `PATCH` that carries a `Content-Length` header streams toward S3 with that known length, frame-by-frame without buffering the whole chunk: the append becomes one `UploadPart`, split into equal parts only where it would breach S3's 5 GiB per-part ceiling. A chunked `PATCH` with no `Content-Length` (sent by `docker push`) is drained to EOF, flushing an `UploadPart` each time `multipart_part_size` bytes accumulate, so it holds one part at a time. In both cases the multipart upload is opened **lazily**: bytes below the 5 MiB S3 minimum are parked at a per-session staging key and streamed back ahead of the next `PATCH`, so a multipart session is created only once there are enough bytes to flush a part of at least 5 MiB. An upload whose total never reaches 5 MiB skips multipart entirely: `complete` reads the staged object back and puts it at the upload key, as a server-side copy can report success over an empty object.
 
-**Memory usage:** on the known-length path bytes stream frame-by-frame, so memory is essentially constant regardless of blob size. A chunked `PATCH` holds one `multipart_part_size` part while it fills, which is the whole per-request bound: the remainder the previous `PATCH` staged in S3 streams back in rather than being loaded.
+**Memory usage:** on the known-length path full parts stream frame-by-frame, so memory is essentially constant regardless of blob size. A chunked `PATCH` holds one `multipart_part_size` part while it fills, and the sub-part remainder of either path stays in memory until Angos stages it; the remainder the previous `PATCH` staged in S3 streams back in rather than being loaded. Each replica holds at most 8 of these part buffers across all uploads, counting the remainder the closing `PUT` reads back, so upload memory stays under 8 × `multipart_part_size` (400 MiB at the 50 MiB default). A request that needs a buffer while all 8 are in use waits for one.
 
 ### Uniform Upload Mode
 
@@ -290,7 +290,7 @@ multipart_part_size = "50MiB"
 
 In this mode the multipart upload is opened on the first full part and maintained across the remaining `PATCH` requests. Both a known-length `PATCH` and a chunked `PATCH` (no `Content-Length`, as `docker push` sends) commit non-final parts of exactly `multipart_part_size` bytes; the final part may be smaller, which is what strict providers require.
 
-**Memory usage:** full parts stream to S3 in small read frames; only the trailing sub-part remainder (smaller than `multipart_part_size`) is staged in S3 between calls. A chunked `PATCH` buffers up to one `multipart_part_size` part, the same as the known-length remainder.
+**Memory usage:** full parts stream to S3 in small read frames; only the trailing sub-part remainder (smaller than `multipart_part_size`) is staged in S3 between calls. A chunked `PATCH` buffers up to one `multipart_part_size` part, the same as the known-length remainder, and both draw on the same 8 part buffers per replica.
 
 ### Related Configuration
 
@@ -332,7 +332,7 @@ copy limits without proxying blob bytes through Angos.
 - **VPC Endpoint**: Reduce costs and latency by avoiding internet gateway
 
 **Multipart Upload:**
-- **Part size** (`multipart_part_size`, default 50 MiB): Larger parts reduce S3 requests. Uniform mode streams full parts and only buffers the trailing staged chunk.
+- **Part size** (`multipart_part_size`, default 50 MiB): Larger parts reduce S3 requests but raise the upload memory bound of 8 × `multipart_part_size` per replica. Uniform mode streams full parts and only buffers the trailing staged chunk.
 - **Uniform parts** (`multipart_uniform_parts`, default false): Set to `true` only if your S3 provider strictly requires uniform non-final part sizes.
 
 **Timeout Configuration:**

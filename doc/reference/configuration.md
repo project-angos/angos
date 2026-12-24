@@ -383,13 +383,13 @@ Each OCI `PATCH` request streams into a long-lived S3 multipart upload, with no 
 
 A `PATCH` that carries a `Content-Length` is uploaded directly as an `UploadPart` with that known length, split into equal parts only where it would breach S3's 5 GiB per-part ceiling. A chunked `PATCH` (no `Content-Length`, as `docker push` sends) is drained to EOF, flushing an `UploadPart` each time `multipart_part_size` bytes accumulate and restaging the trailing remainder.
 
-Memory usage per upload: for a known-length `PATCH`, up to one ~1 MiB streaming read frame, with no data buffered beyond the current frame. For a chunked `PATCH`, one `multipart_part_size` part while it fills; the remainder the previous `PATCH` staged streams back into it, so the bound stays one part size per in-flight request.
+Memory usage per upload: for a known-length `PATCH`, up to one ~1 MiB streaming read frame for full parts, plus the sub-part remainder until Angos stages it. For a chunked `PATCH`, one `multipart_part_size` part while it fills; the remainder the previous `PATCH` staged streams back into it, so the bound stays one part size per in-flight request. Across all uploads a replica holds at most 8 part buffers, so upload memory stays under 8 × `multipart_part_size`, and a request waits while all 8 are in use.
 
 **Uniform mode (`multipart_uniform_parts = true`)**
 
 A long-lived S3 multipart upload is maintained across all `PATCH` requests. Both a known-length `PATCH` and a chunked `PATCH` (no `Content-Length`, as `docker push` sends) commit non-final parts of exactly `multipart_part_size` bytes; the final part may be smaller. The S3 protocol only requires non-final parts to be ≥ 5 MiB; uniform sizing is an additional constraint imposed by some S3 storage providers. Use this mode only if your provider rejects uploads with variable part sizes.
 
-Memory usage per upload: streaming read frames for full parts, plus at most one trailing staged chunk smaller than `multipart_part_size`. A chunked `PATCH` buffers up to one `multipart_part_size` part, the same as the known-length remainder.
+Memory usage per upload: streaming read frames for full parts, plus at most one trailing staged chunk smaller than `multipart_part_size`. A chunked `PATCH` buffers up to one `multipart_part_size` part, the same as the known-length remainder. Both draw on the same 8 part buffers per replica.
 
 ```toml
 # Most S3 providers (AWS S3, Exoscale, etc.)

@@ -13,7 +13,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::spawn;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -32,6 +32,10 @@ const FRAME_BUFFER_CAPACITY: usize = 8;
 const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 const MAX_PART_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = 10_000;
+/// Part-sized buffers a backend and its clones hold at once: upload memory
+/// stays under this many `part_size`, and one `docker push` (five layers at a
+/// time) never waits.
+const PART_BUFFERS: usize = 8;
 
 pub struct Builder {
     client: Arc<S3Backend>,
@@ -74,6 +78,7 @@ impl Builder {
             part_size: self.part_size,
             uniform_parts: self.uniform_parts,
             range_concurrency: self.range_concurrency,
+            part_buffers: Arc::new(Semaphore::new(PART_BUFFERS)),
         }
     }
 }
@@ -84,6 +89,7 @@ pub struct Backend {
     part_size: u64,
     uniform_parts: bool,
     range_concurrency: usize,
+    part_buffers: Arc<Semaphore>,
 }
 
 impl Backend {
@@ -140,8 +146,18 @@ impl Backend {
         }
     }
 
+    /// Waits for one of the [`PART_BUFFERS`], to hold until the buffer is
+    /// written.
+    async fn reserve_part_buffer(&self) -> Result<OwnedSemaphorePermit, Error> {
+        self.part_buffers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| Error::Backend(e.to_string()))
+    }
+
     /// Streams the parts of a known-length append of `available` bytes from
-    /// `reader`, returning the remainder to restage.
+    /// `reader`, returning the remainder to restage with its part buffer.
     async fn emit_known_length_parts<R>(
         &self,
         key: &str,
@@ -149,7 +165,7 @@ impl Backend {
         parts: &mut Vec<UploadedPart>,
         reader: &mut R,
         available: u64,
-    ) -> Result<Vec<u8>, Error>
+    ) -> Result<(Vec<u8>, Option<OwnedSemaphorePermit>), Error>
     where
         R: AsyncRead + Unpin + Send,
     {
@@ -170,6 +186,10 @@ impl Backend {
             });
         }
 
+        let permit = match restaged {
+            0 => None,
+            _ => Some(self.reserve_part_buffer().await?),
+        };
         let mut remainder = Vec::with_capacity(
             usize::try_from(restaged).map_err(|e| Error::Backend(e.to_string()))?,
         );
@@ -183,31 +203,32 @@ impl Backend {
                 "short read while restaging: expected {restaged}, got {actual}",
             )));
         }
-        Ok(remainder)
+        Ok((remainder, permit))
     }
 
     /// Drains `reader` to EOF, flushing a `part_size` part each time one
     /// accumulates, so a mixed-mode session stays uniform. Returns the short
-    /// tail as the remainder.
+    /// tail as the remainder, with its part buffer.
     async fn drain_chunked_parts<R>(
         &self,
         key: &str,
         upload_id: &mut Option<String>,
         parts: &mut Vec<UploadedPart>,
         reader: &mut R,
-    ) -> Result<Vec<u8>, Error>
+    ) -> Result<(Vec<u8>, Option<OwnedSemaphorePermit>), Error>
     where
         R: AsyncRead + Unpin + Send,
     {
         let cap = usize::try_from(self.part_size).map_err(|e| Error::Backend(e.to_string()))?;
         loop {
+            let permit = self.reserve_part_buffer().await?;
             let mut buf = Vec::with_capacity(cap);
             (&mut *reader)
                 .take(self.part_size)
                 .read_to_end(&mut buf)
                 .await?;
             if (buf.len() as u64) < self.part_size {
-                return Ok(buf);
+                return Ok((buf, Some(permit)));
             }
             let id = ensure_upload_id(&self.client, upload_id, key).await?;
             self.upload_buffered_part(key, &id, parts, buf).await?;
@@ -369,9 +390,10 @@ impl ObjectStore for Backend {
         let (staged, staged_len) = staged_stream(&self.client, &read_key).await?;
         let mut reader = StreamReader::new(staged.chain(body));
 
-        let remainder = match len {
+        // The remainder keeps its part buffer until it is written below.
+        let (remainder, _permit) = match len {
             Some(len) => {
-                let remainder = self
+                let emitted = self
                     .emit_known_length_parts(
                         key,
                         &mut upload_id,
@@ -387,7 +409,7 @@ impl ObjectStore for Backend {
                         "s3 upload long body: expected {len} bytes, stream had more",
                     )));
                 }
-                remainder
+                emitted
             }
             None => {
                 self.drain_chunked_parts(key, &mut upload_id, &mut parts, &mut reader)
@@ -432,12 +454,14 @@ impl ObjectStore for Backend {
             (None, _) => {
                 // A `PUT`, as a server-side copy can report success over an
                 // empty object.
+                let _permit = self.reserve_part_buffer().await?;
                 let data = self.client.read(&read_key).await?;
                 self.client.put_object(key, Bytes::from(data)).await?;
                 let _ = self.client.delete_object(&read_key).await;
             }
             (Some(upload_id), staged) => {
                 if staged > 0 {
+                    let _permit = self.reserve_part_buffer().await?;
                     let data = self.client.read(&read_key).await?;
                     self.upload_buffered_part(key, &upload_id, &mut parts, data)
                         .await?;

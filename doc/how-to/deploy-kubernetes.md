@@ -251,7 +251,7 @@ spec:
               memory: 128Mi
             limits:
               cpu: 1000m
-              memory: 512Mi
+              memory: 1Gi
 ```
 
 The image runs as UID 65534. The S3 deployment above writes nothing locally,
