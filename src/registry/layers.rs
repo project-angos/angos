@@ -40,6 +40,10 @@ pub type LayerFileReader = Pin<Box<dyn AsyncRead + Send>>;
 pub const CONCURRENT_DECODES: usize = 64;
 /// How long a decode waits on a client that reads nothing before it gives up.
 pub const DECODE_STALL: Duration = Duration::from_secs(30);
+/// Output decoded past the nearest checkpoint to reach a read, at most: zlib
+/// and Go end a deflate block within a few MiB, and checkpoints sit between
+/// blocks.
+pub const MAX_DECODE_SKIP: u64 = 64 * 1024 * 1024;
 
 impl Registry {
     /// The listing, or 202 while the index job it enqueues runs; 304 when
@@ -324,9 +328,14 @@ impl Registry {
                 .before(offset),
             None => None,
         };
-        let start = checkpoint
-            .as_ref()
-            .map_or(0, |checkpoint| checkpoint.in_offset);
+        let (start, skip) = checkpoint.as_ref().map_or((0, offset), |checkpoint| {
+            (checkpoint.in_offset, offset - checkpoint.out_offset)
+        });
+        if skip > MAX_DECODE_SKIP {
+            return Err(Error::Unindexable(format!(
+                "{skip} bytes to decode past the nearest checkpoint, more than {MAX_DECODE_SKIP}"
+            )));
+        }
         let permit = Arc::clone(&self.decodes)
             .acquire_owned()
             .await

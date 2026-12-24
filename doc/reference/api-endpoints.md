@@ -559,8 +559,10 @@ without one, and `download` adds a `Content-Disposition: attachment` header. A
 `Range: bytes=…` header gets `206 Partial Content` with that part of the file only. The
 response carries `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so
 an HTML or SVG file opened from a link runs no script on the registry's origin. A gzipped
-layer is decoded from the nearest of the checkpoints the index job recorded, every 4 MiB of
-output, rather than from its start. At most 64 such decodes run at once, the next requests
+layer is decoded from the nearest of the checkpoints the index job recorded, at the first
+deflate block boundary past every 4 MiB of output, rather than from its start. A read that
+starts more than 64 MiB of output past that checkpoint, which only a layer compressed into
+blocks that long has, is `422`. At most 64 such decodes run at once, the next requests
 waiting their turn, and the registry cuts short the body of a client that reads nothing for
 30 s. A path that is not a file, or a layer not yet indexed, is `404`.
 
@@ -579,7 +581,7 @@ the libraries are read, each capped at 1 MiB, so any binary costs a few small re
 `-----BEGIN CERTIFICATE-----` line gets `certificates`: every PEM block of its first 4 MiB in
 order, a certificate with its subject, issuer, validity and DNS and IPv4 names, anything else
 by its label. Any other file answers `{}`. A path that is not a file, or a layer not yet
-indexed, is `404`.
+indexed, is `404`, and a read too far past a checkpoint `422`, as for the file endpoint.
 
 **Response:**
 ```json

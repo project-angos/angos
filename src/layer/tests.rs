@@ -38,7 +38,7 @@ use crate::layer::{
 };
 use crate::policy::{ImagePolicy, PolicyConfig};
 use crate::registry::keys::DigestExt;
-use crate::registry::layers::DECODE_STALL;
+use crate::registry::layers::{DECODE_STALL, MAX_DECODE_SKIP};
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::repository::Config;
 use crate::registry::test_utils::{
@@ -955,6 +955,37 @@ async fn the_file_endpoint_serves_a_range() {
         file("bytes=21-").await,
         Err(RegistryError::RangeNotSatisfiable)
     ));
+}
+
+/// A deflate block has no length limit and checkpoints sit between blocks, so
+/// a file listed far past the nearest one is refused rather than decoded to.
+#[tokio::test]
+async fn a_file_far_past_its_checkpoint_is_refused() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
+    indexer(&stack).index(&digest, false).await.unwrap();
+    // The listing of a layer whose first 64 MiB deflate as one block.
+    let mut entries = stack.metadata_store.read_entries(&digest, 0).await.unwrap();
+    for entry in &mut entries {
+        entry.offset += MAX_DECODE_SKIP;
+    }
+    stack
+        .metadata_store
+        .put_entries(&digest, 0, &entries)
+        .await
+        .unwrap();
+    let (registry, _) = apps_registry(&stack);
+    let file = registry
+        .handle_get_layer_file(LayerFileRequest {
+            namespace,
+            digest,
+            path: "usr/bin/hello".to_string(),
+            download: false,
+            range: None,
+        })
+        .await;
+    assert!(matches!(file, Err(RegistryError::Unindexable(_))));
 }
 
 /// A client that stops reading a file of a gzipped layer frees the blocking
