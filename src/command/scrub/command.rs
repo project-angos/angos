@@ -119,6 +119,7 @@ impl Command {
             &self.metadata_store,
             self.repositories.clone(),
             self.sink.as_ref(),
+            self.concurrency,
         )
         .await?;
         orphan_jobs::sweep_orphan_jobs(

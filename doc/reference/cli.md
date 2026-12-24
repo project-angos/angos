@@ -97,7 +97,7 @@ Because a repair can create new derivable state, a heavily damaged store may nee
 | Option                | Short  | Description                                                                 |
 |-----------------------|--------|------------------------------------------------------------------------------|
 | `--dry-run`           | `-d`   | Preview what would be changed without applying anything                     |
-| `--concurrency <N>`   |        | Number of keys validated concurrently per pass (default 25)                  |
+| `--concurrency <N>`   |        | Number of keys validated concurrently per pass, and of namespaces checked, then listings reclaimed, concurrently (default 25) |
 | `--delete-unknown`    |        | Delete unrecognized keys outright instead of quarantining them              |
 
 **Examples:**
@@ -228,6 +228,7 @@ Enqueue a filesystem index job for every tar layer of the images an index policy
 |-------------|-------|-------------------------------------------------------------|
 | `--dry-run` | `-d`  | Preview what would be enqueued and reclaimed without changes |
 | `--force`   |       | Walk every layer again, rewriting its listing               |
+| `--concurrency <N>` | | Namespaces checked, then listings reclaimed, concurrently (default 25); each namespace adds a small fixed tag-read fan-out when a policy has rules |
 
 **Examples:**
 

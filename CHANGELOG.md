@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `[global] reference_write_concurrency`, 64 by default, sets how many reference keys a manifest push or pull-through fill writes at once.
 - `SECURITY.md` names the supported versions and takes vulnerability reports through GitHub's private advisory form.
+- `angos reconcile index --concurrency`, 25 by default, sets how many namespaces it checks and listings it reclaims at once.
 
 ### Changed
 
@@ -77,6 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Synchronous event webhooks receive each event at the same time, and an operation stops delivering its events at the first one a required webhook fails.
 - `query_timeout` counts from the start of each request instead of the connection, so it no longer cuts a long transfer on an old keep-alive connection.
 - A replica whose clock runs ahead no longer deletes a gc run marker that still protects pushes on other replicas; scrub and prune reap a leftover marker only once it is `gc_grace_secs` past its expiry.
+- `angos scrub` applies `--concurrency` to its filesystem listing reclaim instead of handling one namespace and one listing at a time.
 
 ### Security
 
