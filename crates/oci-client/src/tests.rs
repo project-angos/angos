@@ -691,6 +691,37 @@ async fn a_failed_token_refresh_is_classified_by_who_failed() {
 }
 
 #[tokio::test]
+async fn an_oversized_token_response_is_refused() {
+    let mock_server = MockServer::start().await;
+    let registry_url = mock_server.uri();
+
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(token_response(&"t".repeat(64 * 1024)))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/manifests/latest"))
+        .and(|request: &Request| request.headers.contains_key("authorization"))
+        .respond_with(manifest_response())
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/manifests/latest"))
+        .respond_with(bearer_challenge(&format!(
+            r#"realm="{registry_url}/token",service="registry""#
+        )))
+        .mount(&mock_server)
+        .await;
+
+    let result = client_for(&mock_server)
+        .get_manifest(get_manifest_request())
+        .await;
+
+    assert!(matches!(result, Err(Error::Internal(_))), "got {result:?}");
+}
+
+#[tokio::test]
 async fn test_forbidden_access() {
     let mock_server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -1140,12 +1171,19 @@ async fn put_manifest_warns_on_an_unparseable_advertised_digest() {
 /// retries or dead-letters.
 #[tokio::test]
 async fn test_put_manifest_409_converges_only_when_superseded() {
-    for (code, superseded) in [(REPLICATION_SUPERSEDED_CODE, true), ("DENIED", false)] {
+    let oversized = "x".repeat(64 * 1024);
+    for (code, detail, superseded) in [
+        (REPLICATION_SUPERSEDED_CODE, "", true),
+        ("DENIED", "", false),
+        // A body too large to read is no proof of a superseded write.
+        (REPLICATION_SUPERSEDED_CODE, oversized.as_str(), false),
+    ] {
         let mock_server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/v2/test/manifests/v1"))
             .respond_with(
-                ResponseTemplate::new(409).set_body_json(json!({ "errors": [{ "code": code }] })),
+                ResponseTemplate::new(409)
+                    .set_body_json(json!({ "errors": [{ "code": code, "detail": detail }] })),
             )
             .mount(&mock_server)
             .await;
@@ -1332,6 +1370,37 @@ async fn list_tags_stops_at_a_cross_origin_next_link() {
 
         assert_eq!(tags, vec![Tag::new("a").unwrap(), Tag::new("b").unwrap()]);
     }
+}
+
+/// The byte budget covers the whole walk, so pages that each fit cannot add
+/// up past it.
+#[tokio::test]
+async fn list_tags_fails_past_the_listing_byte_budget() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/tags/list"))
+        .and(query_param("last", "a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tags": ["b"] })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/tags/list"))
+        .and(query_param_is_missing("last"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", "</v2/test/tags/list?last=a>; rel=\"next\"")
+                .set_body_json(json!({ "tags": ["a"] })),
+        )
+        .mount(&mock_server)
+        .await;
+
+    // Each page body is 14 bytes: one fits a 20-byte budget, two do not.
+    let cache = Config::Memory.to_backend().unwrap();
+    let client =
+        RegistryClient::from_config(&test_client_config(mock_server.uri()), cache, 20).unwrap();
+    let result = client.list_tags(list_tags_request("test")).await;
+
+    assert!(matches!(result, Err(Error::Internal(_))), "got {result:?}");
 }
 
 /// A server-assigned upload-session URL carries signed state in its query, so

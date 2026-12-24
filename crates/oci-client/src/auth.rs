@@ -7,7 +7,7 @@ use reqwest::{Response, StatusCode};
 use serde::Deserialize;
 use url::Url;
 
-use crate::{Error, RegistryClient, parse_header};
+use crate::{Error, RegistryClient, SMALL_BODY_LIMIT, parse_header, read_capped};
 
 fn authority_for_cache_key(url: &Url) -> Result<&str, Error> {
     url.host_str()
@@ -212,9 +212,10 @@ impl RegistryClient {
             )));
         }
 
-        let bearer: BearerToken = resp
-            .json()
-            .await
+        let body = read_capped(resp, SMALL_BODY_LIMIT)
+            .await?
+            .ok_or_else(|| Error::Internal("Token response is too large".to_string()))?;
+        let bearer: BearerToken = serde_json::from_slice(&body)
             .map_err(|e| Error::Internal(format!("Failed to parse token response: {e}")))?;
 
         let ttl = bearer.expires_in;

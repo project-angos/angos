@@ -205,7 +205,7 @@ listener.
 | `max_concurrent_index_jobs` | usize | `4` | Worker concurrency for the layer index queue; a job inflates one layer on one core |
 | `max_index_size`            | string   | `"50GiB"` | Uncompressed bytes an index job reads of one layer, which bounds how long it runs; a larger layer is not indexed |
 | `max_index_entries`         | usize    | `500000` | Entries one layer listing may hold, about 1 KiB of memory each while indexing; a layer with more is not indexed |
-| `max_manifest_size`         | string   | `"5MiB"` | Maximum manifest body size accepted from clients or upstream registries, and read back from storage; lowering it makes larger stored manifests unreadable |
+| `max_manifest_size`         | string   | `"5MiB"` | Maximum manifest body size accepted from clients or upstream registries, and read back from storage; it also caps the total size of a tag or referrers listing read from an upstream or downstream registry. Lowering it makes larger stored manifests unreadable |
 | `max_blob_size`             | string   | `"100GiB"` | Maximum total size of a single blob upload; a larger upload is rejected with `BLOB_UPLOAD_INVALID` (HTTP 413) |
 | `blob_stream_frame_size`    | string   | `"128KiB"` | Read buffer each frame of a streamed blob response is filled from; larger frames cost fewer allocations and body writes per blob served, at one buffer per in-flight response |
 | `update_pull_time`          | bool     | `false`  | Track pull times for retention policies     |

@@ -64,6 +64,30 @@ fn without_query(location: &str) -> &str {
     location.split_once('?').map_or(location, |(base, _)| base)
 }
 
+/// Bound on a token or error body, which never needs more than a few kilobytes.
+const SMALL_BODY_LIMIT: usize = 64 * 1024;
+
+/// The body when it holds at most `limit` bytes, `None` when it holds more.
+async fn read_capped(response: Response, limit: usize) -> Result<Option<Vec<u8>>, Error> {
+    let known_size = response.content_length();
+    if known_size.is_some_and(|size| size > limit as u64) {
+        return Ok(None);
+    }
+
+    let capacity = known_size
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or_default();
+    let stream = response.bytes_stream().map_err(io::Error::other);
+    let mut body = Vec::with_capacity(capacity);
+    StreamReader::new(stream)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .await
+        .map_err(|e| Error::Internal(format!("failed to read response body: {e}")))?;
+
+    Ok((body.len() <= limit).then_some(body))
+}
+
 /// A `403` is terminal: the credential is valid but lacks the scope.
 fn denied_if_forbidden(response: &Response) -> Result<(), Error> {
     if response.status() == StatusCode::FORBIDDEN {
@@ -476,9 +500,11 @@ impl RegistryClient {
         F: Fn(&[u8]) -> Result<Vec<T>, Error>,
     {
         // Guards against non-terminating pagination: `visited` stops an exact
-        // page-URL cycle; `MAX_PAGES` backstops endless distinct pages.
+        // page-URL cycle; `MAX_PAGES` backstops endless distinct pages, and
+        // `budget` bounds the bytes the whole walk reads.
         const MAX_PAGES: usize = 10_000;
 
+        let mut budget = self.max_manifest_size_bytes;
         let mut items: Vec<T> = Vec::new();
         let mut next = Some(location.to_string());
         let mut visited = HashSet::new();
@@ -509,10 +535,13 @@ impl RegistryClient {
 
             next = Self::parse_next_link(&response);
 
-            let body = response
-                .bytes()
-                .await
-                .map_err(|e| Error::Internal(format!("failed to read {op} body: {e}")))?;
+            let body = read_capped(response, budget).await?.ok_or_else(|| {
+                Error::Internal(format!(
+                    "{op} exceeded {} bytes",
+                    self.max_manifest_size_bytes
+                ))
+            })?;
+            budget -= body.len();
             items.extend(parse(&body)?);
         }
 
@@ -638,32 +667,14 @@ impl RegistryClient {
         let digest = parse_header(&response, DOCKER_CONTENT_DIGEST).ok();
 
         let limit = self.max_manifest_size_bytes;
-        let known_size = response.content_length();
-        if known_size.is_some_and(|size| size > limit as u64) {
-            return Err(Error::ManifestBodyTooLarge { limit });
-        }
-
-        let capacity = known_size
-            .and_then(|size| usize::try_from(size).ok())
-            .map(|size| size.min(limit))
-            .unwrap_or_default();
-
-        let stream = response.bytes_stream().map_err(io::Error::other);
-        let mut content = Vec::with_capacity(capacity);
-        let mut reader = StreamReader::new(stream).take(limit as u64 + 1);
-        reader
-            .read_to_end(&mut content)
-            .await
-            .map_err(|e| Error::Internal(format!("failed to read manifest body: {e}")))?;
-
-        if content.len() > limit {
-            return Err(Error::ManifestBodyTooLarge { limit });
-        }
+        let body = read_capped(response, limit)
+            .await?
+            .ok_or(Error::ManifestBodyTooLarge { limit })?;
 
         Ok(ManifestResponse {
             media_type,
             digest,
-            body: content,
+            body,
         })
     }
 }
