@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{instrument, warn};
 
 pub mod admin;
@@ -100,6 +100,9 @@ impl RegistryConfig {
     }
 }
 
+/// One lock per manifest a pull-through miss or refresh is fetching.
+type ManifestFetches = AsyncMutex<HashMap<(Namespace, Reference), Weak<AsyncMutex<()>>>>;
+
 pub struct Registry {
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
@@ -110,6 +113,7 @@ pub struct Registry {
     /// Where a flood of gzipped-layer reads queues instead of taking every
     /// blocking thread.
     decodes: Arc<Semaphore>,
+    manifest_fetches: ManifestFetches,
 }
 
 impl fmt::Debug for Registry {
@@ -183,6 +187,7 @@ impl Registry {
             config,
             manifest_analyses: Mutex::new(HashMap::new()),
             decodes: Arc::new(Semaphore::new(layers::CONCURRENT_DECODES)),
+            manifest_fetches: AsyncMutex::default(),
         })
     }
 

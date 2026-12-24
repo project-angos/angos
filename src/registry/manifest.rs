@@ -1,6 +1,7 @@
 use std::iter::once;
 use std::pin::pin;
 use std::slice;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,6 +10,7 @@ use futures_util::future::{join_all, try_join_all};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::join;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 use tracing::{debug, error, instrument, warn};
 
@@ -39,6 +41,10 @@ const REFERENCE_CHECK_CONCURRENCY: usize = 16;
 /// How long a pull of a cached mutable tag waits for the upstream to say
 /// whether the tag moved, before serving the copy unchecked.
 const UPSTREAM_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a pull waits for another pull's fetch of the same manifest before
+/// fetching it too, so a hung upstream delays the pulls behind it only once.
+const SHARED_FETCH_WAIT: Duration = Duration::from_secs(10);
 
 /// How a manifest push treats newly-referenced digests the target namespace
 /// does not already own, enforced by
@@ -259,20 +265,20 @@ async fn serveable_cached<T>(
     }
 }
 
-/// Answers a cached pull from `serveable`, calling `fetch` when the copy is
-/// missing or re-pointed, and records the one outcome the pull ends on. A
-/// refetch the upstream is unavailable for serves the copy it would have
-/// replaced: an outdated image beats none.
+/// Answers a cached pull from `serveable`, calling `fetch` with the copy it
+/// replaces, if any, when the copy is missing or re-pointed, and records the
+/// one outcome the pull ends on. A refetch the upstream is unavailable for
+/// serves the copy it would have replaced: an outdated image beats none.
 async fn serve_cached<T>(
     upstream: &Repository,
     serveable: ServeLocal<T>,
-    fetch: impl AsyncFnOnce() -> Result<T, Error>,
+    fetch: impl AsyncFnOnce(Option<&T>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let (outcome, served) = match serveable {
         ServeLocal::Hit(value) => ("hit", Ok(value)),
         ServeLocal::Stale(value) => ("stale", Ok(value)),
-        ServeLocal::Miss => ("miss", fetch().await),
-        ServeLocal::Refresh(value) => match fetch().await {
+        ServeLocal::Miss => ("miss", fetch(None).await),
+        ServeLocal::Refresh(value) => match fetch(Some(&value)).await {
             Err(error @ Error::UpstreamUnavailable(_)) => {
                 warn!("Serving the cached manifest the upstream re-pointed: {error}");
                 ("stale", Ok(value))
@@ -368,17 +374,15 @@ impl Registry {
         })
         .await?;
 
-        // The freshness check above decided: fetch, with no second local read
-        // or upstream check.
-        let served = serve_cached(upstream, serveable, async || {
+        // The freshness check above decided: fetch, with no second upstream
+        // check.
+        let served = serve_cached(upstream, serveable, async |replaced| {
             let body = self
                 .fetch_upstream_manifest(
                     upstream,
-                    &GetManifestRequest {
-                        namespace: request.namespace.clone(),
-                        reference: request.reference.clone(),
-                        accepted_types: request.accepted_types.clone(),
-                    },
+                    &request.namespace,
+                    &request.reference,
+                    replaced.map(|meta| &meta.digest),
                 )
                 .await?;
 
@@ -498,8 +502,14 @@ impl Registry {
             .await
         })
         .await?;
-        let served = serve_cached(upstream, serveable, async || {
-            self.fetch_upstream_manifest(upstream, request).await
+        let served = serve_cached(upstream, serveable, async |replaced| {
+            self.fetch_upstream_manifest(
+                upstream,
+                namespace,
+                reference,
+                replaced.map(ManifestGet::digest),
+            )
+            .await
         })
         .await?;
         self.record_manifest_pull(namespace, &LinkKind::from(reference), client)
@@ -507,18 +517,36 @@ impl Registry {
         Ok(served)
     }
 
-    /// The upstream's manifest for `request`, stored in the cache on the way
-    /// out.
+    /// The upstream's manifest for `reference`, stored in the cache on the way
+    /// out. Pulls of one manifest fetch it in turn, each reading the local copy
+    /// again first, so they share one upstream GET; a copy whose digest is
+    /// `replaced` is the one a refresh supersedes, and is not served.
     async fn fetch_upstream_manifest(
         &self,
         upstream: &Repository,
-        request: &GetManifestRequest,
+        namespace: &Namespace,
+        reference: &Reference,
+        replaced: Option<&Digest>,
     ) -> Result<ManifestGet, Error> {
-        let GetManifestRequest {
-            namespace,
-            reference,
-            ..
-        } = request;
+        let fetch_lock = {
+            let mut fetches = self.manifest_fetches.lock().await;
+            let key = (namespace.clone(), reference.clone());
+            if let Some(lock) = fetches.get(&key).and_then(Weak::upgrade) {
+                lock
+            } else {
+                fetches.retain(|_, lock| lock.strong_count() > 0);
+                let lock = Arc::new(AsyncMutex::new(()));
+                fetches.insert(key, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _turn = timeout(SHARED_FETCH_WAIT, fetch_lock.lock()).await;
+        if let Ok(local) = self.read_local_manifest(namespace, reference).await
+            && Some(local.digest()) != replaced
+        {
+            return Ok(local);
+        }
+
         let fetched = upstream.get_manifest(namespace, reference).await?;
 
         // `Docker-Content-Digest` may be omitted, so hash the body under the
@@ -2542,6 +2570,45 @@ mod tests {
 
             assert_eq!(stamps.load(Ordering::SeqCst), 1, "head: {head}");
         }
+    }
+
+    /// Concurrent misses of one manifest share one upstream GET.
+    #[tokio::test]
+    async fn concurrent_misses_share_one_upstream_fetch() {
+        const REPOSITORY: &str = "pull-through-shared";
+        let case = FSRegistryTestCase::new();
+        let namespace = Namespace::new(REPOSITORY).unwrap();
+        let (content, _) = create_raw_test_manifest();
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{REPOSITORY}/manifests/latest")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(content.clone())
+                    .insert_header(CONTENT_TYPE, IMAGE_MANIFEST_MEDIA_TYPE)
+                    .set_delay(StdDuration::from_millis(300)),
+            )
+            .mount(&upstream)
+            .await;
+        let repository = pull_through_repository(&upstream, REPOSITORY).await;
+        let client = EventActor::default();
+
+        let pulls = (0..8).map(|_| {
+            get_manifest(
+                case.registry(),
+                Some(&repository),
+                &[],
+                &namespace,
+                latest(),
+                false,
+                &client,
+            )
+        });
+        for pulled in join_all(pulls).await {
+            assert_eq!(expect_content(pulled.unwrap()).bytes, content);
+        }
+
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     }
 
     /// A delete cascades the manifest's config, layer and child links, which it can

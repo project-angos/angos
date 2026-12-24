@@ -281,6 +281,8 @@ and records nothing, so the counter covers pull-through traffic alone. See
 Each pull records exactly one outcome, `HEAD` and `GET` alike. A `hit` on a
 mutable tag still costs the upstream a `HEAD` to confirm the digest; an
 `immutable_tags` entry skips that check, which is what makes a cached tag free.
+Concurrent pulls of one manifest share its upstream fetch, and each of them
+counts the `miss` or `refresh` that fetch serves.
 
 Every outcome series of a repository with an upstream exists at zero from
 startup and from a configuration reload, so the first pull after a restart is
@@ -292,7 +294,7 @@ a step that `rate` and `increase` see.
 sum by (repository) (rate(angos_pull_through_total{outcome="hit"}[5m])) /
 sum by (repository) (rate(angos_pull_through_total[5m]))
 
-# Pulls that reached the upstream, the rate a remote registry sees
+# Pulls that needed the upstream, at most the rate a remote registry sees
 sum by (repository) (rate(angos_pull_through_total{outcome=~"miss|refresh"}[5m]))
 
 # Manifest refreshes: mutable tags moving upstream

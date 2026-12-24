@@ -56,7 +56,8 @@ When content isn't cached:
 
 1. Registry checks first upstream
 2. If unavailable, tries next upstream (fallback)
-3. For manifests: fetches, stores, then returns
+3. For manifests: fetches, stores, then returns. Concurrent pulls of the same manifest share one
+   fetch: each waits up to 10 seconds for the pull ahead of it before fetching on its own
 4. For blobs: streams to client while caching in background
 5. Subsequent requests serve from cache
 

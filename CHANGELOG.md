@@ -59,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A pull-through repository asks the upstream for every manifest type, whatever the client's `Accept` lists, so a client that accepts no index no longer caches a single-platform manifest under a multi-platform tag for everyone.
 - A pull-through cache miss records its pull, `GET` and `HEAD` alike, so `last_pulled_at` and `top_pulled` retention no longer delete an image pulled only once.
 - A pull of a cached mutable tag serves the cached copy when the upstream does not answer its check within 10 seconds, instead of waiting out the connect or read timeout.
+- Concurrent pulls of one uncached manifest share a single upstream fetch, each waiting up to 10 seconds for it, instead of each fetching it.
 - A Basic-auth login that succeeded in the last minute skips Argon2 verification, so a client sending credentials on every request no longer queues behind a flood of bad ones.
 - A cross-repository mount without `from` calls the authorization webhook at most once, for the first source the access policies allow, and falls back to a normal upload when the webhook denies it.
 - The scanner service kills a scanner that runs past the new `[scanner] timeout_secs` (540 by default) or whose request the registry dropped, and its error carries only the last 4 KiB of the scanner's stderr.
