@@ -141,25 +141,26 @@ fn replication_lock_key(job: &ReplicationJob) -> String {
     }
 }
 
+/// Runs a replication job gets: with the default backoff, its retries span a
+/// downstream outage of about an hour.
+const MAX_ATTEMPTS: u32 = 24;
+
+fn envelope(job: &ReplicationJob, lock_key: &str) -> Result<JobEnvelope, Error> {
+    Ok(JobEnvelope {
+        max_attempts: Some(MAX_ATTEMPTS),
+        ..JobEnvelope::new(Queue::Replication, job.kind(), lock_key, job)?
+    })
+}
+
 pub fn build_envelope(job: &ReplicationJob) -> Result<JobEnvelope, Error> {
-    JobEnvelope::new(
-        Queue::Replication,
-        job.kind(),
-        &replication_lock_key(job),
-        job,
-    )
+    envelope(job, &replication_lock_key(job))
 }
 
 /// A scrub prune delete keys on the bare reference so repeated reconcile runs
 /// coalesce instead of stacking; keeping the first (older-ts) envelope is the
 /// conservative choice under receiver last-writer-wins.
 pub fn build_prune_delete_envelope(job: &ReplicationJob) -> Result<JobEnvelope, Error> {
-    JobEnvelope::new(
-        Queue::Replication,
-        job.kind(),
-        &lock_key_base("delete", job.target()),
-        job,
-    )
+    envelope(job, &lock_key_base("delete", job.target()))
 }
 
 pub struct ReplicationJobHandler {

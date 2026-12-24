@@ -255,7 +255,7 @@ fn default_retry_backoff_min_ms() -> u64 {
 }
 
 fn default_retry_backoff_max_ms() -> u64 {
-    10_000
+    300_000
 }
 
 fn default_claim_ttl_secs() -> u64 {
@@ -447,6 +447,12 @@ const ADVISORY_SETTLE_BASE_MS: u64 = 100;
 /// the same instant so their verify reads do not tie.
 const ADVISORY_SETTLE_JITTER_MS: u64 = 200;
 
+/// Wait after consecutive failed claims. It stays apart from the retry
+/// backoff, whose ceiling of minutes would idle the loops long after a brief
+/// storage outage.
+const CLAIM_ERROR_BACKOFF: Backoff =
+    Backoff::exponential(Duration::from_millis(100), Duration::from_secs(10));
+
 /// The stored body of a claim key.
 #[derive(Serialize, Deserialize)]
 struct ClaimRecord {
@@ -565,7 +571,6 @@ pub struct JobStore {
     worker_id: String,
     claim_mode: ClaimMode,
     retry_backoff: Backoff,
-    claim_error_backoff: Backoff,
     consecutive_claim_errors: AtomicU32,
     max_attempts: u32,
     /// Claim-lease seconds, clamped at construction so chrono arithmetic on it
@@ -610,18 +615,14 @@ impl JobStore {
         claim_mode: ClaimMode,
         retry: &JobQueueConfig,
     ) -> Self {
-        let backoff = || {
-            Backoff::exponential(
-                Duration::from_millis(retry.retry_backoff_min_ms),
-                Duration::from_millis(retry.retry_backoff_max_ms),
-            )
-        };
         Self {
             store: metadata_store.object_store().clone(),
             worker_id: worker_id.to_owned(),
             claim_mode,
-            retry_backoff: backoff(),
-            claim_error_backoff: backoff(),
+            retry_backoff: Backoff::exponential(
+                Duration::from_millis(retry.retry_backoff_min_ms),
+                Duration::from_millis(retry.retry_backoff_max_ms),
+            ),
             consecutive_claim_errors: AtomicU32::new(0),
             max_attempts: retry.max_attempts,
             claim_ttl_secs: i64::try_from(retry.claim_ttl_secs)
@@ -1042,7 +1043,7 @@ impl JobStore {
                 let attempt = self
                     .consecutive_claim_errors
                     .fetch_add(1, Ordering::Relaxed);
-                sleep(self.claim_error_backoff.delay(attempt)).await;
+                sleep(CLAIM_ERROR_BACKOFF.delay(attempt)).await;
                 Err(error)
             }
         }

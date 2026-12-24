@@ -1100,3 +1100,20 @@ optional, and a scanner service without one answered every scan request.
 Set the same secret as `[scanner] token` on the scanner host and as
 `[global.scan] token` on the registry before rolling out. See
 [Scan Images](scan-images.md).
+
+### Replication Jobs Get 24 Runs (Breaking Change)
+
+A replication job dead-letters after 24 runs, whatever `[global.job_queue]
+max_attempts` says, and the default `retry_backoff_max_ms` rises from 10
+seconds to 5 minutes. Together they keep a replicated push or delete retrying
+through a downstream outage of about an hour, where the defaults used to
+dead-letter it after about 3 seconds.
+
+**Who is affected:** deployments that lowered or raised `max_attempts` to tune
+replication, and those relying on the 10-second backoff ceiling for cache-fill
+or scan retries.
+
+#### Migration
+
+None for replication. Set `retry_backoff_max_ms = 10000` under
+`[global.job_queue]` to keep the old ceiling for the other queues.

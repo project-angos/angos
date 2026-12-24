@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The Docker Compose and Kubernetes guides run Redis with a password.
 - **Breaking:** Angos refuses a configuration with an unknown key at the top level, in `[global]`, `[global.scan]`, `[repository.<name>]`, `[auth.*]` and `[event_webhook.<name>]`, and in every `access_policy`, `scan` and `index` table, so a misspelled key such as `rule` fails the load and `angos validate` instead of silently dropping the control it names. `[metadata_store]` still accepts its retired keys, and the registry skips a `[scanner]` section.
 - **Breaking:** the scanner service requires `[scanner] token` and the registry requires `[global.scan] token`, so the scanner no longer answers a scan request without the bearer token.
+- **Breaking:** replication jobs get 24 runs whatever `[global.job_queue] max_attempts` says, and the default `retry_backoff_max_ms` rises from 10 seconds to 5 minutes, so replication jobs retry for about an hour before they dead-letter and a downstream outage no longer drops a replicated delete after 3 seconds.
 - The TLS listener names the aws-lc-rs crypto provider instead of relying on the process default, so Angos builds with rustls 0.23.49 and rcgen 0.14.12.
 
 ### Removed

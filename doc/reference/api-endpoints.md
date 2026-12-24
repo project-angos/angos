@@ -697,10 +697,10 @@ rejection rules as `GET /v2/_angos/jobs/list`.
       "id": "123e4567-e89b-12d3-a456-426614174000",
       "kind": "replication.push_manifest",
       "lock_key": "replication.push.backup:library/nginx:latest",
-      "attempts": 5,
-      "max_attempts": 5,
+      "attempts": 23,
+      "max_attempts": 24,
       "created_at": "2026-01-01T12:00:00Z",
-      "failed_at": "2026-01-01T12:30:00Z",
+      "failed_at": "2026-01-01T13:07:00Z",
       "last_error": "..."
     }
   ],

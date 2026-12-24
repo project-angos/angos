@@ -170,11 +170,12 @@ of queue depth. `pending_refresh_interval_secs` is enforced to be ≥ 5 at
 config load (sub-5s ticks induce LIST storms on S3).
 
 **Backoff schedule:** Failed jobs are retried with exponential backoff:
-`min(100 ms × 2^attempts, 10 s)`, where `attempts` counts the failures so
+`min(100 ms × 2^attempts, 5 min)`, where `attempts` counts the failures so
 far, including runs whose worker died before they finished.
 With the default 5-attempt budget a job retries 4 times with delays of
 200 ms, 400 ms, 800 ms and 1.6 s (3 seconds total) before being moved to the
-dead-letter queue.
+dead-letter queue. Replication jobs get 24 runs instead, so their retries
+span a downstream outage of about an hour.
 
 **Write path:** Enqueue, complete, retry, and dead-letter are ordered
 idempotent writes with no transaction, on any metadata-store backend. Workers
