@@ -839,7 +839,7 @@ export function parseSarif(document: unknown): ParsedReport {
 			fixed: field(message, 'Fixed Version'),
 			description:
 				rule?.shortDescription?.text ?? rule?.fullDescription?.text ?? message.split('\n')[0],
-			url: rule?.helpUri
+			url: typeof rule?.helpUri === 'string' && isUrl(rule.helpUri) ? rule.helpUri : undefined
 		});
 	}
 	const rank = (severity: Severity) => SEVERITIES.indexOf(severity);

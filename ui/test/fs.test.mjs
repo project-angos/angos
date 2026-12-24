@@ -136,3 +136,19 @@ test('a severity stated after an unrelated marked word is still read', () => {
 	});
 	assert.equal(report.findings[0].severity, 'high');
 });
+
+test('a report links a finding to a web page only', () => {
+	const helpUris = ['https://example.com/CVE-1', 'javascript:alert(1)', 42];
+	const report = parseSarif({
+		runs: [
+			{
+				tool: { driver: { rules: helpUris.map((helpUri) => ({ helpUri })) } },
+				results: helpUris.map((_, ruleIndex) => ({ ruleId: 'CVE-1', ruleIndex }))
+			}
+		]
+	});
+	assert.deepEqual(
+		report.findings.map((finding) => finding.url),
+		['https://example.com/CVE-1', undefined, undefined]
+	);
+});
