@@ -39,7 +39,7 @@ spec:
           containers:
             - name: reconcile-index
               # The same tag as the Deployment, for the reason given there.
-              image: ghcr.io/project-angos/angos:1.8.0
+              image: ghcr.io/project-angos/angos:1.14.0
               args:
                 - -c
                 - configmap:angos-config/config.toml
