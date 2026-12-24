@@ -52,6 +52,7 @@
 	let digest: string | null = $state(null);
 	let tags: string[] = $state([]);
 	let referencedBy: ParentRef[] = $state([]);
+	let parentTags: Record<string, string[]> = $state({});
 	let childReferrers: Map<string, ReferrerInfo[]> = $state(new Map());
 	// Where each manifest's referrer listing continues; a manifest absent from
 	// the map has none left to load.
@@ -134,6 +135,7 @@
 		if (view.kind === 'manifest') {
 			tags = [];
 			referencedBy = [];
+			parentTags = {};
 			childReferrers = new Map();
 			childReferrersNext = new Map();
 			applyManifest(view.manifest, view.revision);
@@ -307,6 +309,7 @@
 				tags = entry.tags;
 				referencedBy = entry.parents ?? [];
 			}
+			parentTags = revisionsResult.data.parent_tags ?? {};
 			const newChildReferrers = new Map<string, ReferrerInfo[]>();
 			const newChildReferrersNext = new Map<string, string>();
 			for (const m of manifests) {
@@ -580,6 +583,7 @@
 		{digest}
 		{tags}
 		{referencedBy}
+		{parentTags}
 		{childReferrers}
 		{childReferrersNext}
 		{loadingReferrers}

@@ -104,7 +104,6 @@ pub struct ListNamespacesRequest {
 #[derive(Serialize, Debug, Clone)]
 pub struct ParentRef {
     pub digest: String,
-    pub tags: Vec<Tag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
 }
@@ -150,6 +149,9 @@ pub struct RevisionsBody {
     pub name: String,
     /// The page's top-level revisions, each followed by the revisions it holds.
     pub manifests: Vec<ManifestEntry>,
+    /// The tags of each tagged parent the entries name, by parent digest.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub parent_tags: HashMap<String, Vec<Tag>>,
     /// Top-level revisions across every page.
     pub total: usize,
     /// The offset of the next page, when there is one.

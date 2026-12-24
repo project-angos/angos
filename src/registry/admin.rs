@@ -85,10 +85,12 @@ pub struct ManifestAnalysis {
 
 /// Partitions an index's child descriptors into parent-links and Docker-style
 /// referrer candidates, the children whose reference digest annotation parses.
+/// A child listed twice keeps its first parent-link only.
 fn analyze_manifest(manifest: &Manifest) -> ManifestAnalysis {
     let mut parent_links = Vec::new();
     let mut referrer_candidates = Vec::new();
     if let Content::Index { manifests } = &manifest.content {
+        let mut linked = HashSet::new();
         for child in manifests {
             match child.docker_reference_subject() {
                 Some(subject) => referrer_candidates.push(DockerReferrerCandidate {
@@ -96,7 +98,11 @@ fn analyze_manifest(manifest: &Manifest) -> ManifestAnalysis {
                     child_digest: child.digest.clone(),
                     info: child.into(),
                 }),
-                None => parent_links.push((child.digest.clone(), child.platform.clone())),
+                None => {
+                    if linked.insert(&child.digest) {
+                        parent_links.push((child.digest.clone(), child.platform.clone()));
+                    }
+                }
             }
         }
     }
@@ -140,21 +146,33 @@ where
 fn parent_refs_for(
     digest: &Digest,
     child_to_parents: &HashMap<Digest, Vec<(Digest, Option<Platform>)>>,
-    digest_to_tags: &HashMap<Digest, Vec<Tag>>,
 ) -> Vec<ParentRef> {
     child_to_parents.get(digest).map_or_default(|parents| {
         parents
             .iter()
             .map(|(parent_digest, platform)| ParentRef {
                 digest: parent_digest.to_string(),
-                tags: digest_to_tags
-                    .get(parent_digest)
-                    .cloned()
-                    .unwrap_or_default(),
                 platform: platform.clone(),
             })
             .collect()
     })
+}
+
+/// The tags of each tagged parent in `child_to_parents`, cloned once per
+/// parent however many children name it.
+fn parent_tags_of(
+    child_to_parents: &HashMap<Digest, Vec<(Digest, Option<Platform>)>>,
+    digest_to_tags: &HashMap<Digest, Vec<Tag>>,
+) -> HashMap<String, Vec<Tag>> {
+    let parents: HashSet<&Digest> = child_to_parents
+        .values()
+        .flatten()
+        .map(|(parent, _)| parent)
+        .collect();
+    parents
+        .into_iter()
+        .filter_map(|parent| Some((parent.to_string(), digest_to_tags.get(parent)?.clone())))
+        .collect()
 }
 
 /// `ordering` as a listing sorted in `order` reads it.
@@ -439,13 +457,14 @@ impl Registry {
             analyses,
         };
         let (served, total, next) = select_revisions(&inputs, &selection);
-        let manifests = self
+        let (manifests, parent_tags) = self
             .build_manifest_entries(namespace, &served, inputs)
             .await;
 
         Ok(RevisionsBody {
             name: namespace.to_string(),
             manifests,
+            parent_tags,
             total,
             next,
         })
@@ -818,12 +837,13 @@ impl Registry {
 
     /// The entries at `served` in `inputs.revisions`, with the reads they alone
     /// need: referrer descriptors, in-toto predicates, push and pull times.
+    /// Alongside, the tags of each parent the entries name.
     async fn build_manifest_entries(
         &self,
         namespace: &Namespace,
         served: &[usize],
         inputs: ListingInputs,
-    ) -> Vec<ManifestEntry> {
+    ) -> (Vec<ManifestEntry>, HashMap<String, Vec<Tag>>) {
         let ListingInputs {
             revisions,
             digest_to_tags,
@@ -863,12 +883,13 @@ impl Registry {
         let (child_to_parents, mut docker_referrers) = self
             .build_parent_and_referrer_maps(&revisions, &analyses, &is_served)
             .await;
+        let parent_tags = parent_tags_of(&child_to_parents, &digest_to_tags);
 
         let served: Vec<(Digest, ManifestEntry)> = served
             .into_iter()
             .map(|digest| {
                 let tags = digest_to_tags.get(&digest).cloned().unwrap_or_default();
-                let parents = parent_refs_for(&digest, &child_to_parents, &digest_to_tags);
+                let parents = parent_refs_for(&digest, &child_to_parents);
                 // The index-annotation candidates join the recorded referrers,
                 // which win where both name a manifest: they carry the
                 // artifact type the annotation does not.
@@ -901,7 +922,8 @@ impl Registry {
         // Pull times exist only while pulls are recorded: with recording off
         // every read below would list an empty directory.
         if !self.config.update_pull_time {
-            return served.into_iter().map(|(_, entry)| entry).collect();
+            let entries: Vec<ManifestEntry> = served.into_iter().map(|(_, entry)| entry).collect();
+            return (entries, parent_tags);
         }
         let tags: Vec<Tag> = served
             .iter()
@@ -909,7 +931,7 @@ impl Registry {
             .collect();
         let tag_pulls = &self.newest_tag_pulls(namespace, tags).await;
         let leaves = &leaves;
-        stream::iter(served)
+        let entries: Vec<ManifestEntry> = stream::iter(served)
             .map(|(digest, mut entry)| async move {
                 // A revision's last pull lives in its access entries; a leaf
                 // shows no pull time.
@@ -936,7 +958,8 @@ impl Registry {
             })
             .buffered(self.config.listing_read_concurrency.get())
             .collect()
-            .await
+            .await;
+        (entries, parent_tags)
     }
 
     /// Each subject's referrers as the listing serves them. Recorded referrers
@@ -1251,8 +1274,8 @@ mod tests {
         );
     }
 
-    /// Each parent carries its tags and the platform it lists the child under,
-    /// in the order the parents were recorded.
+    /// Each parent carries the platform it lists the child under, in the order
+    /// the parents were recorded.
     #[test]
     fn parent_refs_for_keeps_each_parent_in_order() {
         let child = digest("1234");
@@ -1269,20 +1292,72 @@ mod tests {
                 (parent_a.clone(), None),
             ],
         )]);
-        let digest_to_tags = HashMap::from([(parent_a.clone(), vec![Tag::new("v2").unwrap()])]);
 
-        let parents: Vec<(String, Vec<Tag>, Option<Platform>)> =
-            parent_refs_for(&child, &child_to_parents, &digest_to_tags)
-                .into_iter()
-                .map(|parent| (parent.digest, parent.tags, parent.platform))
-                .collect();
+        let parents: Vec<(String, Option<Platform>)> = parent_refs_for(&child, &child_to_parents)
+            .into_iter()
+            .map(|parent| (parent.digest, parent.platform))
+            .collect();
         assert_eq!(
             parents,
             [
-                (parent_b.to_string(), Vec::new(), Some(platform)),
-                (parent_a.to_string(), vec![Tag::new("v2").unwrap()], None),
+                (parent_b.to_string(), Some(platform)),
+                (parent_a.to_string(), None),
             ]
         );
+    }
+
+    /// A child an index lists twice names that parent once, and the parent's
+    /// tags are listed once beside the entries rather than in every edge.
+    #[tokio::test]
+    async fn a_parent_is_named_once_with_its_tags_beside_the_entries() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = Namespace::new("test-repo/repeated").unwrap();
+            let child = digest("c1");
+            let listed = json!({
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": child.to_string(),
+                "size": 1
+            });
+            let index = json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_INDEX_MEDIA_TYPE,
+                "manifests": [listed, listed]
+            });
+            let index_digest = put_blob_direct(
+                registry.blob_store.as_ref(),
+                &serde_json::to_vec(&index).unwrap(),
+            )
+            .await;
+            seed_tagged_revision(
+                &registry.metadata_store,
+                &namespace,
+                &index_digest,
+                &["v1", "v2"],
+            )
+            .await;
+            seed_tagged_revision(&registry.metadata_store, &namespace, &child, &[]).await;
+
+            let body = response_json(
+                registry
+                    .handle_list_revisions(&namespace, RevisionSelection::Digest(child.clone()))
+                    .await
+                    .unwrap()
+                    .into_response()
+                    .unwrap(),
+            )
+            .await;
+
+            assert_eq!(
+                body["manifests"][0]["parents"],
+                json!([{ "digest": index_digest.to_string() }])
+            );
+            assert_eq!(
+                body["parent_tags"],
+                json!({ index_digest.to_string(): ["v1", "v2"] })
+            );
+        })
+        .await;
     }
 
     /// A namespace holding only an in-progress upload has no `_manifests`

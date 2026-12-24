@@ -410,7 +410,6 @@ times are read for the served revisions alone, with the fan-out set by `listing_
       "parents": [
         {
           "digest": "sha256:def456...",
-          "tags": ["latest"],
           "platform": {"os": "linux", "architecture": "amd64"}
         }
       ],
@@ -424,11 +423,14 @@ times are read for the served revisions alone, with the fan-out set by `listing_
       "last_pulled_at": "2026-01-02T08:30:00Z"
     }
   ],
+  "parent_tags": {
+    "sha256:def456...": ["latest"]
+  },
   "total": 1
 }
 ```
 
-`tags` is in ascending order. `parents` and `referrers` are omitted when empty; `pushed_at` and `last_pulled_at` are omitted when not recorded.
+`tags` is in ascending order. `parents` names each parent once, however many times the parent lists the revision, and `parent_tags` holds the tags of every tagged parent the served revisions name, once each. The response omits `parents`, `referrers` and `parent_tags` when empty, and `pushed_at` and `last_pulled_at` when not recorded.
 
 ### List Pulls
 

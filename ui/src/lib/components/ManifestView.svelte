@@ -35,6 +35,7 @@
 		digest: string | null;
 		tags: string[];
 		referencedBy: ParentRef[];
+		parentTags: Record<string, string[]>;
 		childReferrers: Map<string, ReferrerInfo[]>;
 		childReferrersNext: Map<string, string>;
 		loadingReferrers: string | null;
@@ -54,6 +55,7 @@
 		digest,
 		tags,
 		referencedBy,
+		parentTags,
 		childReferrers,
 		childReferrersNext,
 		loadingReferrers,
@@ -452,7 +454,7 @@
 								<DigestLink digest={parent.digest} href={manifestUrl(path, parent.digest)} />
 							</td>
 							<td>
-								<TagList tags={parent.tags} />
+								<TagList tags={parentTags[parent.digest] ?? []} />
 							</td>
 							<td>
 								<PlatformBadge platform={parent.platform} />

@@ -28,7 +28,6 @@ export interface Manifest {
 
 export interface ParentRef {
 	digest: string;
-	tags: string[];
 	platform?: Platform;
 }
 
@@ -125,6 +124,8 @@ export interface NamespacesResponse extends Paged {
 export interface RevisionsResponse extends Paged {
 	name: string;
 	manifests: ManifestEntry[];
+	/** The tags of each tagged parent the entries name, by parent digest. */
+	parent_tags?: Record<string, string[]>;
 }
 
 export interface UploadsResponse extends Paged {

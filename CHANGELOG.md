@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Breaking:** the revision listing (`GET /v2/<ns>/_angos/revisions/list`) drops `tags` from each `parents` entry and lists each parent's tags once, in a top-level `parent_tags` map keyed by parent digest.
 - A manifest push with a duplicated key fails with `MANIFEST_INVALID`, since no later read of that body could parse it.
 - The kustomize deployment raises its memory limit from 512Mi to 1Gi, above the 400 MiB that S3 upload buffers take at the default part size.
 - The Docker Compose and Kubernetes guides run Redis with a password.
@@ -49,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The registry client reads at most 64 KiB of a token or conflict response, and at most `max_manifest_size` of a whole tag or referrers listing, so a hostile upstream or downstream can no longer exhaust memory with a huge response.
 - Of two `PATCH` requests at one upload offset, only the first writes and the other answers `416 Range Not Satisfiable`, so a pusher can no longer store bytes on S3 under a digest computed from other bytes.
 - A manifest push no longer builds a JSON tree of its body before parsing it, so a body of tiny objects costs about its own size in memory instead of up to a hundred times that.
+- The revision listing names each parent once, however often an index lists the child, so an index with repeated children and many tags no longer makes it use gigabytes of memory.
 - CI tags and signs images only after the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
 
 ## 1.14.0
