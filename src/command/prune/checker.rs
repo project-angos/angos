@@ -38,8 +38,8 @@ fn retained(
     global: Option<&RetentionPolicy>,
     repository: Option<&Repository>,
     image: &ManifestImage,
-    last_pushed: &[String],
-    last_pulled: &[String],
+    last_pushed: &Arc<[String]>,
+    last_pulled: &Arc<[String]>,
 ) -> Result<bool, Error> {
     let global = global
         .map(|policy| policy.should_retain(image, last_pushed, last_pulled))
@@ -173,7 +173,13 @@ async fn sweep_grants_for_blob(ctx: &GrantSweep<'_>, blob: &Digest) -> Result<()
             continue;
         }
         let subject = ManifestImage::new(&namespace, None, Some(last_modified), None, ctx.now);
-        if retained(ctx.global_policy, repository, &subject, &[], &[])? {
+        if retained(
+            ctx.global_policy,
+            repository,
+            &subject,
+            &Arc::default(),
+            &Arc::default(),
+        )? {
             continue;
         }
         ctx.sink
@@ -1321,7 +1327,7 @@ mod tests {
         ];
         for (name, global, expected) in cases {
             assert_eq!(
-                retained(global, None, &image, &[], &[]).unwrap(),
+                retained(global, None, &image, &Arc::default(), &Arc::default()).unwrap(),
                 expected,
                 "{name}"
             );
@@ -1344,7 +1350,16 @@ mod tests {
             index: None,
         };
         let keep_nothing = policy(KEEP_NOTHING);
-        assert!(!retained(Some(&keep_nothing), Some(&repo), &dummy_image(), &[], &[]).unwrap());
+        assert!(
+            !retained(
+                Some(&keep_nothing),
+                Some(&repo),
+                &dummy_image(),
+                &Arc::default(),
+                &Arc::default()
+            )
+            .unwrap()
+        );
     }
 
     /// Seed a blob whose only index entry is its self-ownership grant.

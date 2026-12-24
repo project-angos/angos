@@ -2,6 +2,8 @@
 //! judged over an image when it lands and again by `reconcile scan` and
 //! `reconcile index`.
 
+use std::sync::Arc;
+
 use chrono::Utc;
 use tracing::warn;
 
@@ -33,8 +35,8 @@ impl ImagePolicy {
     pub fn applies(
         &self,
         image: &ManifestImage,
-        last_pushed: &[String],
-        last_pulled: &[String],
+        last_pushed: &Arc<[String]>,
+        last_pulled: &Arc<[String]>,
     ) -> bool {
         match self.rules.evaluate(image, last_pushed, last_pulled) {
             Ok(RuleOutcome::Matched(_)) => !self.applies_by_default,
@@ -58,14 +60,15 @@ impl ImagePolicy {
         if tags.is_empty() {
             return self.applies(
                 &ManifestImage::new(namespace, None, Some(now), None, now),
-                &[],
-                &[],
+                &Arc::default(),
+                &Arc::default(),
             );
         }
-        let ranking: Vec<String> = tags.iter().map(ToString::to_string).collect();
+        let ranking: Arc<[String]> = tags.iter().map(ToString::to_string).collect();
+        let unpulled = Arc::default();
         tags.iter().any(|tag| {
             let image = ManifestImage::new(namespace, Some(tag.to_string()), Some(now), None, now);
-            self.applies(&image, &ranking, &[])
+            self.applies(&image, &ranking, &unpulled)
         })
     }
 }
