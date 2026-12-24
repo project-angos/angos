@@ -90,7 +90,9 @@ impl ReplicationChecker {
 
         let local_set: HashSet<&str> = local_tags.iter().map(|(tag, _)| tag.as_ref()).collect();
         for tag in downstream_tags {
-            if local_set.contains(tag.as_ref()) {
+            // Replication writes the fallback tags on an OCI 1.0 downstream
+            // and maintains them when referrers are deleted.
+            if local_set.contains(tag.as_ref()) || tag.is_referrers_fallback() {
                 continue;
             }
             // A tag pushed locally after the walk is absent from it yet live,
@@ -666,13 +668,18 @@ mod tests {
         assert_eq!(attempted, ["stray1", "stray2", "v1", "v2"]);
     }
 
+    /// The referrers fallback tag replication wrote is downstream-only too, yet
+    /// it is spared.
     #[tokio::test]
     async fn enqueues_delete_for_downstream_only_tag() {
         let stack = fs_test_stack();
         let manifest = seed_tag(&stack, &namespace(), "v1").await;
         let server = MockServer::start().await;
         mount_head(&server, NAMESPACE, "v1", Some(&manifest)).await;
-        tag_list(NAMESPACE, &["v1", "stray"]).mount(&server).await;
+        let fallback = manifest.referrers_fallback_tag();
+        tag_list(NAMESPACE, &["v1", "stray", fallback.as_ref()])
+            .mount(&server)
+            .await;
 
         let actions = actions(&checker(&stack.metadata_store, &server, true), &namespace()).await;
         assert_eq!(actions.len(), 1);

@@ -1,4 +1,4 @@
-use crate::types::{Digest, Error};
+use crate::types::{Algorithm, Digest, Error};
 
 /// The ASCII-only OCI Distribution Spec tag grammar:
 /// `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}`.
@@ -24,6 +24,16 @@ impl Tag {
         } else {
             Err(Error::Reference(format!("Invalid tag: '{s}'")))
         }
+    }
+
+    /// Whether this tag has the shape of [`Digest::referrers_fallback_tag`].
+    #[must_use]
+    pub fn is_referrers_fallback(&self) -> bool {
+        self.0.split_once('-').is_some_and(|(algorithm, hash)| {
+            algorithm.parse::<Algorithm>().is_ok()
+                && hash.len() == 64
+                && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
     }
 }
 
@@ -87,6 +97,25 @@ mod tests {
             Tag::new(tag.as_ref()).is_ok(),
             "the truncated schema must stay inside the tag grammar"
         );
+    }
+
+    #[test]
+    fn only_the_referrers_tag_schema_is_a_fallback_tag() {
+        for algorithm in [Algorithm::Sha256, Algorithm::Sha512] {
+            let tag = Digest::from_bytes(algorithm, b"subject").referrers_fallback_tag();
+            assert!(tag.is_referrers_fallback(), "'{tag}' follows the schema");
+        }
+        let hash = Digest::sha256_of_bytes(b"subject").hash().to_owned();
+        for tag in [
+            "latest".to_owned(),
+            format!("sha256-{hash}.sig"),
+            format!("md5-{hash}"),
+            format!("sha256-{}", &hash[..63]),
+            format!("sha256-{}", hash.to_uppercase()),
+        ] {
+            let tag = Tag::new(&tag).unwrap();
+            assert!(!tag.is_referrers_fallback(), "'{tag}' is an ordinary tag");
+        }
     }
 
     /// Covers the serde half of `str_newtype!` for every newtype.

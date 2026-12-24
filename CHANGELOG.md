@@ -53,6 +53,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `angos scrub` moves a deleted tag's tombstone to the tag history once it is older than `gc_grace_secs`, so tag listings stop paging past deleted tags. After the move, a late replicated push authored before the delete recreates the tag.
 - `angos scrub` reads and retires up to 16 pull records of a tag or revision at a time when it compacts pull history.
 - A replicated delete that runs after a new push of its tag leaves the downstream tag in place.
+- `angos reconcile replication` with `prune = true` keeps the referrers fallback tags that replication writes on OCI 1.0 downstreams.
 - A Basic-auth login that succeeded in the last minute skips Argon2 verification, so a client sending credentials on every request no longer queues behind a flood of bad ones.
 - A cross-repository mount without `from` calls the authorization webhook at most once, for the first source the access policies allow, and falls back to a normal upload when the webhook denies it.
 - The scanner service kills a scanner that runs past the new `[scanner] timeout_secs` (540 by default) or whose request the registry dropped, and its error carries only the last 4 KiB of the scanner's stderr.
