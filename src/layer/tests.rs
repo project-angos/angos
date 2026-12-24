@@ -37,7 +37,8 @@ use crate::registry::keys::DigestExt;
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::repository::Config;
 use crate::registry::test_utils::{
-    FsTestStack, fs_test_stack, repository_with_replication, seed_manifest, single_repo_resolver,
+    FsTestStack, RegistryTestCase, for_each_backend, fs_test_stack, repository_with_replication,
+    seed_manifest, single_repo_resolver,
 };
 use crate::registry::{Error as RegistryError, Registry, RegistryConfig, Repository};
 use crate::test_fixtures::client::test_client_config;
@@ -625,6 +626,7 @@ async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
             namespace: namespace.clone(),
             digest: config,
             gzip: false,
+            if_none_match: Vec::new(),
         })
         .await
     else {
@@ -688,6 +690,7 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
             namespace: namespace.clone(),
             digest: digest.clone(),
             gzip: false,
+            if_none_match: Vec::new(),
         })
     };
 
@@ -699,11 +702,19 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
         .await
         .unwrap();
 
-    let response = entries(&namespace).await.unwrap().into_response().unwrap();
+    let response = entries(&namespace)
+        .await
+        .unwrap()
+        .into_response(registry.blob_stream_frame_size())
+        .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 1);
     indexer(&stack).index(&digest, false).await.unwrap();
-    let response = entries(&namespace).await.unwrap().into_response().unwrap();
+    let response = entries(&namespace)
+        .await
+        .unwrap()
+        .into_response(registry.blob_stream_frame_size())
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let listing: Value = serde_json::from_slice(&body).unwrap();
@@ -754,6 +765,65 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
     assert!(file("nope").await.is_err());
 }
 
+/// The entries endpoint serves the body indexing stored, reading no chunk,
+/// and answers a client holding its entity tag with 304.
+#[tokio::test]
+async fn the_listing_is_served_as_indexing_stored_it() {
+    for_each_backend(async |case: &dyn RegistryTestCase| {
+        let namespace = Namespace::new("test-repo").unwrap();
+        let layer = gzip(&layer_tar(16));
+        let digest = Digest::sha256_of_bytes(&layer);
+        let metadata_store = case.metadata_store();
+        case.blob_store()
+            .put_blob(&digest, layer.into())
+            .await
+            .unwrap();
+        metadata_store.grant(&namespace, &digest).await.unwrap();
+        IndexLayerJobHandler::new(case.blob_store(), metadata_store.clone(), LIMITS)
+            .index(&digest, false)
+            .await
+            .unwrap();
+        metadata_store
+            .object_store()
+            .delete(&digest.layer_entries_chunk_path(0))
+            .await
+            .unwrap();
+
+        let registry = case.registry();
+        let entries = |if_none_match: Vec<String>| {
+            registry.handle_list_layer_entries(LayerEntriesRequest {
+                namespace: namespace.clone(),
+                digest: digest.clone(),
+                gzip: true,
+                if_none_match,
+            })
+        };
+        let response = entries(Vec::new())
+            .await
+            .unwrap()
+            .into_response(registry.blob_stream_frame_size())
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        let etag = response.headers()["etag"].to_str().unwrap().to_string();
+        let zipped = response.into_body().collect().await.unwrap().to_bytes();
+        let mut json = Vec::new();
+        GzDecoder::new(&zipped[..]).read_to_end(&mut json).unwrap();
+        let served: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(served["entries"].as_array().map(Vec::len), Some(9));
+
+        let tag = etag.strip_prefix("W/").unwrap_or(&etag).to_string();
+        let response = entries(vec![tag])
+            .await
+            .unwrap()
+            .into_response(registry.blob_stream_frame_size())
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers()["etag"], etag.as_str());
+    })
+    .await;
+}
+
 /// A listing an older version wrote, its files without contents, is served as
 /// it is while a job walks the layer again and fills them in.
 #[tokio::test]
@@ -786,10 +856,11 @@ async fn an_older_listing_is_served_and_walked_again() {
             namespace,
             digest: digest.clone(),
             gzip: true,
+            if_none_match: Vec::new(),
         })
         .await
         .unwrap()
-        .into_response()
+        .into_response(registry.blob_stream_frame_size())
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-encoding"], "gzip");
@@ -1234,6 +1305,7 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
             namespace: namespace.clone(),
             digest: digest.clone(),
             gzip: false,
+            if_none_match: Vec::new(),
         })
     };
 
@@ -1243,7 +1315,11 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
             .is_err()
     );
 
-    let response = entries(&digest).await.unwrap().into_response().unwrap();
+    let response = entries(&digest)
+        .await
+        .unwrap()
+        .into_response(registry.blob_stream_frame_size())
+        .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(job_store.count_pending(Queue::Cache, 0).await.unwrap(), 1);
 
@@ -1252,7 +1328,11 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
         .grant(&namespace, &digest)
         .await
         .unwrap();
-    let response = entries(&digest).await.unwrap().into_response().unwrap();
+    let response = entries(&digest)
+        .await
+        .unwrap()
+        .into_response(registry.blob_stream_frame_size())
+        .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(job_store.count_pending(Queue::Cache, 0).await.unwrap(), 1);
     assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 0);

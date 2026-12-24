@@ -3,11 +3,12 @@
 //! a file holds once decoded. All read under the blob's ownership check, since
 //! a listing tells what the bytes hold.
 
-use std::io::{self, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::pin::Pin;
 
 use bytes::Bytes;
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::io::{AsyncRead, AsyncReadExt, empty};
@@ -31,18 +32,20 @@ use crate::registry::{Error, Registry};
 pub type LayerFileReader = Pin<Box<dyn AsyncRead + Send>>;
 
 impl Registry {
-    /// The listing, or 202 while the index job it enqueues runs; 422 for a
-    /// layer that job could not walk, and 404 for a layer the namespace does
-    /// not own, like the blob itself.
+    /// The listing, or 202 while the index job it enqueues runs; 304 when
+    /// `If-None-Match` names its entity tag, 422 for a layer that job could not
+    /// walk, and 404 for a layer the namespace does not own, like the blob
+    /// itself.
     #[instrument(skip(self))]
     pub async fn handle_list_layer_entries(
         &self,
         request: LayerEntriesRequest,
-    ) -> Result<LayerEntries, Error> {
+    ) -> Result<LayerEntries<LayerFileReader>, Error> {
         let LayerEntriesRequest {
             namespace,
             digest,
             gzip,
+            if_none_match,
         } = request;
         let upstream = self
             .resolver
@@ -88,23 +91,56 @@ impl Registry {
         if listing.is_outdated() {
             self.dispatch_index(&namespace, &digest).await;
         }
-        // Every chunk: the web UI merges whole layers.
-        let entries: Vec<LayerEntry> = stream::iter(0..listing.chunks.len())
-            .map(|chunk| self.metadata_store.read_entries(&digest, chunk))
-            .buffered(self.config.listing_read_concurrency.get())
-            .try_concat()
-            .await?;
-        let listing = LayerListing {
-            refreshing: listing.is_outdated(),
-            compressed: listing.compressed,
-            uncompressed_size: listing.uncompressed_size,
-            entries,
-        };
-        // Megabytes to serialize and compress: off the async threads.
-        let body = spawn_blocking(move || encode(&listing, gzip))
+        // A digest's listing changes only with the version that indexed it.
+        let tag = format!("\"{digest}-{}\"", listing.version);
+        let etag = format!("W/{tag}");
+        if if_none_match.iter().any(|seen| *seen == tag || seen == "*") {
+            return Ok(LayerEntries::NotModified { etag });
+        }
+        // Megabytes to serialize, compress or inflate: off the async threads.
+        let body = if listing.is_outdated() {
+            // Every chunk: the web UI merges whole layers.
+            let entries: Vec<LayerEntry> = stream::iter(0..listing.chunks.len())
+                .map(|chunk| self.metadata_store.read_entries(&digest, chunk))
+                .buffered(self.config.listing_read_concurrency.get())
+                .try_concat()
+                .await?;
+            let listing = LayerListing {
+                refreshing: true,
+                compressed: listing.compressed,
+                uncompressed_size: listing.uncompressed_size,
+                entries,
+            };
+            spawn_blocking(move || encode(&listing, gzip))
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))??
+        } else if gzip {
+            let (reader, size) = self.metadata_store.read_listing_body(&digest).await?;
+            return Ok(LayerEntries::Ready {
+                body: Box::pin(reader),
+                size,
+                gzip,
+                etag,
+            });
+        } else {
+            // Inflates the JSON whole in memory, for a client refusing gzip,
+            // which no browser is.
+            let (reader, _) = self.metadata_store.read_listing_body(&digest).await?;
+            spawn_blocking(move || {
+                let mut json = Vec::new();
+                GzDecoder::new(SyncIoBridge::new(reader))
+                    .read_to_end(&mut json)
+                    .map(|_| json)
+            })
             .await
-            .map_err(|e| Error::Internal(e.to_string()))??;
-        Ok(LayerEntries::Ready { body, gzip })
+            .map_err(|e| Error::Internal(e.to_string()))??
+        };
+        Ok(LayerEntries::Ready {
+            size: body.len() as u64,
+            body: Box::pin(Cursor::new(body)),
+            gzip,
+            etag,
+        })
     }
 
     /// One file's bytes out of the layer, decoded from the nearest checkpoint.
@@ -325,8 +361,8 @@ impl Registry {
     }
 }
 
-/// The listing as JSON, gzipped when `gzip`.
-fn encode(listing: &LayerListing, gzip: bool) -> Result<Vec<u8>, Error> {
+/// The listing as the entries endpoint serves it: JSON, gzipped when `gzip`.
+pub fn encode(listing: &LayerListing, gzip: bool) -> Result<Vec<u8>, Error> {
     let json = serde_json::to_vec(listing)?;
     if !gzip {
         return Ok(json);

@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Breaking:** the revision listing (`GET /v2/<ns>/_angos/revisions/list`) drops `tags` from each `parents` entry and lists each parent's tags once, in a top-level `parent_tags` map keyed by parent digest.
 - A manifest push with a duplicated key fails with `MANIFEST_INVALID`, since no later read of that body could parse it.
+- Opening a layer an older version indexed walks it again; `angos reconcile index --force` walks them all ahead of time.
 - The kustomize deployment raises its memory limit from 512Mi to 1Gi, above the 400 MiB that S3 upload buffers take at the default part size.
 - The Docker Compose and Kubernetes guides run Redis with a password.
 
@@ -53,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The revision listing names each parent once, however often an index lists the child, so an index with repeated children and many tags no longer makes it use gigabytes of memory.
 - A referrers page ends before the referrer whose annotations would carry it past `max_manifest_size`, so heavily annotated referrers no longer make one listing take hundreds of megabytes; the web UI's referrer lists use the same cut.
 - Layer indexing refuses a path or link name longer than 4096 bytes and records at most 100 secrets per file, so a crafted layer can no longer exhaust memory through its names or secret records.
+- The layer entries endpoint serves the gzipped listing the index job stored instead of rebuilding it on every request, and answers `304 Not Modified` to an `If-None-Match` naming its `ETag`.
 - CI tags and signs images only after the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
 
 ## 1.14.0

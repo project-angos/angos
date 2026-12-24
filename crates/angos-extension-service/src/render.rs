@@ -1,5 +1,5 @@
 use http::header::{
-    CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, VARY,
+    CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, VARY,
 };
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use tokio::io::AsyncRead;
@@ -46,24 +46,41 @@ impl FailedJobsBody {
     }
 }
 
-impl LayerEntries {
-    pub fn into_response(self) -> Rendered {
+impl<R: AsyncRead + Send + 'static> LayerEntries<R> {
+    pub fn into_response(self, frame_size: usize) -> Rendered {
         match self {
             LayerEntries::Indexing => Ok(build_response(
                 StatusCode::ACCEPTED,
                 HeaderMap::new(),
                 ResponseBody::Empty,
             )?),
-            LayerEntries::Ready { body, gzip } => {
+            LayerEntries::NotModified { etag } => {
+                let mut headers = HeaderMap::new();
+                headers.insert(VARY, HeaderValue::from_static("accept-encoding"));
+                headers.insert(ETAG, HeaderValue::try_from(etag)?);
+                Ok(build_response(
+                    StatusCode::NOT_MODIFIED,
+                    headers,
+                    ResponseBody::Empty,
+                )?)
+            }
+            LayerEntries::Ready {
+                body,
+                size,
+                gzip,
+                etag,
+            } => {
                 let mut headers = json_headers();
                 headers.insert(VARY, HeaderValue::from_static("accept-encoding"));
+                headers.insert(ETAG, HeaderValue::try_from(etag)?);
+                headers.insert(CONTENT_LENGTH, size.into());
                 if gzip {
                     headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
                 }
                 Ok(build_response(
                     StatusCode::OK,
                     headers,
-                    ResponseBody::fixed(body),
+                    ResponseBody::streaming(body, frame_size),
                 )?)
             }
         }

@@ -324,17 +324,24 @@ pub struct LayerEntriesRequest {
     pub digest: Digest,
     /// Whether the client takes a gzipped listing.
     pub gzip: bool,
+    /// The entity tags of the client's `If-None-Match`, weak ones without
+    /// their `W/`.
+    pub if_none_match: Vec<String>,
 }
 
-/// The listing of a layer, or a signal that it is still being indexed. The two
-/// arms are exclusive: an indexing layer has no listing yet, and a ready one is
-/// never also indexing.
-pub enum LayerEntries {
+/// The listing of a layer, or a signal that it is still being indexed.
+pub enum LayerEntries<R> {
     Indexing,
-    /// The [`LayerListing`] as JSON, gzipped when `gzip` is set.
+    /// The client's `If-None-Match` names the listing's `etag`.
+    NotModified {
+        etag: String,
+    },
+    /// The [`LayerListing`] as `size` bytes of JSON, gzipped when `gzip` is set.
     Ready {
-        body: Vec<u8>,
+        body: R,
+        size: u64,
         gzip: bool,
+        etag: String,
     },
 }
 

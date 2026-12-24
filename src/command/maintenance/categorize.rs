@@ -213,7 +213,7 @@ fn categorize_layer(rest: &str) -> KeyCategory {
         })
     };
     match *tail {
-        ["listing"] => KeyCategory::LayerListing,
+        ["listing" | "listing.json.gz"] => KeyCategory::LayerListing,
         [name] if chunk(name) => KeyCategory::LayerListing,
         _ => KeyCategory::Unknown,
     }
@@ -786,6 +786,7 @@ mod tests {
         let digest = Digest::sha256_of_bytes(b"layer");
         for key in [
             digest.layer_listing_path(),
+            digest.layer_listing_body_path(),
             digest.layer_entries_chunk_path(0),
             digest.layer_checkpoints_path(0),
             digest.layer_checkpoints_path(12),

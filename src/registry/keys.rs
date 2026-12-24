@@ -191,6 +191,9 @@ pub trait DigestExt {
     /// The layer's listing, whose presence marks the layer indexed.
     fn layer_listing_path(&self) -> String;
 
+    /// The entries endpoint's gzipped JSON, encoded once at index time.
+    fn layer_listing_body_path(&self) -> String;
+
     /// One chunk of the layer's entries, sorted by path and numbered in order.
     fn layer_entries_chunk_path(&self, chunk: usize) -> String;
 
@@ -241,6 +244,10 @@ impl DigestExt for Digest {
 
     fn layer_listing_path(&self) -> String {
         format!("{}/listing", self.layer_dir())
+    }
+
+    fn layer_listing_body_path(&self) -> String {
+        format!("{}/listing.json.gz", self.layer_dir())
     }
 
     fn layer_entries_chunk_path(&self, chunk: usize) -> String {

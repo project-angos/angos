@@ -497,7 +497,9 @@ namespace, a layer the upstream has and the cache does not is fetched first, beh
 same `202`. A listing an older version wrote, its `content` missing or judged by older
 rules, is served as it is, with `refreshing` set, while an index job walks the layer again;
 ask again until it is not. A layer the namespace does not own is `404`, like the blob
-itself. The listing is gzipped for a client whose `Accept-Encoding` takes it.
+itself. The listing is gzipped for a client whose `Accept-Encoding` takes it. It carries a weak
+`ETag` that changes when a newer version indexes the layer again, and a request whose
+`If-None-Match` names it gets `304 Not Modified` with no body.
 
 **Response:**
 ```json

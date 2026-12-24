@@ -64,7 +64,7 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 /// What indexing records; bump it when that changes, so older listings are
 /// walked again.
-const LISTING_VERSION: u32 = 4;
+const LISTING_VERSION: u32 = 5;
 /// A file's first bytes, where a NUL makes it binary, as the web UI judges.
 const SNIFF_LEN: usize = 8192;
 /// What is scanned of a line for secrets; the rest of a longer one is not.
