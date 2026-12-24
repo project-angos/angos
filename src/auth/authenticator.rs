@@ -22,6 +22,7 @@ use angos_cache::memory::Backend as MemoryCacheBackend;
 use angos_mtls_client::build_client;
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     #[serde(default)]
     pub identity: HashMap<String, basic_auth::Config>,

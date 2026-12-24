@@ -50,6 +50,16 @@ A syntax error names the source it came from. An error found after merging
 names the offending key path and the sources Angos merged, because a merged
 document has no single source line to quote.
 
+Angos refuses a key it does not know at the top level, among the keys of
+`[global]` and `[repository.<name>]`, in `[auth.*]`, `[event_webhook.<name>]`
+and `[global.scan]`, and in every `access_policy`, `scan` and `index` table.
+There a misspelled key fails the load and `angos validate` with an error naming
+it, since ignoring it could drop a control: a misspelled `rules` under an
+`access_policy` whose `default` is `"allow"` would admit every request. Other
+sections ignore unknown keys, so `[metadata_store]` keeps accepting the
+[retired keys](#unknown-keys). The registry skips `[scanner]`, which
+`angos scanner` reads, so both can share one file.
+
 ### Kubernetes Sources
 
 Angos reads ConfigMaps and Secrets through the Kubernetes API, from one
@@ -409,9 +419,9 @@ Optional. Defaults to the blob store's backend and settings.
 
 ### Unknown Keys
 
-Unknown keys under any section are ignored, so configs carrying knobs of
-removed subsystems (`lock_strategy`, `conditional_operations`,
-`access_time_debounce_secs`, `link_cache_ttl`, `cache_ttl`) keep loading. Remove them at
+`[metadata_store]` ignores unknown keys, so configs carrying knobs of removed
+subsystems (`lock_strategy`, `conditional_operations`,
+`access_time_debounce_secs`, `link_cache_ttl`) keep loading. Remove them at
 your convenience.
 
 ### Filesystem (`metadata_store.fs`)
@@ -433,8 +443,8 @@ and presign options have no effect there.
 
 There is no lock backend: reads and writes are lock-free, blob reclamation is
 fenced by the `v2/gc/` marker protocol, and the durable job queue serialises
-workers with atomically created claim keys. `lock_strategy` tables are
-ignored like any unknown key (see [Unknown Keys](#unknown-keys)).
+workers with atomically created claim keys. `[metadata_store]` ignores
+its retired `lock_strategy` tables (see [Unknown Keys](#unknown-keys)).
 
 ---
 

@@ -1059,3 +1059,30 @@ answers a `5xx` or `429`; a `404`, `401` or `403` still answers `404`. See
 
 **Who is affected:** scripts and alerts that read a pull-through `404` as an
 upstream outage, or treat a `5xx` from Angos as its own failure.
+
+---
+
+## 1.14.0 → 1.14.1
+
+### Unknown Configuration Keys Are Refused (Breaking Change)
+
+A key Angos does not know fails the load at the top level, among the keys of
+`[global]` and `[repository.<name>]`, in `[auth.*]`, `[event_webhook.<name>]`
+and `[global.scan]`, and in every `access_policy`, `scan` and `index` table.
+Earlier releases ignored it, so a misspelled key dropped the setting it named
+while `angos validate` reported the file valid: a misspelled `rules` under an
+`access_policy` with `default = "allow"` admitted every request. See
+[Configuration Sources](../reference/configuration.md#configuration-sources).
+
+**Who is affected:** configurations carrying a misspelled key, or a retired one
+such as `[global] enable_redirect` or `atime_audit_window_secs`,
+`access_policy.default_allow`, `[auth.oidc.<name>] provider` or
+`[auth.webhook.<name>] cache_ttl`, in those sections. The registry refuses to
+start on one, and a reload carrying one keeps the previous configuration.
+
+#### Migration
+
+Before rolling out, run the new release's `angos validate` against your
+configuration; it names the first unknown key it meets. Correct or remove each
+one. `[metadata_store]` keeps accepting its retired keys, and the registry skips
+a `[scanner]` section.

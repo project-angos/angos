@@ -17,6 +17,7 @@ pub enum DeliveryPolicy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventWebhookConfig {
     pub url: Url,
     pub policy: DeliveryPolicy,

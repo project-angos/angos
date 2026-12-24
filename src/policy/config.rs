@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::policy::CelRule;
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyConfig<A> {
     /// What a request or image no rule matches gets. Absent, each policy
     /// falls back to its own: deny for access, skip for scan and index.

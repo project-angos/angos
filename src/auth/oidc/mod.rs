@@ -23,6 +23,7 @@ use angos_cache::Cache;
 /// An OIDC provider: the issuer to trust, and how tokens it signed are validated.
 /// Vendors differ only by issuer, JWKS location and required claims.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub issuer: String,
     /// CA bundle trusted, and client identity presented, on the discovery and

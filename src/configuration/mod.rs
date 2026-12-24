@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use angos_cache::Config as CacheConfig;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use toml::Spanned;
 use toml::de::{DeTable, Deserializer as TomlDeserializer};
 
@@ -46,6 +46,7 @@ use crate::registry::repository;
 /// Cross-section validation runs in [`Configuration::from_table`], the one
 /// place a file is deserialized, so a loaded `Configuration` is a validated one.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Configuration {
     pub server: ServerConfig,
     #[serde(default)]
@@ -67,6 +68,9 @@ pub struct Configuration {
     pub event_webhook: HashMap<String, EventWebhookConfig>,
     #[serde(default)]
     pub observability: Option<ObservabilityConfig>,
+    /// `angos scanner`'s section, which the registry skips so both can read one file.
+    #[serde(default, rename = "scanner")]
+    _scanner: IgnoredAny,
 }
 
 impl Configuration {

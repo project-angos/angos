@@ -15,6 +15,7 @@ use crate::registry::pagination::{LISTING_READ_CONCURRENCY, NAMESPACE_WALK_CONCU
 use crate::scan::ScanConfig;
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GlobalConfig {
     #[serde(default = "default_max_concurrent_requests")]
     pub max_concurrent_requests: NonZeroUsize,

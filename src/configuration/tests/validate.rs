@@ -299,3 +299,45 @@ fn policy_rules_reading_pull_times_require_update_pull_time() {
         "{msg}"
     );
 }
+
+/// Serde leaves refusing unknown keys beside `flatten` unsupported, so every
+/// section that flattens another is checked, plus the policy typo that would
+/// leave an `allow` default with no rules.
+#[test]
+fn a_misspelled_key_is_refused_in_every_section() {
+    for (section, typo) in [
+        ("", "enable_blob_redirct = false"),
+        ("[global.access_policy]\ndefault = \"allow\"", "rule = []"),
+        (
+            "[global.scan]\nurl = \"http://scanner:8766\"\ntoken = \"t\"",
+            "timeout_sec = 60",
+        ),
+        (
+            "[auth.webhook.hook]\nurl = \"http://hook\"\ntimeout_ms = 500\nbearer_token = \"t\"",
+            "cache_ttl = 60",
+        ),
+        (
+            "[auth.oidc.ci]\nissuer = \"https://issuer\"",
+            "required_audiences = \"angos\"",
+        ),
+        (
+            "[event_webhook.hook]\nurl = \"http://hook\"\npolicy = \"optional\"\nevents = [\"manifest.push\"]",
+            "tokn = \"t\"",
+        ),
+    ] {
+        let valid = config_toml(section);
+        if let Err(e) = parse_config(&valid) {
+            panic!("{section:?} must load: {e}");
+        }
+        assert!(
+            parse_config(&format!("{valid}\n{typo}")).is_err(),
+            "{typo} under {section:?} must be refused"
+        );
+    }
+}
+
+/// `angos scanner` can share the registry's file, so its section loads.
+#[test]
+fn a_scanner_section_is_accepted() {
+    parse_config(&config_toml("[scanner]\nport = 8766")).expect("a [scanner] section must load");
+}

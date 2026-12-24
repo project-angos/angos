@@ -48,6 +48,7 @@ const ALGORITHM: Algorithm = Algorithm::HS256;
 const TOKEN_TYPE: &str = "angos+jwt";
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub secret_key: Secret<Base64String>,
     /// Absolute URL clients fetch tokens from. Derived from the request's `Host`

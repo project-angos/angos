@@ -140,6 +140,7 @@ impl Upstream {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// The registry namespace this repository mirrors, as a client spells it in
     /// the `?ns=` proxy parameter (`docker.io`). A pull naming it is served from

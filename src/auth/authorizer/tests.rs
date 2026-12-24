@@ -30,7 +30,6 @@ fn empty_repository_webhook_reference_builds_without_a_webhook() {
     let config = load_config(
         r#"
             [repository.myrepo]
-            namespace_pattern = "^myrepo/.*"
             authorization_webhook = ""
         "#,
     );
@@ -436,7 +435,6 @@ async fn webhook_unreachable_fails_closed() {
             default = "allow"
 
             [repository.myrepo]
-            namespace_pattern = "^myrepo/.*"
             authorization_webhook = "gatekeeper"
 
             [auth.webhook.gatekeeper]

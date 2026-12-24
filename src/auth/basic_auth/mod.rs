@@ -46,6 +46,7 @@ impl<'de> Deserialize<'de> for PasswordHash {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub username: String,
     pub password: PasswordHash,

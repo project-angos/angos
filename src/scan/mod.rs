@@ -39,6 +39,7 @@ fn default_timeout_secs() -> u64 {
 /// repository's pushes are sent to, and the scan policy every repository
 /// without a `scan` table of its own follows.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScanConfig {
     /// Base URL of the scanner service; the handler posts to its `/scan`.
     pub url: String,

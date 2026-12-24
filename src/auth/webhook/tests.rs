@@ -22,16 +22,14 @@ use crate::test_fixtures::requests::parts_with_uri;
 use angos_mtls_client::{ClientTls, build_client};
 use angos_secret::Secret;
 
-/// `cache_ttl` configured a decision cache that is gone; a configuration
-/// carrying it must keep loading, like every other key of a removed subsystem.
+/// Either scheme's key sits beside the webhook's own, flattened into it.
 #[test]
-fn config_parses_auth_and_ignores_cache_ttl() {
+fn config_parses_either_auth_scheme() {
     let config: Config = toml::from_str(
         r#"
         url = "https://example.com"
         timeout_ms = 1000
         basic_auth = { username = "user", password = "pass" }
-        cache_ttl = 60
     "#,
     )
     .unwrap();
