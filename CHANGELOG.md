@@ -59,7 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The layer entries endpoint serves the gzipped listing the index job stored instead of rebuilding it on every request, and answers `304 Not Modified` to an `If-None-Match` naming its `ETag`.
 - A client that stops reading a file of a gzipped layer no longer holds a blocking thread for up to an hour: at most 64 such decodes run at once, and a decode gives up after 30 seconds without a read.
 - The layer file and details endpoints answer `422 Unprocessable Entity` for a read starting more than 64 MiB of output past the nearest checkpoint, instead of inflating a crafted layer's single huge deflate block on every request.
-- CI tags and signs images only after the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
+- CI runs `cargo audit` on every build. It tags and signs images and publishes a release only after the audit and the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
 
 ## 1.14.0
 

@@ -23,6 +23,14 @@ jobs:
       run: cargo fmt -- --check
     - name: Check clippy
       run: cargo clippy --workspace --all-targets -- -D warnings
+  rust-audit:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Check advisories
+      run: |
+        cargo install cargo-audit --locked --version 0.23.0
+        cargo audit
   ui-test:
     runs-on: ubuntu-latest
     steps:
@@ -797,6 +805,7 @@ jobs:
     needs:
       - build-container
       - rust-checks
+      - rust-audit
       - rust-test
       - ui-test
       - conformance
@@ -877,6 +886,7 @@ jobs:
       - merge
       - build-binary
       - rust-checks
+      - rust-audit
       - rust-test
       - conformance
       - kubernetes-e2e
