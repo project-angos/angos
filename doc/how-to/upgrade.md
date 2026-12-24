@@ -561,9 +561,10 @@ inline, one entry per stamped pull.
 ### A New Transient Response
 
 A write racing an active reclamation answers `503 RECLAMATION_IN_PROGRESS`
-with `Retry-After`, where previous versions blocked on a lock. Clients that
-honour `Retry-After` (docker, containerd, oras) retry without intervention;
-custom clients should treat it as retryable rather than fatal.
+with `Retry-After`, where previous versions blocked on a lock. oras and crane
+back off and retry. docker and containerd retry once without waiting, and
+podman does not retry, so a push that fails this way needs running again.
+Custom clients should treat it as retryable rather than fatal.
 
 ### Backend Requirements
 

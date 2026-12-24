@@ -494,9 +494,11 @@ expires it a few seconds afterwards rather than removing it, so a writer whose
 reference landed after the run's last liveness listing still finds it. A
 writer that has just written its reference keys lists `v2/gc/` once and reads
 only the markers whose key covers one of its digests: an unexpired one means
-back off briefly, and the writer reaps an expired one where it finds it. Prune
-deletes an orphan revision under the same kind of marker, so a push naming the
-revision after the delete's liveness check backs off instead. Scrub and prune
+back off, and the writer reaps an expired one where it finds it. A manifest
+push waits for the marker to expire and writes its reference keys again, since
+the run may have swept them. Prune deletes an orphan revision under the same
+kind of marker, so a push naming the revision after the delete's liveness check
+waits instead. Scrub and prune
 reap every other expired marker at the end of their runs. A push then re-checks
 that the blobs it references still have their
 bytes, so a reclaim that missed its keys is caught however long they took to

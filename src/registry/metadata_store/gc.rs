@@ -5,10 +5,11 @@
 //! body both name its digest range, re-reads that marker before the
 //! irreversible delete, and expires it afterwards; a writer that has just
 //! written reference keys lists `v2/gc/` once and backs off on an unexpired
-//! run covering one of its digests. Either the writer's reference completed
-//! before the collector's liveness listing (the key is younger than the grace
-//! period, so the blob reads live), or it completed after, in which case the
-//! marker was still visible to the writer's check.
+//! run covering one of its digests, writing its keys again if it waited the run
+//! out. Either the writer's reference completed before the collector's liveness
+//! listing (the key is younger than the grace period, so the blob reads live),
+//! or it completed after, in which case the marker was still visible to the
+//! writer's check.
 //!
 //! That last part is why a finished run expires its marker instead of removing
 //! it: a writer whose reference landed after the run's last liveness listing
@@ -16,7 +17,7 @@
 //! also stops a crashed collector from wedging writers, since a live one
 //! fences itself by refreshing before each delete.
 
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
@@ -71,6 +72,23 @@ impl MetadataStore {
             sleep(WRITER_BACKOFF.delay(attempt)).await;
         }
         Ok(false)
+    }
+
+    /// Wait for the runs covering `digests` to expire, for as long as a
+    /// released marker lingers and then one [`Self::gc_clear`] more. A run may
+    /// have swept keys written before the wait, so the caller writes them again.
+    pub async fn gc_wait_out(&self, digests: &[&Digest]) -> Result<bool, Error> {
+        let linger = u64::try_from(self.settings.release_linger_ms).unwrap_or(0);
+        let deadline = Instant::now() + StdDuration::from_millis(linger);
+        let mut attempt = 0;
+        while Instant::now() < deadline {
+            sleep(WRITER_BACKOFF.delay(attempt)).await;
+            if !self.gc_blocked(digests).await? {
+                return Ok(true);
+            }
+            attempt += 1;
+        }
+        self.gc_clear(digests).await
     }
 
     /// Whether an unexpired collector run covers any of `digests`, reaping the
@@ -195,7 +213,7 @@ impl MetadataStore {
     }
 
     /// Expire the claim rather than remove it (see the module docs). The
-    /// linger must outlast one listing plus a writer's backoff budget.
+    /// linger must outlast one listing plus the [`Self::gc_clear`] budget.
     async fn gc_release(&self, claim: GcClaim) -> Result<(), Error> {
         let body = self.gc_run_body(
             &claim,
@@ -241,6 +259,7 @@ mod tests {
 
     use bytes::Bytes;
     use chrono::{TimeDelta, Utc};
+    use tokio::join;
     use tokio::time::sleep;
     use uuid::Uuid;
 
@@ -626,6 +645,40 @@ mod tests {
         )
         .await
         .expect("a retry past the released run's linger must succeed");
+    }
+
+    /// Pushing an image again right after a run deleted it waits out the marker,
+    /// which blocks for longer than one backoff, and writes back the keys the
+    /// run swept.
+    #[tokio::test]
+    async fn a_pin_outlasts_a_released_run_and_rewrites_its_keys() {
+        let case = FSRegistryTestCase::new();
+        let store = MetadataStore::new(
+            case.metadata_store().object_store().clone(),
+            Settings::default(),
+        );
+        let namespace = Namespace::new("gc-repush").unwrap();
+        let digest = Digest::sha256_of_bytes(b"gc-repushed-manifest");
+        let link = LinkKind::Digest(digest.clone());
+        let pins = [(digest.clone(), link.clone())];
+
+        let claim = store.gc_claim(&digest, &digest).await.unwrap();
+        let (pinned, ()) = join!(store.pin_references(&namespace, &pins), async {
+            while store.read_blob_index(&digest).await.is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+            store.delete_blob_references(&digest).await.unwrap();
+            store.gc_release(claim).await.unwrap();
+        });
+
+        pinned.expect("a push must outlast a finished run's marker");
+        let index = store.read_blob_index(&digest).await.unwrap();
+        assert!(
+            index
+                .get(&namespace)
+                .is_some_and(|links| links.contains(&link)),
+            "the keys the run swept must be written again"
+        );
     }
 
     /// The marker's TTL is clamped, so a grace period no chrono duration can hold

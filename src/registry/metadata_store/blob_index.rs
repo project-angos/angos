@@ -54,7 +54,8 @@ impl MetadataStore {
     /// reachable, so a crash leaves only an over-approximated reference; the
     /// clearance vouches for one grace period counted from the first key, and
     /// a caller slower than that cannot be vouched for at all, so it fails
-    /// closed and the client retries.
+    /// closed and the client retries. A covering run may sweep the keys just
+    /// written, so they are written again once it has expired.
     pub async fn pin_references(
         &self,
         namespace: &Namespace,
@@ -63,6 +64,26 @@ impl MetadataStore {
         if pins.is_empty() {
             return Ok(());
         }
+        let digests: Vec<&Digest> = pins.iter().map(|(digest, _)| digest).collect();
+        if self.try_pin_references(namespace, pins, &digests).await?
+            || (self.gc_wait_out(&digests).await?
+                && self.try_pin_references(namespace, pins, &digests).await?)
+        {
+            return Ok(());
+        }
+        Err(Error::ReclamationInProgress(
+            "blob reclamation in progress for a referenced blob; retry".to_string(),
+        ))
+    }
+
+    /// One wave of [`Self::pin_references`]. `false` means an unexpired
+    /// collector run covers one of `digests`, so the keys cannot be relied on.
+    async fn try_pin_references(
+        &self,
+        namespace: &Namespace,
+        pins: &[(Digest, LinkKind)],
+        digests: &[&Digest],
+    ) -> Result<bool, Error> {
         let started_at = Instant::now();
         stream::iter(pins.iter().map(Ok))
             .try_for_each_concurrent(
@@ -71,18 +92,15 @@ impl MetadataStore {
             )
             .await?;
 
-        let digests: Vec<&Digest> = pins.iter().map(|(digest, _)| digest).collect();
-        if !self.gc_clear(&digests).await? {
-            return Err(Error::ReclamationInProgress(
-                "blob reclamation in progress for a referenced blob; retry".to_string(),
-            ));
+        if self.gc_blocked(digests).await? {
+            return Ok(false);
         }
         if started_at.elapsed().as_secs() > self.settings.gc_grace_secs {
             return Err(Error::ReclamationInProgress(
                 "reference wave outlasted the reclamation grace period; retry".to_string(),
             ));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Record that `namespace` references `digest` through `link`. Idempotent:
