@@ -183,7 +183,7 @@ change what is trusted; a section's `server_ca_bundle` adds CAs for that client 
 |-----------------------------------|--------------|----------|----------------------------------------------------|
 | `bind_address`                    | string       | required | Address to bind (e.g., `"0.0.0.0"`, `"127.0.0.1"`) |
 | `port`                            | u16          | `8000`   | Port number                                        |
-| `query_timeout`                   | non-zero u64 | `3600`   | Query timeout in seconds                           |
+| `query_timeout`                   | non-zero u64 | `3600`   | Seconds a request may run before the grace period  |
 | `query_timeout_grace_period`      | non-zero u64 | `60`     | Grace period for queries in seconds                |
 | `handshake_timeout`               | non-zero u64 | `10`     | Seconds a client may take to finish its handshake  |
 

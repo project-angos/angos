@@ -59,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The web UI no longer restarts sign-in while it exchanges the provider's code or after a refused sign-in, and a 401 that arrives before its configuration loads starts sign-in.
 - "Load more" no longer shows a repository, namespace or upload twice when the listing changed between pages or a page loads twice.
 - Synchronous event webhooks receive each event at the same time, and an operation stops delivering its events at the first one a required webhook fails.
+- `query_timeout` counts from the start of each request instead of the connection, so it no longer cuts a long transfer on an old keep-alive connection.
 
 ### Security
 

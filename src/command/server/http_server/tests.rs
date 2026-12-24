@@ -1,13 +1,24 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use http_body_util::BodyExt;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper::client::conn::http1;
 use hyper::header::{
     ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE,
 };
 use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use tokio::io::duplex;
+use tokio::spawn;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 use tracing::info_span;
 use tracing::subscriber::with_default;
 use tracing_opentelemetry::layer as otel_layer;
@@ -16,7 +27,6 @@ use tracing_subscriber::registry::Registry as TracingRegistry;
 
 use angos_transport::ResponseBody;
 
-use crate::command::server::ServerContext;
 use crate::command::server::error::Error;
 use crate::command::server::handlers::{handle_get_token, handle_healthz, handle_metrics};
 use crate::command::server::http_server::connection::{current_trace_id, method_label};
@@ -24,8 +34,12 @@ use crate::command::server::http_server::dispatch::{
     authenticate_and_authorize, handle_unknown_route,
 };
 use crate::command::server::http_server::error_response::error_to_response;
-use crate::command::server::server_context::tests::create_test_server_context_from_config;
-use crate::identity::{Action, ClientIdentity};
+use crate::command::server::listeners::RequestTimeouts;
+use crate::command::server::server_context::tests::{
+    create_test_server_context, create_test_server_context_from_config,
+};
+use crate::command::server::{ServerContext, serve_request};
+use crate::identity::{Action, ClientIdentity, RequestScheme};
 use crate::metrics_provider;
 use crate::test_fixtures::configuration::load_config;
 
@@ -53,6 +67,46 @@ fn only_our_own_denial_carries_the_bearer_challenge() {
         Some(challenge.clone()),
     );
     assert_eq!(ours.headers().get(WWW_AUTHENTICATE), Some(&challenge));
+}
+
+/// The query timeout counts from each request's start, so a keep-alive
+/// connection older than it still serves the request it is given.
+#[tokio::test]
+async fn the_query_timeout_restarts_with_each_request() {
+    let (client, server) = duplex(64 * 1024);
+    let timeouts = RequestTimeouts {
+        handshake: Duration::from_secs(1),
+        query: Duration::from_secs(1),
+        grace: Duration::from_secs(1),
+    };
+    spawn(serve_request(
+        TokioIo::new(server),
+        Arc::new(ArcSwap::from_pointee(create_test_server_context().await)),
+        None,
+        Arc::new(timeouts),
+        "127.0.0.1:1".parse().unwrap(),
+        RequestScheme::Http,
+        CancellationToken::new(),
+    ));
+    let (mut sender, connection) = http1::handshake(TokioIo::new(client)).await.unwrap();
+    spawn(connection);
+
+    // The third request comes 1.2 s after the connection opened, 0.6 s after
+    // the second.
+    for request in 0..3 {
+        if request > 0 {
+            sleep(Duration::from_millis(600)).await;
+        }
+        let response = sender
+            .send_request(
+                Request::get("/healthz")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("request {request} must be served: {error}"));
+        response.into_body().collect().await.unwrap();
+    }
 }
 
 #[tokio::test]
