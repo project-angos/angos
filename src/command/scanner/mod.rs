@@ -31,9 +31,9 @@ use tokio::sync::{RwLock, Semaphore};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
-use angos_mtls_client::BasicAuth;
 use angos_secret::Secret;
 
+use crate::command::scanner::tool::PullCredentials;
 use crate::configuration::ObservabilityConfig;
 use crate::scan::{SARIF_MEDIA_TYPE, ScanImagePayload};
 
@@ -84,7 +84,7 @@ struct Service {
     token: Secret<String>,
     registry_authority: String,
     plain_http: bool,
-    credentials: Option<BasicAuth>,
+    credentials: Option<PullCredentials>,
     scans: Arc<Semaphore>,
     /// Held shared by a scan and exclusively while the database is replaced.
     database: RwLock<()>,
@@ -109,12 +109,17 @@ pub async fn run(options: &Options, config: Option<ScannerConfig>) -> Result<(),
     } else {
         config.max_concurrent_scans.get()
     };
+    let credentials = config
+        .registry
+        .basic_auth
+        .map(|auth| options.scanner.credentials(&authority, auth))
+        .transpose()?;
     let service = Arc::new(Service {
         scanner: options.scanner,
         token: config.token,
         registry_authority: authority,
         plain_http: config.registry.url.starts_with("http://"),
-        credentials: config.registry.basic_auth,
+        credentials,
         scans: Arc::new(Semaphore::new(permits)),
         database: RwLock::new(()),
     });

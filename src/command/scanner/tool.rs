@@ -1,11 +1,25 @@
+use std::fs;
 use std::process::Output;
 use std::str::FromStr;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use serde_json::json;
+use tempfile::{Builder, TempDir};
 use tokio::process::Command;
 
 use angos_mtls_client::BasicAuth;
 
 use super::Error;
+
+/// The registry credentials a scanner pulls with, in the form it reads them.
+pub enum PullCredentials {
+    /// Grype's own variables, which it scopes to the registry authority.
+    Grype(BasicAuth),
+    /// A Docker configuration naming the registry alone: Trivy's variables
+    /// would reach every registry it contacts, its database's included.
+    DockerConfig(TempDir),
+}
 
 /// A supported vulnerability scanner. Each variant knows how to produce a SARIF
 /// report on stdout for an image reference and how to pass registry
@@ -41,14 +55,28 @@ impl Scanner {
         }
     }
 
+    /// `auth` for `authority` as this scanner reads it.
+    pub fn credentials(self, authority: &str, auth: BasicAuth) -> Result<PullCredentials, Error> {
+        match self {
+            Scanner::Grype => Ok(PullCredentials::Grype(auth)),
+            Scanner::Trivy => {
+                let pair = format!("{}:{}", auth.username, auth.password.expose());
+                let config =
+                    json!({ "auths": { authority: { "auth": BASE64_STANDARD.encode(pair) } } });
+                let directory = Builder::new().prefix("angos-scanner-").tempdir()?;
+                fs::write(directory.path().join("config.json"), config.to_string())?;
+                Ok(PullCredentials::DockerConfig(directory))
+            }
+        }
+    }
+
     /// Scans `image_ref` (a `host/namespace@digest` string) and returns the
-    /// SARIF report bytes. `credentials` is the registry basic-auth pair the
-    /// scanner pulls with; `plain_http` reaches a registry served over HTTP.
+    /// SARIF report bytes. `plain_http` reaches a registry served over HTTP.
     pub async fn scan(
         self,
         image_ref: &str,
         plain_http: bool,
-        credentials: Option<&BasicAuth>,
+        credentials: Option<&PullCredentials>,
     ) -> Result<Vec<u8>, Error> {
         let mut command = Command::new(self.as_str());
         self.arguments(&mut command, image_ref);
@@ -111,7 +139,7 @@ impl Scanner {
         command: &mut Command,
         image_ref: &str,
         plain_http: bool,
-        credentials: Option<&BasicAuth>,
+        credentials: Option<&PullCredentials>,
     ) {
         let authority = image_ref.split('/').next().unwrap_or(image_ref);
         match self {
@@ -120,7 +148,7 @@ impl Scanner {
                 if plain_http {
                     command.env("GRYPE_REGISTRY_INSECURE_USE_HTTP", "true");
                 }
-                if let Some(auth) = credentials {
+                if let Some(PullCredentials::Grype(auth)) = credentials {
                     command.env("GRYPE_REGISTRY_AUTH_AUTHORITY", authority);
                     command.env("GRYPE_REGISTRY_AUTH_USERNAME", &auth.username);
                     command.env("GRYPE_REGISTRY_AUTH_PASSWORD", auth.password.expose());
@@ -130,9 +158,8 @@ impl Scanner {
                 if plain_http {
                     command.env("TRIVY_INSECURE", "true");
                 }
-                if let Some(auth) = credentials {
-                    command.env("TRIVY_USERNAME", &auth.username);
-                    command.env("TRIVY_PASSWORD", auth.password.expose());
+                if let Some(PullCredentials::DockerConfig(directory)) = credentials {
+                    command.env("DOCKER_CONFIG", directory.path());
                 }
             }
         }
@@ -156,13 +183,16 @@ impl FromStr for Scanner {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::fs;
+    use std::path::Path;
 
+    use serde_json::{Value, json};
     use tokio::process::Command;
 
     use angos_mtls_client::BasicAuth;
     use angos_secret::Secret;
 
-    use super::Scanner;
+    use super::{PullCredentials, Scanner};
 
     fn argv(command: &Command) -> Vec<String> {
         command
@@ -200,10 +230,10 @@ mod tests {
             &mut command,
             image,
             true,
-            Some(&BasicAuth {
+            Some(&PullCredentials::Grype(BasicAuth {
                 username: "scanner".to_string(),
                 password: Secret::new("pw".to_string()),
-            }),
+            })),
         );
         assert_eq!(
             argv(&command),
@@ -250,7 +280,36 @@ mod tests {
                 image
             ]
         );
-        assert!(env(&command, "TRIVY_USERNAME").is_none());
+        assert!(env(&command, "DOCKER_CONFIG").is_none());
         assert!(env(&command, "TRIVY_INSECURE").is_none());
+    }
+
+    /// Trivy's credential variables would reach every registry it contacts,
+    /// its database's included, so it reads a Docker configuration instead.
+    #[test]
+    fn trivy_pulls_with_a_docker_config_naming_the_registry_alone() {
+        let scanner = Scanner::Trivy;
+        let credentials = scanner
+            .credentials(
+                "registry.example.com:8000",
+                BasicAuth {
+                    username: "scanner".to_string(),
+                    password: Secret::new("pw".to_string()),
+                },
+            )
+            .unwrap();
+        let mut command = Command::new(scanner.as_str());
+        let image = "registry.example.com:8000/apps/web@sha256:abc";
+        scanner.environment(&mut command, image, false, Some(&credentials));
+
+        assert!(env(&command, "TRIVY_PASSWORD").is_none());
+        let directory = env(&command, "DOCKER_CONFIG").unwrap();
+        let config: Value =
+            serde_json::from_slice(&fs::read(Path::new(&directory).join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config,
+            json!({ "auths": { "registry.example.com:8000": { "auth": "c2Nhbm5lcjpwdw==" } } })
+        );
     }
 }

@@ -65,6 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A client that stops reading a file of a gzipped layer no longer holds a blocking thread for up to an hour: at most 64 such decodes run at once, and a decode gives up after 30 seconds without a read.
 - The layer file and details endpoints answer `422 Unprocessable Entity` for a read starting more than 64 MiB of output past the nearest checkpoint, instead of inflating a crafted layer's single huge deflate block on every request.
 - CI runs `cargo audit` on every build. It tags and signs images and publishes a release only after the audit and the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
+- The scanner service passes Trivy its pull identity through a Docker configuration that names the scanned registry alone, so the identity no longer reaches the registry Trivy downloads its database from.
 - Building from source runs `npm ci`, so the binary and image embed exactly the UI dependencies in `ui/package-lock.json`.
 - CI pins grcov, cargo-audit, the OCI conformance suite and the Redis test image, checks the zot benchmark download against its sha256, and Renovate pins GitHub Actions by digest.
 
