@@ -40,7 +40,8 @@ pub struct Options {
     pub uploads: HumanDuration,
     #[argh(option, default = "default_concurrency()")]
     /// number of namespaces, uploads, blobs, or index entries checked concurrently
-    /// per sweep; each namespace adds a small fixed tag-read fan-out of its own
+    /// per sweep; each namespace adds a small fixed fan-out of its own over its
+    /// tags and revisions
     pub concurrency: usize,
 }
 

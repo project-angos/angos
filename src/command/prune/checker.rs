@@ -1,10 +1,12 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::future::FutureExt;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use tokio::sync::OnceCell;
 use tracing::{debug, error};
 
 use angos_oci::{Content, Digest, Namespace};
@@ -23,6 +25,10 @@ use crate::registry::metadata_store::{BlobIndex, LinkKind, MetadataStore};
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::registry::{Error as RegistryError, Repository};
 use crate::scan::{is_angos_report, scan_reports};
+
+/// Tags and revisions judged at once within a namespace. Fixed rather than
+/// derived from `--concurrency`, which already bounds the namespace walk.
+const NAMESPACE_CONCURRENCY: usize = 16;
 
 pub struct RetentionChecker {
     blob_store: Arc<BlobStore>,
@@ -197,51 +203,53 @@ impl NamespaceChecker for RetentionChecker {
     async fn check(&self, namespace: &Namespace, sink: &dyn ActionSink) -> Result<(), Error> {
         debug!("Checking retention policies on '{namespace}'");
 
-        let rankings = Rankings::read(&self.metadata_store, namespace).await?;
+        let rankings = &Rankings::read(&self.metadata_store, namespace).await?;
         let repository = self.resolver.resolve(namespace);
-        for tag in &rankings.tags {
-            let image = ManifestImage::new(
-                namespace,
-                Some(tag.name.to_string()),
-                tag.metadata.created_at,
-                tag.pulled_at,
-                Utc::now(),
-            );
-            match retained(
-                self.global_retention_policy.as_deref(),
-                repository,
-                &image,
-                &rankings.last_pushed,
-                &rankings.last_pulled,
-            ) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => {
+        stream::iter(&rankings.tags)
+            .for_each_concurrent(NAMESPACE_CONCURRENCY, |tag| async move {
+                let image = ManifestImage::new(
+                    namespace,
+                    Some(tag.name.to_string()),
+                    tag.metadata.created_at,
+                    tag.pulled_at,
+                    Utc::now(),
+                );
+                match retained(
+                    self.global_retention_policy.as_deref(),
+                    repository,
+                    &image,
+                    &rankings.last_pushed,
+                    &rankings.last_pulled,
+                ) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(e) => {
+                        error!(
+                            "Retention evaluation failed for '{namespace}:{}', retaining: {e}",
+                            tag.name
+                        );
+                        return;
+                    }
+                }
+                let action = Action::DeleteTag {
+                    namespace: namespace.clone(),
+                    tag: tag.name.clone(),
+                    // What the tag resolved to when it was judged: a re-push
+                    // between here and the delete must not be swept away.
+                    target: Some(tag.metadata.target.clone()),
+                };
+                // A failed deletion (or its required event delivery) leaves the
+                // tag for the next run.
+                if let Err(e) = sink.apply(action).await {
                     error!(
-                        "Retention evaluation failed for '{namespace}:{}', retaining: {e}",
+                        "Failed to delete tag '{namespace}:{}' for retention: {e}",
                         tag.name
                     );
-                    continue;
                 }
-            }
-            let action = Action::DeleteTag {
-                namespace: namespace.clone(),
-                tag: tag.name.clone(),
-                // What the tag resolved to when it was judged: a re-push
-                // between here and the delete must not be swept away.
-                target: Some(tag.metadata.target.clone()),
-            };
-            // A failed deletion (or its required event delivery) leaves the
-            // tag for the next run.
-            if let Err(e) = sink.apply(action).await {
-                error!(
-                    "Failed to delete tag '{namespace}:{}' for retention: {e}",
-                    tag.name
-                );
-            }
-        }
+            })
+            .await;
 
-        self.emit_delete_orphan_manifests(namespace, &rankings, sink)
+        self.emit_delete_orphan_manifests(namespace, rankings, sink)
             .await
     }
 }
@@ -261,8 +269,8 @@ impl RetentionChecker {
         }
     }
 
-    /// Collects orphan revisions, requeueing what each delete unpins so one
-    /// skipped while still pinned is revisited in the same run. Requeues
+    /// Collects orphan revisions, then in waves what each delete unpins, so
+    /// one skipped while still pinned is revisited in the same run. Waves
     /// cannot loop, since a digest names its children by content hash.
     async fn emit_delete_orphan_manifests(
         &self,
@@ -270,39 +278,38 @@ impl RetentionChecker {
         rankings: &Rankings,
         sink: &dyn ActionSink,
     ) -> Result<(), Error> {
-        // Requeues first: the queue then spans one subtree, not the listing.
-        let mut requeued: VecDeque<Digest> = VecDeque::new();
-        let mut index_parents = None;
-
-        let mut revisions = pin!(self.metadata_store.stream_revisions(namespace));
-        loop {
-            let digest = match requeued.pop_front() {
-                Some(digest) => digest,
-                None => match revisions.next().await {
-                    Some(digest) => digest?,
-                    None => break,
-                },
-            };
-
-            match self
-                .process_orphan_revision(namespace, &digest, rankings, &mut index_parents, sink)
+        let index_parents = &OnceCell::new();
+        let process = |digest: Digest| async move {
+            self.process_orphan_revision(namespace, &digest, rankings, index_parents, sink)
                 .await
-            {
-                Ok(unpinned) => {
-                    for candidate in unpinned {
-                        if !requeued.contains(&candidate) {
-                            requeued.push_back(candidate);
-                        }
-                    }
-                }
-                Err(e) => {
+                .unwrap_or_else(|e| {
                     error!(
                         "Failed to check revision from '{namespace}' (revision '{digest}'): {e}"
                     );
-                }
-            }
-        }
+                    Vec::new()
+                })
+        };
 
+        let mut requeued: HashSet<Digest> = self
+            .metadata_store
+            .stream_revisions(namespace)
+            .map_ok(|digest| process(digest).map(Ok))
+            .try_buffer_unordered(NAMESPACE_CONCURRENCY)
+            .try_fold(HashSet::new(), |mut requeued, unpinned| async move {
+                requeued.extend(unpinned);
+                Ok(requeued)
+            })
+            .await?;
+        while !requeued.is_empty() {
+            requeued = stream::iter(requeued)
+                .map(process)
+                .buffer_unordered(NAMESPACE_CONCURRENCY)
+                .fold(HashSet::new(), |mut requeued, unpinned| async move {
+                    requeued.extend(unpinned);
+                    requeued
+                })
+                .await;
+        }
         Ok(())
     }
 
@@ -311,7 +318,7 @@ impl RetentionChecker {
         namespace: &Namespace,
         digest: &Digest,
         rankings: &Rankings,
-        index_parents: &mut Option<HashMap<Digest, Vec<Digest>>>,
+        index_parents: &OnceCell<HashMap<Digest, Vec<Digest>>>,
         sink: &dyn ActionSink,
     ) -> Result<Vec<Digest>, Error> {
         // A missing blob index means "no links"; any other read failure must
@@ -357,10 +364,9 @@ impl RetentionChecker {
         }
         // A permissive push records no pin for a child the namespace did not
         // hold yet, so an index revision naming it pins it all the same.
-        let index_parents = match index_parents {
-            Some(parents) => parents,
-            None => index_parents.insert(self.index_parents(namespace).await?),
-        };
+        let index_parents = index_parents
+            .get_or_try_init(|| self.index_parents(namespace))
+            .await?;
         if let Some(parents) = index_parents.get(digest) {
             for parent in parents {
                 let link = LinkKind::ReferencedBy(parent.clone());
@@ -1665,5 +1671,65 @@ mod tests {
             peak <= TAG_METADATA_CONCURRENCY,
             "tag reads must stay within the fixed fan-out, got {peak}"
         );
+    }
+
+    /// Records the peak number of overlapping deletes of each kind, holding
+    /// each one open long enough for a whole batch to pile up.
+    #[derive(Default)]
+    struct PeakDeletes {
+        in_flight: AtomicUsize,
+        tags: AtomicUsize,
+        revisions: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ActionSink for PeakDeletes {
+        async fn apply(&self, action: Action) -> Result<(), Error> {
+            let peak = match action {
+                Action::DeleteTag { .. } => &self.tags,
+                Action::DeleteOrphanManifest { .. } => &self.revisions,
+                _ => return Ok(()),
+            };
+            let overlapping = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(overlapping, Ordering::SeqCst);
+            sleep(StdDuration::from_millis(20)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn deletes_within_a_namespace_overlap_within_the_fixed_fan_out() {
+        let case = FSRegistryTestCase::new();
+        let namespace = Namespace::new("test-repo/fanout").unwrap();
+        let links: Vec<(LinkKind, Digest)> = (0..NAMESPACE_CONCURRENCY * 3)
+            .flat_map(|i| {
+                let revision = Digest::sha256_of_bytes(format!("revision {i}").as_bytes());
+                [
+                    (
+                        LinkKind::Tag(Tag::new(&format!("v{i}")).unwrap()),
+                        dummy_digest(),
+                    ),
+                    (LinkKind::Digest(revision.clone()), revision),
+                ]
+            })
+            .collect();
+        seed_links(case.metadata_store().as_ref(), &namespace, &links)
+            .await
+            .unwrap();
+
+        let sink = PeakDeletes::default();
+        checker(&case, Some(KEEP_NOTHING))
+            .check(&namespace, &sink)
+            .await
+            .unwrap();
+
+        for (kind, peak) in [("tag", &sink.tags), ("revision", &sink.revisions)] {
+            let peak = peak.load(Ordering::SeqCst);
+            assert!(
+                peak > 1 && peak <= NAMESPACE_CONCURRENCY,
+                "{kind} deletes must overlap within the fixed fan-out, got {peak}"
+            );
+        }
     }
 }
