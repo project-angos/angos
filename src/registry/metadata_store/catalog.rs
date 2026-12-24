@@ -138,8 +138,14 @@ impl MetadataStore {
                 )
             }
         })
-        // Ordered keys: past the prefix range, nothing else matches.
-        .try_take_while(|key| ready(Ok(scope.is_none_or(|scope| key.starts_with(scope)))))
+        // The repository's last keys are its `<scope>/` ones, so the first key
+        // past them ends the scan; `!`, `-` and `.` all sort below `/`.
+        .try_take_while(|key| {
+            ready(Ok(scope.is_none_or(|scope| {
+                key.strip_prefix(scope)
+                    .is_some_and(|rest| !rest.starts_with(|next| next > '/'))
+            })))
+        })
         .try_filter_map(|key| {
             let namespace = key
                 .strip_suffix('!')
@@ -654,6 +660,36 @@ mod tests {
         assert!(
             missing.is_empty(),
             "a repository with no namespaces lists nothing; got: {missing:?}"
+        );
+    }
+
+    /// Repositories whose name merely extends the scope, `library` for `lib`,
+    /// sort past the scope's own keys, so the scan stops before paging through
+    /// them. The siblings `lib-a` and `lib.b` sort among those keys instead.
+    #[tokio::test]
+    async fn a_scoped_index_listing_stops_before_a_longer_repository_name() {
+        let case = FSRegistryTestCase::new();
+        let seeding = case.metadata_store();
+        for name in ["lib", "lib-a", "lib.b", "lib/x"] {
+            let namespace = Namespace::new(name).unwrap();
+            seeding.index_namespace(&namespace).await;
+        }
+        for i in 0..LIST_PAGE {
+            let namespace = Namespace::new(&format!("library/y{i}")).unwrap();
+            seeding.index_namespace(&namespace).await;
+        }
+
+        let (store, count) = counting_metadata_store(
+            seeding.object_store().clone(),
+            |op| matches!(op, StoreOp::List { prefix } if *prefix == CAT_ROOT),
+        );
+        let scoped = store.list_indexed_namespaces(Some("lib")).await.unwrap();
+        let names: Vec<&str> = scoped.iter().map(AsRef::as_ref).collect();
+        assert_eq!(names, ["lib", "lib/x"]);
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "the scan must not page through `library/*`"
         );
     }
 
