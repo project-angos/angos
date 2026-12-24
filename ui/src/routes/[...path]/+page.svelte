@@ -248,7 +248,9 @@
 			'namespaces',
 			() => fetchNamespaces(repository, data.path, namespaceOrder, offset, PAGE),
 			(page) => {
-				children = [...children, ...descendantNamespaces(page.namespaces, data.path)];
+				// A namespace pushed meanwhile shifts the pages, and a second click refetches one.
+				const loaded = new Set(children.map((child) => child.path));
+				children = [...children, ...descendantNamespaces(page.namespaces, data.path).filter((child) => !loaded.has(child.path))];
 				namespacesNext = page.next;
 				namespacesTotal = page.total;
 			}
@@ -279,7 +281,8 @@
 			'uploads',
 			() => fetchUploads(data.path, offset, PAGE),
 			(page) => {
-				uploads = [...uploads, ...page.uploads];
+				const loaded = new Set(uploads.map((upload) => upload.uuid));
+				uploads = [...uploads, ...page.uploads.filter((upload) => !loaded.has(upload.uuid))];
 				uploadsNext = page.next;
 				uploadsTotal = page.total;
 			}
