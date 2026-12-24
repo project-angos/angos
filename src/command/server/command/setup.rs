@@ -140,6 +140,7 @@ fn in_process_pools(
                 resolver.clone(),
                 blob_store.clone(),
                 metadata_store.clone(),
+                global.replication_jobs_per_downstream(),
             )),
             Queue::Replication,
             global.max_concurrent_replication_jobs,

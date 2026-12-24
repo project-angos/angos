@@ -261,6 +261,7 @@ impl NamespaceChecker for ReplicationChecker {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::Mutex;
 
@@ -548,6 +549,7 @@ mod tests {
             resolver,
             stack.blob_store.clone(),
             stack.metadata_store.clone(),
+            NonZeroUsize::MIN,
         );
         assert_eq!(drain(&job_store, &handler).await, 1);
 
@@ -865,6 +867,7 @@ mod tests {
             resolver,
             stack.blob_store.clone(),
             stack.metadata_store.clone(),
+            NonZeroUsize::MIN,
         );
         assert_eq!(drain(&job_store, &handler).await, 1);
         assert_eq!(

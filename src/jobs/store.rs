@@ -142,6 +142,10 @@ pub enum Error {
     /// instead of burning its retry budget.
     #[error("terminal failure: {0}")]
     Terminal(String),
+    /// The job cannot start yet; the runner puts it back without spending an
+    /// attempt.
+    #[error("deferred: {0}")]
+    Deferred(String),
 }
 
 /// A registry outcome as a job failure: an authorization denial cannot change,
@@ -446,6 +450,10 @@ const ADVISORY_SETTLE_BASE_MS: u64 = 100;
 /// Upper bound on the random extra settle, decorrelating claimants that PUT in
 /// the same instant so their verify reads do not tie.
 const ADVISORY_SETTLE_JITTER_MS: u64 = 200;
+
+/// Wait before a deferred job is claimable again, so a job that cannot start
+/// yet is not reclaimed in a hot loop.
+const DEFER_DELAY: Duration = Duration::from_secs(1);
 
 /// Wait after consecutive failed claims. It stays apart from the retry
 /// backoff, whose ceiling of minutes would idle the loops long after a brief
@@ -1218,9 +1226,7 @@ impl JobStore {
     }
 
     /// Record a failure: re-queue with backoff, or dead-letter once the retry
-    /// budget is exhausted. The retry rewrites the pending file under a new
-    /// storage key encoding the bumped `not_before`, then deletes the old one; a
-    /// crash between the two re-runs the old envelope.
+    /// budget is exhausted.
     pub async fn fail(&self, claimed: ClaimedJob, err: &str) -> Result<FailOutcome, Error> {
         let new_attempts = claimed.envelope.attempts.saturating_add(1);
 
@@ -1230,15 +1236,35 @@ impl JobStore {
             return self.fail_terminal(claimed, err).await;
         }
 
+        let delay = self.retry_backoff.delay(new_attempts);
+        let next_at = self.reschedule(claimed, new_attempts, delay).await?;
+        Ok(FailOutcome::Retried { next_at })
+    }
+
+    /// Put a claimed job back for a run after [`DEFER_DELAY`], without spending
+    /// an attempt. Returns when it is claimable again.
+    pub async fn defer(&self, claimed: ClaimedJob) -> Result<DateTime<Utc>, Error> {
+        let attempts = claimed.envelope.attempts;
+        self.reschedule(claimed, attempts, DEFER_DELAY).await
+    }
+
+    /// Rewrite the pending file under a new storage key encoding the later
+    /// `not_before`, then delete the old one; a crash between the two re-runs
+    /// the old envelope.
+    async fn reschedule(
+        &self,
+        claimed: ClaimedJob,
+        attempts: u32,
+        delay: Duration,
+    ) -> Result<DateTime<Utc>, Error> {
         let ClaimedJob {
             envelope,
             storage_key: old_storage_key,
             claim,
         } = claimed;
-        let delay = self.retry_backoff.delay(new_attempts);
         let next_at = Utc::now() + ChronoDuration::from_std(delay).unwrap_or_default();
         let updated = JobEnvelope {
-            attempts: new_attempts,
+            attempts,
             ..envelope
         };
         // A lost claim must not touch queue state the key's new holder now owns.
@@ -1247,7 +1273,7 @@ impl JobStore {
                 lock_key = updated.lock_key.as_str(),
                 "job queue: claim lapsed during execution; leaving the retry to the new holder"
             );
-            return Ok(FailOutcome::Retried { next_at });
+            return Ok(next_at);
         }
         let new_storage_key = make_storage_key(next_at, &updated.id);
         let new_pending_path = job_pending_path(updated.queue.as_str(), &new_storage_key);
@@ -1271,7 +1297,7 @@ impl JobStore {
         self.release_claim(claim).await;
         result?;
 
-        Ok(FailOutcome::Retried { next_at })
+        Ok(next_at)
     }
 
     /// Dead-letter a job immediately, bypassing the retry budget: write the

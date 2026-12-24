@@ -2,11 +2,14 @@
 //! push pipeline, kept idempotent by HEAD-before-PUT under the at-least-once
 //! queue contract.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tracing::debug;
 
 use angos_oci::{Digest, Namespace, Reference, Tag};
@@ -167,19 +170,28 @@ pub struct ReplicationJobHandler {
     resolver: Arc<RepositoryResolver>,
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
+    jobs_per_downstream: NonZeroUsize,
+    /// The jobs running against each downstream, by name.
+    running: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl ReplicationJobHandler {
+    /// A job finding `jobs_per_downstream` others running against its
+    /// downstream is deferred, so a hung downstream leaves the remaining claim
+    /// loops to the others.
     #[must_use]
     pub fn new(
         resolver: Arc<RepositoryResolver>,
         blob_store: Arc<BlobStore>,
         metadata_store: Arc<MetadataStore>,
+        jobs_per_downstream: NonZeroUsize,
     ) -> Self {
         Self {
             resolver,
             blob_store,
             metadata_store,
+            jobs_per_downstream,
+            running: Mutex::default(),
         }
     }
 
@@ -369,6 +381,20 @@ impl JobHandler for ReplicationJobHandler {
             REPLICATION_PUSH_MANIFEST_KIND,
             REPLICATION_DELETE_MANIFEST_KIND,
         ])?;
+        let downstream = job.target().downstream.as_str();
+        let semaphore = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(downstream.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(self.jobs_per_downstream.get())))
+            .clone();
+        let Ok(_permit) = semaphore.try_acquire_owned() else {
+            return Err(Error::Deferred(format!(
+                "downstream '{downstream}' is already running {} job(s)",
+                self.jobs_per_downstream
+            )));
+        };
 
         // No origin filter: a mutation dispatches replication only when local
         // state changed, so mesh cycles terminate there. The boxing is
@@ -377,7 +403,7 @@ impl JobHandler for ReplicationJobHandler {
         Box::pin(self.attempt(&job)).await.inspect_err(|_| {
             metrics_provider()
                 .replication_push_total
-                .with_label_values(&[job.target().downstream.as_str(), "failed"])
+                .with_label_values(&[downstream, "failed"])
                 .inc();
         })
     }

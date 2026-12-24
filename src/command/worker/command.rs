@@ -239,6 +239,7 @@ struct WorkerContext {
     claim_mode: ClaimMode,
     scan: Option<ScanConfig>,
     index_limits: IndexLimits,
+    replication_jobs_per_downstream: NonZeroUsize,
     max_blob_size: u64,
 }
 
@@ -279,6 +280,7 @@ impl WorkerContext {
             claim_mode,
             scan: config.global.scan.clone(),
             index_limits: config.global.index_limits(),
+            replication_jobs_per_downstream: config.global.replication_jobs_per_downstream(),
             max_blob_size: config.global.max_blob_size.as_u64(),
         })
     }
@@ -297,6 +299,7 @@ impl WorkerContext {
                 self.repositories.clone(),
                 self.blob_store.clone(),
                 self.metadata_store.clone(),
+                self.replication_jobs_per_downstream,
             )),
             Queue::Cache => Arc::new(CacheFillJobHandler::new(
                 self.repositories.clone(),
@@ -430,6 +433,8 @@ mod tests {
             registry,
             scan: None,
             index_limits: GlobalConfig::default().index_limits(),
+            replication_jobs_per_downstream: GlobalConfig::default()
+                .replication_jobs_per_downstream(),
             max_blob_size: GlobalConfig::default().max_blob_size.as_u64(),
         };
         (context, dir)

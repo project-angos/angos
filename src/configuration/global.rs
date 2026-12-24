@@ -305,6 +305,14 @@ impl GlobalConfig {
             max_entries: self.max_index_entries.get(),
         }
     }
+
+    /// The replication jobs one downstream may run at once: half the pool,
+    /// rounded up, so a hung downstream leaves the rest to the others.
+    #[must_use]
+    pub fn replication_jobs_per_downstream(&self) -> NonZeroUsize {
+        self.max_concurrent_replication_jobs
+            .div_ceil(NonZeroUsize::MIN.saturating_add(1))
+    }
 }
 
 #[cfg(test)]
