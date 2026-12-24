@@ -4,7 +4,8 @@
   "extends": [
     "config:recommended",
     ":semanticCommits",
-    ":dependencyDashboard"
+    ":dependencyDashboard",
+    "helpers:pinGitHubActionDigests"
   ],
   "labels": ["dependencies"],
   "timezone": "Europe/Paris",
