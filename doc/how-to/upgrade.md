@@ -1086,3 +1086,17 @@ Before rolling out, run the new release's `angos validate` against your
 configuration; it names the first unknown key it meets. Correct or remove each
 one. `[metadata_store]` keeps accepting its retired keys, and the registry skips
 a `[scanner]` section.
+
+### Scanner Tokens Are Required (Breaking Change)
+
+The scanner service refuses to start without `[scanner] token`, and the
+registry refuses a `[global.scan]` table without `token`. Both used to be
+optional, and a scanner service without one answered every scan request.
+
+**Who is affected:** scanner deployments that set no token on either side.
+
+#### Migration
+
+Set the same secret as `[scanner] token` on the scanner host and as
+`[global.scan] token` on the registry before rolling out. See
+[Scan Images](scan-images.md).

@@ -51,9 +51,8 @@ pub struct ScannerConfig {
     pub bind_address: String,
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Bearer token a scan request must carry. When unset, requests are
-    /// accepted unauthenticated.
-    pub token: Option<Secret<String>>,
+    /// Bearer token a scan request must carry.
+    pub token: Secret<String>,
     #[serde(default = "default_max_concurrent_scans")]
     pub max_concurrent_scans: NonZeroUsize,
     pub registry: ScannerRegistry,

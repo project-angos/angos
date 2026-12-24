@@ -14,6 +14,7 @@ default = "allow"
 
 [global.scan]
 url = "http://127.0.0.1:8901"    # the scanner service below
+token = "screenshots"
 
 [ui]
 enabled = true
@@ -80,6 +81,7 @@ url = "https://registry-1.docker.io"
 [scanner]
 bind_address = "127.0.0.1"
 port = 8901
+token = "screenshots"
 
 [scanner.registry]
 url = "http://127.0.0.1:8900"

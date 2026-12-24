@@ -299,8 +299,8 @@ angos -c /etc/angos/scanner.toml scanner grype
 ```
 
 Reads the `[scanner]` section alone, so its configuration file need not
-describe a registry. The scanner, `grype` or `trivy`, must be on `PATH`. A
-request is checked against `[scanner] token` when one is set. See
+describe a registry. The scanner, `grype` or `trivy`, must be on `PATH`. Every
+request must carry `[scanner] token`. See
 [Scan Images](../how-to/scan-images.md).
 
 **Arguments:**

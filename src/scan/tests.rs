@@ -66,7 +66,6 @@ async fn a_scan_job_attaches_one_report_and_reruns_as_a_no_op() {
         &stack,
         repository_with_replication("apps", Vec::new()),
         &scanner,
-        Some(Secret::new("s3cret".to_string())),
     );
 
     let envelope = build_envelope(&payload(&namespace, &image)).unwrap();
@@ -156,7 +155,6 @@ async fn a_report_a_client_pushes_is_not_an_angos_report() {
         &stack,
         repository_with_replication("apps", Vec::new()),
         &scanner,
-        None,
     );
     handler
         .execute(&build_envelope(&payload(&namespace, &image)).unwrap())
@@ -187,7 +185,6 @@ async fn a_failing_scanner_fails_the_job() {
         &stack,
         repository_with_replication("apps", Vec::new()),
         &scanner,
-        None,
     );
     let err = handler
         .execute(&build_envelope(&payload(&namespace, &image)).unwrap())
@@ -375,7 +372,6 @@ async fn a_forced_scan_job_scans_a_reported_image_again() {
         &stack,
         repository_with_replication("apps", Vec::new()),
         &scanner,
-        None,
     );
     handler
         .execute(&build_envelope(&payload(&namespace, &image)).unwrap())
@@ -449,13 +445,12 @@ fn summary_of_a_non_sarif_body_is_empty() {
     assert_eq!(ScanSummary::of(b"not json"), ScanSummary::default());
 }
 
-/// A handler over `scanner`, presenting `token`, for the repository
-/// `repository` resolves `apps/...` to.
+/// A handler over `scanner`, presenting the token `s3cret`, for the
+/// repository `repository` resolves `apps/...` to.
 fn handler_for(
     stack: &FsTestStack,
     repository: Repository,
     scanner: &MockServer,
-    token: Option<Secret<String>>,
 ) -> ScanJobHandler {
     let job_store = Arc::new(JobStore::new(
         &stack.metadata_store,
@@ -474,7 +469,7 @@ fn handler_for(
         stack.metadata_store.clone(),
         &ScanConfig {
             url: scanner.uri(),
-            token,
+            token: Secret::new("s3cret".to_string()),
             timeout_secs: 5,
             tls: ClientTls::default(),
             policy: PolicyConfig {
@@ -513,7 +508,6 @@ async fn reported_before_skips_only_when_a_newer_report_exists() {
         &stack,
         repository_with_replication("apps", Vec::new()),
         &scanner,
-        None,
     );
 
     handler

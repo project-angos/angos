@@ -71,6 +71,8 @@ username = "scanner"
 password = "..."                   # the scanner identity's password
 ```
 
+Both ends require the token, so the service answers no request without it.
+
 Then, with `grype` or `trivy` on `PATH`:
 
 ```bash

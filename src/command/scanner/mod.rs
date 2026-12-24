@@ -81,7 +81,7 @@ pub struct Document {
 
 struct Service {
     scanner: Scanner,
-    token: Option<Secret<String>>,
+    token: Secret<String>,
     registry_authority: String,
     plain_http: bool,
     credentials: Option<BasicAuth>,
@@ -196,9 +196,10 @@ async fn handle(
     if request.method() != Method::POST || request.uri().path() != "/scan" {
         return Ok(text_response(StatusCode::NOT_FOUND, ""));
     }
-    if let Some(token) = &service.token
-        && !bearer_valid(token.expose(), request.headers().get("authorization"))
-    {
+    if !bearer_valid(
+        service.token.expose(),
+        request.headers().get("authorization"),
+    ) {
         return Ok(text_response(StatusCode::UNAUTHORIZED, ""));
     }
     let body = match Limited::new(request.into_body(), MAX_REQUEST_BYTES)

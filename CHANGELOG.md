@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The kustomize deployment raises its memory limit from 512Mi to 1Gi, above the 400 MiB that S3 upload buffers take at the default part size.
 - The Docker Compose and Kubernetes guides run Redis with a password.
 - **Breaking:** Angos refuses a configuration with an unknown key at the top level, in `[global]`, `[global.scan]`, `[repository.<name>]`, `[auth.*]` and `[event_webhook.<name>]`, and in every `access_policy`, `scan` and `index` table, so a misspelled key such as `rule` fails the load and `angos validate` instead of silently dropping the control it names. `[metadata_store]` still accepts its retired keys, and the registry skips a `[scanner]` section.
+- **Breaking:** the scanner service requires `[scanner] token` and the registry requires `[global.scan] token`, so the scanner no longer answers a scan request without the bearer token.
 - The TLS listener names the aws-lc-rs crypto provider instead of relying on the process default, so Angos builds with rustls 0.23.49 and rcgen 0.14.12.
 
 ### Removed

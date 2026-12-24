@@ -43,8 +43,8 @@ fn default_timeout_secs() -> u64 {
 pub struct ScanConfig {
     /// Base URL of the scanner service; the handler posts to its `/scan`.
     pub url: String,
-    /// Bearer token the scanner service expects, when it checks one.
-    pub token: Option<Secret<String>>,
+    /// Bearer token the scanner service expects.
+    pub token: Secret<String>,
     /// Bound on one scan request, pull and analysis included.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,

@@ -199,6 +199,7 @@ fn scan_error(extra: &str) -> String {
         r#"
     [global.scan]
     url = "http://scanner:8766"
+    token = "scan-secret"
     {extra}
     "#
     ));
@@ -214,6 +215,7 @@ fn scan_and_index_policies_parse_at_both_levels() {
         r#"
     [global.scan]
     url = "http://scanner:8766"
+    token = "scan-secret"
     rules = ["image.scanned_at < now() - days(30)"]
 
     [global.index]

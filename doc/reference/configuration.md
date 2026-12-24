@@ -698,7 +698,7 @@ The scanner service scanning repositories send their image pushes to, and the sc
 | Option         | Type     | Default  | Description                                                  |
 |----------------|----------|----------|--------------------------------------------------------------|
 | `url`          | string   | required | Base URL of the scanner service; the job posts to its `/scan` |
-| `token`        | string   | -        | Bearer token the service expects, when it checks one         |
+| `token`        | string   | required | Bearer token the service expects, its `[scanner]` `token`    |
 | `timeout_secs` | u64      | `600`    | Bound on one scan request, pull and analysis included        |
 | `server_ca_bundle` | string | -      | CA bundle trusted for the scanner service, beside the system roots |
 | `client_certificate_bundle` | string | - | Client certificate for mTLS                             |
@@ -718,7 +718,7 @@ Read by `angos scanner` alone, so a scanner host's configuration can hold this s
 |------------------------|--------|-----------|--------------------------------------------------------------|
 | `bind_address`         | string | `0.0.0.0` | Address the service listens on                               |
 | `port`                 | u16    | `8766`    | Port the service listens on                                  |
-| `token`                | string | -         | Bearer token a scan request must carry; unset accepts any    |
+| `token`                | string | required  | Bearer token a scan request must carry                       |
 | `max_concurrent_scans` | usize  | `2`       | Scanner processes run at once; further requests wait. Trivy locks its cache and runs one at a time whatever the value |
 | `registry.url`         | string | required  | Registry the scanner pulls images from                       |
 | `registry.username`    | string | -         | Identity the scanner pulls with; set with `registry.password` or not at all |

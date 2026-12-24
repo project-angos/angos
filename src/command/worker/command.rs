@@ -524,6 +524,7 @@ mod tests {
             r#"
             [global.scan]
             url = "http://127.0.0.1:1"
+            token = "scan-secret"
         "#,
         );
         let command = Command::new(&options, &with_scanner).await.unwrap();
