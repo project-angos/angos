@@ -67,9 +67,10 @@ pub fn live_metadata(entry: TagEntry) -> Option<LinkMetadata> {
 }
 
 impl MetadataStore {
-    /// Point `tag` at `target` with one entry put, returning whether that
-    /// moved the tag: `false` for a re-push of the digest it already holds,
-    /// which keeps its timestamp so the same key stays the same write.
+    /// Point `tag` at `target` with one entry put, returning whether the tag
+    /// changed. A re-push of the digest it holds writes a fresh entry, so
+    /// retention sees the push; only a replicated write no newer than that
+    /// entry is a replay, which writes nothing and returns `false`.
     ///
     /// A replicated write carries its author's time; anything else stamps this
     /// replica's clock floored above the newest entry, tombstone included, so
@@ -87,9 +88,17 @@ impl MetadataStore {
             Some(TagEntry::Set { digest, .. }) if digest == target
         );
         let newest = winner.and_then(|winner| winner.authored_at());
-        let created_at = if same_target { newest } else { None }
-            .or(authored_at)
-            .unwrap_or_else(|| local_entry_ts(Utc::now(), newest));
+        // Compared at the millisecond the entry key encodes.
+        let replay = same_target
+            && authored_at
+                .zip(newest)
+                .is_some_and(|(authored_at, newest)| {
+                    authored_at.timestamp_millis() <= newest.timestamp_millis()
+                });
+        if replay {
+            return Ok(false);
+        }
+        let created_at = authored_at.unwrap_or_else(|| local_entry_ts(Utc::now(), newest));
 
         // The key name is the whole record, so the body is empty.
         let key = namespace.tag_entry_path(tag, created_at, TagEntryKind::Set, target);
@@ -97,7 +106,7 @@ impl MetadataStore {
         if !same_target {
             self.index_namespace(namespace).await;
         }
-        Ok(!same_target)
+        Ok(true)
     }
 
     /// Claim immutable `tag` for `target` with one create-if-absent, so that

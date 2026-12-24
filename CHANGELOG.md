@@ -43,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The Docker Compose example sets `default = "allow"` on its two pull-through repositories, which the retired `default_allow` key left denying every request.
 - While Redis is unreachable, a cache call gives up within about a second instead of waiting out a full reconnect schedule, and concurrent calls share one connection attempt instead of queueing.
 - The S3 client sends a request body over 1 MiB as `UNSIGNED-PAYLOAD` instead of hashing it on every attempt, and completing an S3 upload streams its staged remainder into the last part or copies it server-side instead of reading it into memory.
+- A re-push of the digest a tag already holds refreshes the tag's push time, so time-based and `top_pushed` retention no longer delete a tag CI has just pushed again. The re-push enqueues scan and index jobs like any push, and replicates: a replication push of a tag whose digest the downstream already holds sends the manifest again, without its blobs, so the downstream takes the newer push time.
 - On S3, resolving a tag lists 8 entry names per request instead of 1,000.
 - A `_catalog` page lists the catalog index 1,000 names at a time whatever page size the client asks for, so names hidden from the caller no longer cost one listing per two names.
 - A manifest push checks at most 16 referenced blobs at once instead of all of them.

@@ -823,10 +823,11 @@ async fn repeated_layer_digest_uploads_the_blob_once() {
 }
 
 #[tokio::test]
-async fn converged_manifest_with_blobs_sends_exactly_one_head() {
-    // The converged skip runs before child recursion and the blob sweep,
-    // so a redelivered already-converged manifest costs one manifest HEAD:
-    // zero blob HEADs, zero uploads, zero PUTs.
+async fn converged_tag_push_skips_the_blob_sweep_but_puts_the_manifest() {
+    // The converged probe runs before child recursion and the blob sweep, so
+    // a tag push of a manifest the downstream holds costs one manifest HEAD
+    // and one manifest PUT, which carries the push time: zero blob HEADs,
+    // zero uploads.
     metrics_provider::initialize_metrics();
     let mock_server = MockServer::start().await;
     let FsTestStack {
@@ -862,7 +863,6 @@ async fn converged_manifest_with_blobs_sends_exactly_one_head() {
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let manifest_digest = put_blob_direct(&blob_store, &manifest_bytes).await;
 
-    // The converged probe is the only request allowed to reach the downstream.
     // Without the standard `Accept` types a content-negotiating downstream may
     // answer with a converted representation whose digest never matches.
     let digest_str = manifest_digest.to_string();
@@ -908,12 +908,7 @@ async fn converged_manifest_with_blobs_sends_exactly_one_head() {
         .expect(0)
         .mount(&mock_server)
         .await;
-    Mock::given(method("PUT"))
-        .and(path(format!("/v2/{NAMESPACE}/manifests/v1")))
-        .respond_with(ResponseTemplate::new(201))
-        .expect(0)
-        .mount(&mock_server)
-        .await;
+    mount_manifest_put(&mock_server, NAMESPACE, "v1", &manifest_digest).await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
     let namespace = Namespace::new(NAMESPACE).unwrap();
@@ -925,7 +920,7 @@ async fn converged_manifest_with_blobs_sends_exactly_one_head() {
         manifest_bytes,
     )
     .await
-    .expect("a converged manifest must skip the blob sweep and the PUT");
+    .expect("a converged manifest must skip the blob sweep");
     assert_eq!(
         outcome,
         PushOutcome::Converged,

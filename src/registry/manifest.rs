@@ -767,8 +767,8 @@ impl Registry {
         let changed = tag_moved || (matches!(reference, Reference::Digest(_)) && digest_moved);
 
         // A write dispatches its own follow-up work, so a cache fill and a
-        // client push behave alike; a refresh to the same digest changes
-        // nothing and so dispatches nothing.
+        // client push behave alike; a replay changes nothing and so
+        // dispatches nothing.
         if changed {
             let applies = |policy: Option<&ImagePolicy>| {
                 policy.is_some_and(|policy| policy.applies_at_push(namespace, &written_tags))
@@ -4327,29 +4327,40 @@ mod tests {
         );
     }
 
+    /// CI re-pushing an unchanged image must refresh the tag's timestamp, or
+    /// time-based retention deletes the tag it just pushed. A replicated
+    /// re-push carries its author's time, as any replicated write does.
     #[tokio::test]
-    async fn same_digest_re_push_preserves_created_at() {
-        // An idempotent re-push (e.g. CI re-pushing an unchanged image) must not
-        // advance the tag's LWW timestamp: the binding is unchanged so dispatch is
-        // suppressed, and a bumped created_at would let an interleaved peer write
-        // lose locally yet win on peers.
+    async fn same_digest_re_push_refreshes_created_at() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
         let namespace = &Namespace::new("lww-repo").unwrap();
         let tag = "latest";
 
         let (content, media_type) = seed_tag(registry, namespace, tag).await;
-        let created_at = local_created_at(registry, namespace, tag).await;
+        let seeded = local_created_at(registry, namespace, tag).await;
 
         push_tag(registry, namespace, tag, &media_type, &content, None)
             .await
-            .expect("idempotent re-push of the same digest");
-
-        assert_eq!(
-            local_created_at(registry, namespace, tag).await,
-            created_at,
-            "a same-digest re-push must not bump the tag's created_at"
+            .expect("local re-push of the same digest");
+        let refreshed = local_created_at(registry, namespace, tag).await;
+        assert!(
+            refreshed > seeded,
+            "a local re-push must refresh the tag's created_at"
         );
+
+        let authored = refreshed + Duration::seconds(1);
+        push_tag(
+            registry,
+            namespace,
+            tag,
+            &media_type,
+            &content,
+            Some(authored),
+        )
+        .await
+        .expect("newer replicated re-push of the same digest");
+        assert_eq!(local_created_at(registry, namespace, tag).await, authored);
     }
 
     /// Records the most blob HEADs ever in flight at once.
@@ -4657,16 +4668,36 @@ mod tests {
             drain_one(&job_store).await;
             assert_eq!(pending(&job_store).await, 0, "queue drained");
 
-            // With the queue empty the gate itself, not the dedup index, must
-            // suppress the replay. This per-node drop is what terminates mesh
-            // cycles without origin tracking.
+            // A local re-push refreshes the tag's timestamp, which must replicate.
             push_tag(&registry, &namespace, tag, &media_type, &content_a, None)
                 .await
-                .expect("re-assert same tag->digest");
+                .expect("re-push same tag->digest");
+            assert_eq!(pending(&job_store).await, 1);
+            drain_one(&job_store).await;
+
+            // With the queue empty the gate itself, not the dedup index, must
+            // suppress a replay of the tag at its own time. This per-node drop is
+            // what terminates mesh cycles without origin tracking.
+            let created_at = registry
+                .metadata_store
+                .read_link(&namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+                .await
+                .unwrap()
+                .created_at;
+            push_tag(
+                &registry,
+                &namespace,
+                tag,
+                &media_type,
+                &content_a,
+                created_at,
+            )
+            .await
+            .expect("replay same tag->digest");
             assert_eq!(
                 pending(&job_store).await,
                 0,
-                "re-asserting the same tag->digest must enqueue nothing (no-op replay)"
+                "replaying the same tag->digest must enqueue nothing (no-op replay)"
             );
 
             let (content_b, media_type_b) = create_second_manifest(&registry, &namespace).await;
@@ -4740,7 +4771,7 @@ mod tests {
 
         /// A by-digest push that adds a new `?tag=` to an already-present digest must
         /// still dispatch so the new tag link replicates, even though the digest itself
-        /// did not change; re-adding the same tag is a converged no-op.
+        /// did not change; replaying the same tag is a converged no-op.
         #[tokio::test]
         async fn digest_push_with_new_tag_dispatches_when_tag_is_added() {
             let (registry, job_store, _dir) = build_registry();
@@ -4803,7 +4834,13 @@ mod tests {
             drain_one(&job_store).await;
             assert_eq!(pending(&job_store).await, 0, "queue drained");
 
-            // Both the digest and the tag are now present, so nothing changed.
+            // Replaying both at the tag's own time changes nothing.
+            let created_at = registry
+                .metadata_store
+                .read_link(&namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+                .await
+                .unwrap()
+                .created_at;
             registry
                 .handle_put_manifest(
                     None,
@@ -4812,16 +4849,16 @@ mod tests {
                         reference: Reference::Digest(digest),
                         content_type: Some(media_type),
                         tags: vec![Tag::new(tag).unwrap()],
-                        source_ts: None,
+                        source_ts: created_at,
                     },
                     Cursor::new(content),
                 )
                 .await
-                .expect("re-push present digest with the same present tag");
+                .expect("replay present digest with the same present tag");
             assert_eq!(
                 pending(&job_store).await,
                 0,
-                "re-adding an already-present tag must enqueue nothing"
+                "replaying an already-present tag must enqueue nothing"
             );
         }
 

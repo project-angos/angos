@@ -341,10 +341,9 @@ async fn digest_push_with_tag_params_emits_tag_create_per_tag() {
     }
 }
 
-/// A converged replay (same tag, same digest) suppresses replication but must
-/// still emit its webhook events.
+/// A re-push of the same tag and digest still emits its webhook events.
 #[tokio::test]
-async fn noop_push_still_emits_events() {
+async fn re_push_still_emits_events() {
     let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
     let namespace = Namespace::new("test-repo").unwrap();
     push_manifest(&fixture.registry, &namespace, tag("latest"), Vec::new())
@@ -361,7 +360,7 @@ async fn noop_push_still_emits_events() {
     assert_eq!(
         kinds,
         ["manifest.push", "tag.create"],
-        "a no-op tag push must still emit its events"
+        "a re-push must still emit its events"
     );
 }
 

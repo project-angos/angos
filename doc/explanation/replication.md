@@ -70,9 +70,11 @@ Because the queue is at-least-once, every replication push must be idempotent. T
 
 In an active-active mesh, a push from A to B must not bounce back from B to A, and an A↔B↔C topology must not loop indefinitely. Angos prevents this with **no-op suppression**: an instance re-dispatches a replication push or delete only when the inbound write actually **changed local state**.
 
-When B receives A's push and applies it, B's tag genuinely moves, so B forwards the change onward. When that change circles back to a node that already holds it (the tag already resolves to that digest, or the deleted reference is already absent) the write is a no-op, so the node does **not** re-dispatch it and the cycle terminates. This holds for any topology, including 3+-node meshes whose cycle does not pass through the original author. (A transient failure to read the prior state fails open, meaning the change is re-dispatched, so a genuine change is never silently suppressed.)
+When B receives A's push and applies it, B's tag genuinely moves, so B forwards the change onward. When that change circles back to a node that already holds it (the tag already resolves to that digest at the same or a newer timestamp, or the deleted reference is already absent) the write is a no-op, so the node does **not** re-dispatch it and the cycle terminates. This holds for any topology, including 3+-node meshes whose cycle does not pass through the original author. (A transient failure to read the prior state fails open, meaning the change is re-dispatched, so a genuine change is never silently suppressed.)
 
-As a belt-and-suspenders measure, the push pipeline HEADs the manifest on the downstream before transferring the body; a matching digest means no transfer occurs.
+As a belt-and-suspenders measure, the push pipeline HEADs the manifest on the downstream before transferring anything. A matching digest skips the child manifests and blobs; a by-digest push stops there, while a tag push still PUTs the manifest so the downstream can apply its timestamp.
+
+A local re-push of the digest a tag already holds refreshes the tag's timestamp, which retention reads, so it counts as a change: it replicates, and in a scanning or indexing repository it enqueues a scan or index job, which finds the existing results and skips.
 
 ## Conflict Resolution: Last-Writer-Wins
 

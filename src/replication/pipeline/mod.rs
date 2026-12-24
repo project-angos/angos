@@ -48,7 +48,8 @@ type Pushed = Mutex<HashMap<Digest, Arc<OnceCell<()>>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushOutcome {
     Pushed,
-    /// The downstream already held this exact digest, so the PUT was skipped.
+    /// The downstream already held this exact digest, so nothing transferred
+    /// but a tag push's manifest, which carries its push time.
     Converged,
     /// Last-writer-wins loss: the downstream holds a strictly newer copy.
     Superseded,
@@ -100,12 +101,12 @@ async fn push_reached(
         Some(tag) => Reference::Tag(tag.clone()),
         None => Reference::Digest(digest.clone()),
     };
-    // The converged skip runs before the child recursion and the blob sweep: a
+    // The converged probe runs before the child recursion and the blob sweep: a
     // digest-matching HEAD means the downstream validated this manifest's
-    // references at PUT time, so its children and blobs are already present. A
-    // subject-bearing manifest must always PUT, since only the PUT's
-    // `OCI-Subject` response reveals whether the referrers fallback is needed.
-    if manifest.subject.is_none()
+    // references at PUT time, so only a tag push still PUTs, to carry its
+    // timestamp. A subject-bearing manifest must always PUT, since only the
+    // PUT's `OCI-Subject` response reveals whether the referrers fallback is needed.
+    let converged = manifest.subject.is_none()
         && ctx
             .downstream
             .registry_client
@@ -115,20 +116,20 @@ async fn push_reached(
                 accepted_types: manifest_accept_types(),
             })
             .await
-            .is_ok_and(|head| head.digest.as_ref() == Some(digest))
-    {
+            .is_ok_and(|head| head.digest.as_ref() == Some(digest));
+    if converged && tag.is_none() {
         info!(
             namespace = %ctx.namespace,
             %digest,
-            ?tag,
             "Downstream already holds this manifest; skipping PUT (converged)"
         );
         return Ok(PushOutcome::Converged);
     }
 
-    push_child_manifests(ctx, pushed, &manifest, digest).await?;
-
-    push_blobs(ctx, &manifest).await?;
+    if !converged {
+        push_child_manifests(ctx, pushed, &manifest, digest).await?;
+        push_blobs(ctx, &manifest).await?;
+    }
 
     let fallback_subject = manifest
         .subject
@@ -208,6 +209,9 @@ async fn push_reached(
         .await?;
     }
 
+    if converged {
+        return Ok(PushOutcome::Converged);
+    }
     Ok(PushOutcome::Pushed)
 }
 
