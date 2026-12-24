@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind; scrub reaps the rest at the end of its run.
 - `angos prune` keeps a child manifest pushed after the index naming it for as long as the index resolves, instead of deleting it as untagged content before scrub records its pin.
 - `angos scrub` verifies each blob reference with one existence check, so its time no longer grows quadratically with the number of revisions sharing a layer.
+- A job whose worker dies before it finishes spends one of its `max_attempts` when another worker takes it over, so the queue dead-letters a job that keeps crashing its worker instead of running it forever.
 
 ### Security
 

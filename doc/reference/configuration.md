@@ -267,12 +267,12 @@ only the tunables below.
 |---|---|---|---|
 | `pending_refresh_interval_secs` | u64 | `15` | How often the server refreshes the `angos_job_queue_pending` gauge. Must be at least `5` (sub-5s ticks induce LIST storms on S3). |
 | `pending_ready_horizon_secs` | u64 | `600` | Readiness horizon for the `angos_job_queue_pending` gauge. Only envelopes whose `not_before` falls within `[..., now + horizon]` are counted. Set comfortably larger than your worker pod startup time so KEDA has lead time to scale up before the work becomes claimable. |
-| `max_attempts` | u32 | `5` | Times a failing job is retried before it is dead-lettered. |
+| `max_attempts` | u32 | `5` | Runs a job gets before the queue dead-letters it: each failure counts, and so does a run whose worker stopped before it finished. |
 | `retry_backoff_min_ms` | u64 | `100` | First retry backoff delay; the exponential schedule grows from here. |
 | `retry_backoff_max_ms` | u64 | `10000` | Ceiling on the exponential retry backoff. |
 | `claim_ttl_secs` | u64 | `60` | Lease on a job claim, in seconds. A crashed worker's jobs are taken over after this long; the holder refreshes the lease at a third of it. Minimum `3`. |
 
-> **Crash takeover is bounded by `claim_ttl_secs`.** A worker that claims a job leases the job's claim key for `claim_ttl_secs` and refreshes the lease at a third of it. If the holder dies mid-job, another worker takes the claim over once the lease lapses and re-runs the job; handlers are idempotent, so the re-run duplicates work at worst. Transient refresh errors are tolerated while the last verified lease still covers the holder.
+> **Crash takeover is bounded by `claim_ttl_secs`.** A worker that claims a job leases the job's claim key for `claim_ttl_secs` and refreshes the lease at a third of it. If the holder dies mid-job, another worker takes the claim over once the lease lapses and re-runs the job after a retry backoff; handlers are idempotent, so the re-run duplicates work at worst. The run that died counts against `max_attempts`, so the queue dead-letters a job that keeps crashing its worker instead of running it forever. A shutdown that outlasts its grace period likewise costs each job it cuts short one attempt. Transient refresh errors are tolerated while the last verified lease still covers the holder.
 
 See [Enable Durable Cache Jobs](../how-to/durable-cache-jobs.md) for a full
 setup guide including `angos worker` invocation and KEDA autoscaling.

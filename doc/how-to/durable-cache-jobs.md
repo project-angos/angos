@@ -171,7 +171,8 @@ config load (sub-5s ticks induce LIST storms on S3).
 
 **Backoff schedule:** Failed jobs are retried with exponential backoff:
 `min(100 ms × 2^attempts, 10 s)`, where `attempts` counts the failures so
-far. With the default 5-attempt budget a job retries 4 times with delays of
+far, including runs whose worker died before they finished.
+With the default 5-attempt budget a job retries 4 times with delays of
 200 ms, 400 ms, 800 ms and 1.6 s (3 seconds total) before being moved to the
 dead-letter queue.
 

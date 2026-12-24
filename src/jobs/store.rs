@@ -490,6 +490,8 @@ pub struct JobClaim {
     lost: CancellationToken,
     refresher: JoinHandle<()>,
     _reservation: Reservation,
+    /// Won over a lapsed holder's record, whose run never finished.
+    taken_over: bool,
 }
 
 impl Drop for JobClaim {
@@ -829,9 +831,10 @@ impl JobStore {
     }
 
     /// Try to claim `lock_key`: a held unexpired claim yields `None`, a lapsed
-    /// one is deleted and re-created. The takeover is deliberately unfenced, so
-    /// racing claimants may both execute until each loser's refresher notices,
-    /// costing a duplicate run of an idempotent handler and never a lost job.
+    /// one is deleted, re-created and marked taken over. The takeover is
+    /// deliberately unfenced, so racing claimants may both execute until each
+    /// loser's refresher notices, costing a duplicate run of an idempotent
+    /// handler and never a lost job.
     async fn try_claim(
         &self,
         lock_key: &LockKey,
@@ -840,7 +843,8 @@ impl JobStore {
         let key = job_claim_path(lock_key);
         let instance = Uuid::new_v4().to_string();
         let mut stamped_until = self.acquire_claim(&key, &instance).await?;
-        if stamped_until.is_none() {
+        let taken_over = stamped_until.is_none();
+        if taken_over {
             if !self.claim_is_stale(&key).await? {
                 return Ok(None);
             }
@@ -865,6 +869,7 @@ impl JobStore {
             lost,
             refresher,
             _reservation: reservation,
+            taken_over,
         }))
     }
 
@@ -903,24 +908,16 @@ impl JobStore {
         }
     }
 
-    /// Advisory acquisition: lose to a fresh foreign record, otherwise put our
-    /// record, settle, and win only if the read-back still carries this instance.
+    /// Advisory acquisition: lose to any record, leaving a lapsed one to
+    /// [`Self::try_claim`]'s takeover, otherwise put our record, settle, and
+    /// win only if the read-back still carries this instance.
     async fn put_claim_advisory(
         &self,
         key: &str,
         instance: &str,
     ) -> Result<Option<DateTime<Utc>>, Error> {
-        match self.store.get(key).await {
-            Ok(raw) => {
-                if let Ok(record) = serde_json::from_slice::<ClaimRecord>(&raw)
-                    && record.instance != instance
-                    && record.expires_at >= Utc::now()
-                {
-                    return Ok(None);
-                }
-            }
-            Err(StorageError::NotFound) => {}
-            Err(e) => return Err(Error::from(e)),
+        if self.store.exists(key).await? {
+            return Ok(None);
         }
         let (_, body) = claim_body(instance, self.claim_ttl_secs)?;
         self.store.put(key, body).await?;
@@ -1082,7 +1079,8 @@ impl JobStore {
 
     /// Walk the ready pending keys and claim the first one that is free, the
     /// oldest [`CLAIM_SPREAD`] from a random offset so concurrent claimants do
-    /// not all race for the queue head. The first key scheduled in the future
+    /// not all race for the queue head; a job won from a lapsed claim is
+    /// failed over instead of run. The first key scheduled in the future
     /// ends the walk and is reported as `next_ready`. A claim that leaves other
     /// ready keys wakes a sibling loop, so a burst found by polling ramps up.
     async fn try_claim_one(&self, queue: Queue) -> Result<ClaimOutcome, Error> {
@@ -1131,6 +1129,25 @@ impl JobStore {
                         "Failed to retire dedup index at claim"
                     );
                     self.release_claim(claim).await;
+                    continue;
+                }
+                // The lapsed holder's run never finished: it spends an attempt,
+                // so a job that kills its worker dead-letters.
+                if claim.taken_over {
+                    warn!(
+                        lock_key = %envelope.lock_key,
+                        "job queue: took over a lapsed claim; counting its run as a failed attempt"
+                    );
+                    let claimed = ClaimedJob {
+                        envelope,
+                        storage_key,
+                        claim,
+                    };
+                    self.fail(
+                        claimed,
+                        "the worker running the job stopped before it finished",
+                    )
+                    .await?;
                     continue;
                 }
                 debug!(
