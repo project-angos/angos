@@ -39,8 +39,8 @@ fn whole_blob_response(
 ///
 /// The two stores may be separate backends, so each write stands alone. Byte
 /// presence is the dedup gate and the grant is idempotent, so a retry after a
-/// partial fill re-grants without re-fetching; a crash before the grant leaves
-/// the bytes for scrub to reclaim.
+/// partial fill re-grants without storing the bytes twice; a crash before the
+/// grant leaves the bytes for scrub to reclaim.
 pub async fn cache_blob(
     blob_store: &BlobStore,
     metadata_store: &MetadataStore,
@@ -101,6 +101,25 @@ pub async fn cache_blob(
 }
 
 impl Registry {
+    /// Whether `namespace` may read its local copy of `digest`. A pull-through
+    /// namespace needs the `own` key a verified cache fill grants, since its
+    /// manifest fills also reference digests nobody fetched for it.
+    pub async fn can_read_local(
+        &self,
+        namespace: &Namespace,
+        digest: &Digest,
+    ) -> Result<bool, Error> {
+        if self
+            .resolver
+            .resolve(namespace)
+            .is_some_and(Repository::is_pull_through)
+        {
+            self.metadata_store.owns(namespace, digest).await
+        } else {
+            self.metadata_store.can_read(namespace, digest).await
+        }
+    }
+
     /// `HEAD /v2/<name>/blobs/<digest>`: the blob's descriptor, no body.
     #[instrument]
     pub async fn handle_head_blob(
@@ -108,8 +127,7 @@ impl Registry {
         request: HeadBlobRequest,
     ) -> Result<BlobDescriptor, Error> {
         let has_access = self
-            .metadata_store
-            .can_read(&request.namespace, &request.digest)
+            .can_read_local(&request.namespace, &request.digest)
             .await?;
         // A namespace no `[repository]` entry matches has no upstream, so it
         // serves what it owns and nothing else.
@@ -313,8 +331,7 @@ impl Registry {
         let repository_name = repository_name(repository);
 
         let has_access = self
-            .metadata_store
-            .can_read(&request.namespace, &request.digest)
+            .can_read_local(&request.namespace, &request.digest)
             .await?;
 
         let response = match repository.filter(|repository| repository.is_pull_through()) {
@@ -961,6 +978,80 @@ mod tests {
             before + 1,
             "a redirected pull of a cached blob counts one pull-through hit"
         );
+    }
+
+    /// A pull-through manifest fill references digests it never fetched, so a
+    /// layer another namespace stores later is still the upstream's to serve.
+    #[tokio::test]
+    async fn a_pull_through_namespace_serves_only_blobs_it_fetched() {
+        let upstream = MockServer::start().await;
+        let config = Config {
+            upstream: vec![test_client_config(upstream.uri())],
+            ..Default::default()
+        };
+        let cache_backend = CacheConfig::Memory.to_backend().unwrap();
+        let repository = Repository::new(
+            "mirror",
+            &config,
+            &cache_backend,
+            DEFAULT_MAX_MANIFEST_SIZE_BYTES,
+        )
+        .await
+        .unwrap();
+        let resolver = single_repo_resolver("mirror", repository);
+
+        for_each_backend(async |test_case| {
+            let metadata_store = test_case.metadata_store();
+            let registry = Registry::new(
+                test_case.blob_store(),
+                metadata_store.clone(),
+                resolver.clone(),
+                RegistryConfig::new(test_job_store(&metadata_store)),
+            );
+            let namespace = Namespace::new("mirror/app").unwrap();
+            let manifest = Digest::sha256_of_bytes(b"upstream manifest");
+            let content = b"a layer another namespace pushed";
+            let digest = Digest::sha256_of_bytes(content);
+            metadata_store
+                .pin_references(
+                    &namespace,
+                    &[(digest.clone(), LinkKind::ReferencedBy(manifest.clone()))],
+                )
+                .await
+                .unwrap();
+            metadata_store
+                .put_revision(&namespace, &manifest, None, None)
+                .await
+                .unwrap();
+            put_blob_direct(&test_case.blob_store(), content).await;
+            assert!(
+                metadata_store.can_read(&namespace, &digest).await.unwrap(),
+                "the pin must count as a reference, or nothing here is tested"
+            );
+
+            let head = registry
+                .handle_head_blob(HeadBlobRequest {
+                    namespace: namespace.clone(),
+                    digest: digest.clone(),
+                    accepted_types: Vec::new(),
+                })
+                .await;
+            assert!(matches!(head, Err(Error::BlobUnknown)), "got: {head:?}");
+            let get = registry
+                .handle_get_blob(
+                    None,
+                    GetBlobRequest {
+                        namespace,
+                        digest,
+                        accepted_types: Vec::new(),
+                        range: None,
+                    },
+                    false,
+                )
+                .await;
+            assert!(matches!(get, Err(Error::BlobUnknown)));
+        })
+        .await;
     }
 
     /// Upload-session directories still staged under `namespace`.

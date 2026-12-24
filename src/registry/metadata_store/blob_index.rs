@@ -136,6 +136,15 @@ impl MetadataStore {
             .await
     }
 
+    /// Whether `namespace` holds the `own` key on `digest`, granted by an
+    /// upload, a mount or a cache fill.
+    pub async fn owns(&self, namespace: &Namespace, digest: &Digest) -> Result<bool, Error> {
+        Ok(self
+            .object_store()
+            .exists(&digest.blob_ref_own_path(namespace))
+            .await?)
+    }
+
     /// Whether `namespace` holds a live reference to `digest`: read
     /// authorization for its bytes, and the ownership a push must already
     /// hold to reference them. Writers never remove reference keys, so a raw
@@ -144,11 +153,7 @@ impl MetadataStore {
     /// counts only while [`Self::reference_backed`] vouches for it, or a stale
     /// manifest reference would resurrect a blob the namespace deleted.
     pub async fn can_read(&self, namespace: &Namespace, digest: &Digest) -> Result<bool, Error> {
-        if self
-            .object_store()
-            .exists(&digest.blob_ref_own_path(namespace))
-            .await?
-        {
+        if self.owns(namespace, digest).await? {
             return Ok(true);
         }
         for entry in &self.listed_ref_entries(namespace, digest).await? {

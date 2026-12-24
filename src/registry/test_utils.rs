@@ -412,7 +412,11 @@ pub async fn get_blob(
     digest: &Digest,
     range: Option<RequestRange>,
 ) -> Result<Response<ResponseBody>, Error> {
-    let has_access = registry.metadata_store.can_read(namespace, digest).await?;
+    let has_access = if repository.is_pull_through() {
+        registry.metadata_store.owns(namespace, digest).await?
+    } else {
+        registry.metadata_store.can_read(namespace, digest).await?
+    };
     let request = GetBlobRequest {
         namespace: namespace.clone(),
         digest: digest.clone(),

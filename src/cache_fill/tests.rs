@@ -3,26 +3,64 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use url::Url;
-use wiremock::matchers::method;
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use angos_cache::Config as CacheConfig;
 use angos_mtls_client::ClientTls;
-use angos_oci::Namespace;
+use angos_oci::{Digest, Namespace};
 
 use crate::cache_fill::{CACHE_ACTOR, CacheFillJobHandler, build_envelope};
 use crate::event_webhook::config::{DeliveryPolicy, EventWebhookConfig};
 use crate::event_webhook::dispatcher::EventDispatcher;
 use crate::event_webhook::event::EventKind;
 use crate::jobs::store::JobHandler;
+use crate::registry::Error as RegistryError;
+use crate::registry::Repository;
+use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
+use crate::registry::repository::Config;
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::registry::test_utils::{
-    FsTestStack, create_test_repositories, fs_test_stack, put_blob_direct,
+    FsTestStack, fs_test_stack, put_blob_direct, single_repo_resolver,
 };
+use crate::test_fixtures::client::test_client_config;
 
-/// The grant path (bytes already cached) makes the blob visible to the
-/// namespace and must emit one `blob.push` with the internal `cache` actor.
+/// A resolver over `mirror`, a pull-through repository of `upstream`.
+async fn mirror(upstream: &MockServer) -> Arc<RepositoryResolver> {
+    let config = Config {
+        upstream: vec![test_client_config(upstream.uri())],
+        ..Default::default()
+    };
+    let cache_backend = CacheConfig::Memory.to_backend().unwrap();
+    let repository = Repository::new(
+        "mirror",
+        &config,
+        &cache_backend,
+        DEFAULT_MAX_MANIFEST_SIZE_BYTES,
+    )
+    .await
+    .unwrap();
+    single_repo_resolver("mirror", repository)
+}
+
+/// An upstream serving `content` as the blob `mirror/app` pulls.
+async fn upstream_serving(content: &[u8]) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/app/blobs/{}",
+            Digest::sha256_of_bytes(content)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A fill makes the blob visible to the namespace and emits one `blob.push`
+/// with the internal `cache` actor.
 #[tokio::test]
-async fn cache_fill_grant_emits_blob_push_with_internal_actor() {
+async fn cache_fill_emits_blob_push_with_internal_actor() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
@@ -48,15 +86,13 @@ async fn cache_fill_grant_emits_blob_push_with_internal_actor() {
         metadata_store,
         blob_store,
     } = fs_test_stack();
-    let resolver = Arc::new(
-        RepositoryResolver::new(create_test_repositories())
-            .expect("test repositories must not have overlapping prefixes"),
-    );
-    let namespace = Namespace::new("test-repo/cached").unwrap();
-    let digest = put_blob_direct(blob_store.as_ref(), b"already cached bytes").await;
+    let content = b"upstream blob bytes";
+    let upstream = upstream_serving(content).await;
+    let namespace = Namespace::new("mirror/app").unwrap();
+    let digest = Digest::sha256_of_bytes(content);
 
     let handler = CacheFillJobHandler::new(
-        resolver,
+        mirror(&upstream).await,
         blob_store,
         metadata_store.clone(),
         Some(Arc::new(dispatcher)),
@@ -65,11 +101,7 @@ async fn cache_fill_grant_emits_blob_push_with_internal_actor() {
     handler.execute(&envelope).await.expect("cache fill");
 
     assert!(
-        metadata_store
-            .as_ref()
-            .can_read(&namespace, &digest)
-            .await
-            .unwrap(),
+        metadata_store.owns(&namespace, &digest).await.unwrap(),
         "the fill must grant the namespace a reference"
     );
 
@@ -81,5 +113,36 @@ async fn cache_fill_grant_emits_blob_push_with_internal_actor() {
     assert_eq!(
         event["actor"]["internal"], CACHE_ACTOR,
         "cache-fill events must carry the internal actor; got {event}"
+    );
+}
+
+/// Bytes another namespace stored are no proof the upstream holds them, so a
+/// fill the upstream cannot serve grants nothing.
+#[tokio::test]
+async fn a_fill_grants_no_stored_bytes_the_upstream_does_not_serve() {
+    let stack = fs_test_stack();
+    let upstream = MockServer::start().await;
+    let digest = put_blob_direct(&stack.blob_store, b"another tenant's private layer").await;
+    let namespace = Namespace::new("mirror/app").unwrap();
+
+    let handler = CacheFillJobHandler::new(
+        mirror(&upstream).await,
+        stack.blob_store.clone(),
+        stack.metadata_store.clone(),
+        None,
+    );
+    let result = handler.fill(&namespace, &digest).await;
+
+    assert!(
+        matches!(result, Err(RegistryError::BlobUnknown)),
+        "got: {result:?}"
+    );
+    assert!(
+        !stack
+            .metadata_store
+            .can_read(&namespace, &digest)
+            .await
+            .unwrap(),
+        "the namespace must not read bytes its upstream never served"
     );
 }

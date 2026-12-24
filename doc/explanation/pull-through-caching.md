@@ -165,6 +165,10 @@ sequenceDiagram
 > This doubles upstream bandwidth usage for uncached blobs.
 > For rate-limited upstreams (e.g., Docker Hub), consider pre-warming your cache during off-peak hours.
 
+A namespace serves a blob from the cache only once its own cache fill has fetched that blob from the
+upstream and checked its digest. Angos still downloads a layer another namespace already stores, once
+per namespace, and keeps the stored copy: an upstream cannot claim a blob it does not serve.
+
 ---
 
 ## Streaming Architecture

@@ -92,7 +92,7 @@ impl Registry {
         source: &Namespace,
     ) -> Result<Option<Digest>, Error> {
         if self.blob_store.size(&mount.digest).await.is_err()
-            || !self.metadata_store.can_read(source, &mount.digest).await?
+            || !self.can_read_local(source, &mount.digest).await?
         {
             return Ok(None);
         }
@@ -123,7 +123,7 @@ impl Registry {
         }
 
         if let Some(from) = &mount.from {
-            let readable = self.metadata_store.can_read(from, &mount.digest).await?;
+            let readable = self.can_read_local(from, &mount.digest).await?;
             return Ok(if readable {
                 vec![from.clone()]
             } else {

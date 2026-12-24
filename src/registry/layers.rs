@@ -65,9 +65,9 @@ impl Registry {
             .resolver
             .resolve(&namespace)
             .filter(|repository| repository.is_pull_through());
-        if !self.metadata_store.can_read(&namespace, &digest).await? {
-            // A pull-through namespace can have lost the grant its manifest
-            // pull made; the upstream decides, as it does for a blob GET.
+        if !self.can_read_local(&namespace, &digest).await? {
+            // A pull-through namespace reads only what it fetched; the upstream
+            // decides the rest, as it does for a blob GET.
             let upstream = upstream.ok_or(Error::BlobUnknown)?;
             upstream.head_blob(&[], &namespace, &digest).await?;
             self.dispatch_cache_fill(&namespace, &digest).await;
@@ -76,8 +76,8 @@ impl Registry {
         let Some(listing) = self.metadata_store.read_listing(&digest).await? else {
             match self.blob_store.size(&digest).await {
                 Ok(_) => {}
-                // A pull-through manifest pull links its layers before their
-                // bytes are fetched; fetch them, and a later poll indexes them.
+                // Owned but the bytes are gone: fetch them again, and a later
+                // poll indexes them.
                 Err(Error::BlobUnknown) if upstream.is_some() => {
                     self.dispatch_cache_fill(&namespace, &digest).await;
                     return Ok(LayerEntries::Indexing);
@@ -257,7 +257,7 @@ impl Registry {
         digest: &Digest,
         path: &str,
     ) -> Result<(Listing, LayerEntry), Error> {
-        if !self.metadata_store.can_read(namespace, digest).await? {
+        if !self.can_read_local(namespace, digest).await? {
             return Err(Error::BlobUnknown);
         }
         let Some(Indexed::Listing(listing)) = self.metadata_store.read_listing(digest).await?
