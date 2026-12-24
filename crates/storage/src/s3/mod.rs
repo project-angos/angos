@@ -231,21 +231,22 @@ impl Backend {
                 return Ok((buf, Some(permit)));
             }
             let id = ensure_upload_id(&self.client, upload_id, key).await?;
-            self.upload_buffered_part(key, &id, parts, buf).await?;
+            let size = buf.len() as u64;
+            let body: ByteStream = Box::pin(stream::once(async move { Ok(Bytes::from(buf)) }));
+            self.upload_part(key, &id, parts, size, body).await?;
         }
     }
 
-    /// Uploads `data` as the next part.
-    async fn upload_buffered_part(
+    /// Uploads the `size` bytes of `body` as the next part.
+    async fn upload_part(
         &self,
         key: &str,
         upload_id: &str,
         parts: &mut Vec<UploadedPart>,
-        data: Vec<u8>,
+        size: u64,
+        body: ByteStream,
     ) -> Result<(), Error> {
         let part_number = next_part_number(parts)?;
-        let size = data.len() as u64;
-        let body: ByteStream = Box::pin(stream::once(async move { Ok(Bytes::from(data)) }));
         let e_tag = self
             .client
             .upload_part_streaming(key, upload_id, part_number, size, body)
@@ -451,19 +452,12 @@ impl ObjectStore for Backend {
                 Err(Error::NotFound) => self.client.put_object(key, Bytes::new()).await?,
                 Err(e) => return Err(e),
             },
-            (None, _) => {
-                // A `PUT`, as a server-side copy can report success over an
-                // empty object.
-                let _permit = self.reserve_part_buffer().await?;
-                let data = self.client.read(&read_key).await?;
-                self.client.put_object(key, Bytes::from(data)).await?;
-                let _ = self.client.delete_object(&read_key).await;
-            }
+            (None, _) => self.move_object(&read_key, key).await?,
             (Some(upload_id), staged) => {
                 if staged > 0 {
-                    let _permit = self.reserve_part_buffer().await?;
-                    let data = self.client.read(&read_key).await?;
-                    self.upload_buffered_part(key, &upload_id, &mut parts, data)
+                    let staged = self.client.get_object(&read_key, None).await?;
+                    let body: ByteStream = Box::pin(ReaderStream::new(staged.body));
+                    self.upload_part(key, &upload_id, &mut parts, staged.content_length, body)
                         .await?;
                 }
 

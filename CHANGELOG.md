@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The Kustomize manifests under `contrib/kubernetes/` run `ghcr.io/project-angos/angos:1.14.0` instead of 1.8.0, which could not read their `configmap:` config source, and a release build fails when they name another version.
 - The Docker Compose example sets `default = "allow"` on its two pull-through repositories, which the retired `default_allow` key left denying every request.
 - While Redis is unreachable, a cache call gives up within about a second instead of waiting out a full reconnect schedule, and concurrent calls share one connection attempt instead of queueing.
+- The S3 client sends a request body over 1 MiB as `UNSIGNED-PAYLOAD` instead of hashing it on every attempt, and completing an S3 upload streams its staged remainder into the last part or copies it server-side instead of reading it into memory.
 
 ### Security
 
