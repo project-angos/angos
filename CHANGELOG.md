@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The layer entries endpoint answers `422 Unprocessable Entity` for a layer the indexer cannot walk, instead of enqueueing a new index job on every request, until `angos reconcile index --force` walks it again.
 - The layer view of the web UI stops polling once you leave it.
 - A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind; scrub reaps the rest at the end of its run.
+- `angos prune` keeps a child manifest pushed after the index naming it for as long as the index resolves, instead of deleting it as untagged content before scrub records its pin.
 
 ### Security
 

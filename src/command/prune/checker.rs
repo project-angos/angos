@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -266,6 +266,7 @@ impl RetentionChecker {
     ) -> Result<(), Error> {
         // Requeues first: the queue then spans one subtree, not the listing.
         let mut requeued: VecDeque<Digest> = VecDeque::new();
+        let mut index_parents = None;
 
         let mut revisions = pin!(self.metadata_store.stream_revisions(namespace));
         loop {
@@ -278,7 +279,7 @@ impl RetentionChecker {
             };
 
             match self
-                .process_orphan_revision(namespace, &digest, rankings, sink)
+                .process_orphan_revision(namespace, &digest, rankings, &mut index_parents, sink)
                 .await
             {
                 Ok(unpinned) => {
@@ -304,6 +305,7 @@ impl RetentionChecker {
         namespace: &Namespace,
         digest: &Digest,
         rankings: &Rankings,
+        index_parents: &mut Option<HashMap<Digest, Vec<Digest>>>,
         sink: &dyn ActionSink,
     ) -> Result<Vec<Digest>, Error> {
         // A missing blob index means "no links"; any other read failure must
@@ -347,6 +349,24 @@ impl RetentionChecker {
         )? {
             return Ok(Vec::new());
         }
+        // A permissive push records no pin for a child the namespace did not
+        // hold yet, so an index revision naming it pins it all the same.
+        let index_parents = match index_parents {
+            Some(parents) => parents,
+            None => index_parents.insert(self.index_parents(namespace).await?),
+        };
+        if let Some(parents) = index_parents.get(digest) {
+            for parent in parents {
+                let link = LinkKind::ReferencedBy(parent.clone());
+                if self
+                    .metadata_store
+                    .reference_backed(namespace, &link, digest)
+                    .await?
+                {
+                    return Ok(Vec::new());
+                }
+            }
+        }
 
         // Read before the delete reclaims the body naming them: an index's
         // children and a subject lose the pin it held.
@@ -377,6 +397,28 @@ impl RetentionChecker {
         })
         .await?;
         Ok(unpinned)
+    }
+
+    /// Each manifest the namespace's index revisions name, with the indexes
+    /// naming it.
+    async fn index_parents(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<HashMap<Digest, Vec<Digest>>, Error> {
+        let mut parents: HashMap<Digest, Vec<Digest>> = HashMap::new();
+        let mut revisions = pin!(self.metadata_store.stream_revisions(namespace));
+        while let Some(index) = revisions.try_next().await? {
+            let Some(manifest) = read_manifest(&self.blob_store, &index).await? else {
+                continue;
+            };
+            let Content::Index { manifests } = manifest.content else {
+                continue;
+            };
+            for child in manifests {
+                parents.entry(child.digest).or_default().push(index.clone());
+            }
+        }
+        Ok(parents)
     }
 
     /// Pinned by a parent, so reclaimed with it rather than judged on its own:
@@ -500,7 +542,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use angos_mtls_client::ClientTls;
-    use angos_oci::{Digest, Namespace, Tag};
+    use angos_oci::{Digest, Namespace, Reference, Tag};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -514,6 +556,7 @@ mod tests {
     use crate::event_webhook::event::EventKind;
     use crate::jobs::store::{ClaimMode, JobStore};
     use crate::policy::{CelRule, RetentionPolicy};
+    use crate::registry::manifest::{ReferencePolicy, StoreManifest};
     use crate::registry::metadata_store::LinkMetadata;
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
@@ -733,6 +776,52 @@ mod tests {
 
             run(test_case, Some(KEEP_TAGGED), &namespace).await;
             assert!(metadata_store.read_link(&namespace, &child).await.is_err());
+        })
+        .await;
+    }
+
+    /// A child pushed by digest after its index carries no recorded pin, yet
+    /// lives while the index resolves and goes with it.
+    #[tokio::test]
+    async fn index_child_pushed_after_its_index_follows_the_index() {
+        for_each_backend(async |test_case| {
+            let namespace = Namespace::new("test-repo/app").unwrap();
+            let push = async |reference: Reference, body: &[u8]| {
+                test_case
+                    .registry()
+                    .store_manifest(
+                        StoreManifest {
+                            namespace: &namespace,
+                            reference: &reference,
+                            content_type: None,
+                            created_tags: &[],
+                            reference_policy: ReferencePolicy::Permissive,
+                            created_at: None,
+                            repository: None,
+                            actor: None,
+                        },
+                        body,
+                    )
+                    .await
+                    .unwrap()
+            };
+            push(Reference::Tag(Tag::new("latest").unwrap()), TEST_INDEX).await;
+            let child_digest = Digest::sha256_of_bytes(TEST_MANIFEST);
+            push(Reference::Digest(child_digest.clone()), TEST_MANIFEST).await;
+            let child = LinkKind::Digest(child_digest);
+            let metadata_store = test_case.metadata_store();
+
+            run(test_case, Some(KEEP_TAGGED), &namespace).await;
+            assert!(
+                metadata_store.read_link(&namespace, &child).await.is_ok(),
+                "the child of a tagged index must survive"
+            );
+
+            run(test_case, Some(KEEP_NOTHING), &namespace).await;
+            assert!(
+                metadata_store.read_link(&namespace, &child).await.is_err(),
+                "the child must go with its index"
+            );
         })
         .await;
     }
