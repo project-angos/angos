@@ -367,20 +367,10 @@ impl Registry {
             .await
         })
         .await?;
-        // A local copy counts as pulled, stale or not, as the GET's read of it
-        // does.
-        if !matches!(serveable, ServeLocal::Miss) {
-            self.record_manifest_pull(
-                &request.namespace,
-                &LinkKind::from(&request.reference),
-                client,
-            )
-            .await?;
-        }
 
         // The freshness check above decided: fetch, with no second local read
         // or upstream check.
-        serve_cached(upstream, serveable, async || {
+        let served = serve_cached(upstream, serveable, async || {
             let body = self
                 .fetch_upstream_manifest(
                     upstream,
@@ -408,7 +398,14 @@ impl Registry {
                 length: bytes.len() as u64,
             })
         })
-        .await
+        .await?;
+        self.record_manifest_pull(
+            &request.namespace,
+            &LinkKind::from(&request.reference),
+            client,
+        )
+        .await?;
+        Ok(served)
     }
 
     /// Record one pull of `link` once the request has committed to serving it,
@@ -489,7 +486,7 @@ impl Registry {
             reference,
             ..
         } = request;
-        let local = self.get_local_manifest(namespace, reference, client).await;
+        let local = self.read_local_manifest(namespace, reference).await;
         let serveable = serveable_cached(local, async |body| {
             needs_upstream_pull(
                 upstream,
@@ -501,10 +498,13 @@ impl Registry {
             .await
         })
         .await?;
-        serve_cached(upstream, serveable, async || {
+        let served = serve_cached(upstream, serveable, async || {
             self.fetch_upstream_manifest(upstream, request).await
         })
-        .await
+        .await?;
+        self.record_manifest_pull(namespace, &LinkKind::from(reference), client)
+            .await?;
+        Ok(served)
     }
 
     /// The upstream's manifest for `request`, stored in the cache on the way
@@ -577,9 +577,21 @@ impl Registry {
         reference: &Reference,
         client: &EventActor,
     ) -> Result<ManifestGet, Error> {
-        let blob_link = LinkKind::from(reference);
-        let link = self.metadata_store.read_link(namespace, &blob_link).await?;
-        self.record_manifest_pull(namespace, &blob_link, client)
+        let manifest = self.read_local_manifest(namespace, reference).await?;
+        self.record_manifest_pull(namespace, &LinkKind::from(reference), client)
+            .await?;
+        Ok(manifest)
+    }
+
+    /// The stored manifest `reference` names, read without recording a pull.
+    async fn read_local_manifest(
+        &self,
+        namespace: &Namespace,
+        reference: &Reference,
+    ) -> Result<ManifestGet, Error> {
+        let link = self
+            .metadata_store
+            .read_link(namespace, &LinkKind::from(reference))
             .await?;
 
         // A tag entry can outlive its manifest, whose bytes wait for the
@@ -2476,6 +2488,60 @@ mod tests {
         let waited = started.elapsed();
         assert!(waited < UPSTREAM_CHECK_TIMEOUT * 2, "waited {waited:?}");
         assert_eq!(pull_through_count(REPOSITORY, "stale"), 1);
+    }
+
+    /// A pull-through miss records its pull, GET and HEAD alike, so retention
+    /// does not read an image pulled once as never pulled.
+    #[tokio::test]
+    async fn a_pull_through_miss_records_one_pull() {
+        const REPOSITORY: &str = "pull-through-stamps";
+        let namespace = Namespace::new(REPOSITORY).unwrap();
+        let (content, _) = create_raw_test_manifest();
+
+        for head in [false, true] {
+            let test_case = FSRegistryTestCase::new();
+            let stamps = Arc::new(AtomicUsize::new(0));
+            let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
+                test_case.metadata_store().object_store().clone(),
+                CountAtimeStamps {
+                    dir: namespace.tag_atime_entry_dir(&Tag::new("latest").unwrap()),
+                    stamps: stamps.clone(),
+                },
+            ));
+            let registry = create_test_registry_recording_pulls(
+                test_case.blob_store(),
+                metadata_store_over(hooked),
+            );
+            let upstream = MockServer::start().await;
+            mount_manifest_without_digest_header(&upstream, REPOSITORY, "latest", &content).await;
+            let repository = pull_through_repository(&upstream, REPOSITORY).await;
+
+            if head {
+                let request = HeadManifestRequest {
+                    namespace: namespace.clone(),
+                    reference: latest(),
+                    accepted_types: Vec::new(),
+                };
+                registry
+                    .head_cached_manifest(&repository, &request, false, &EventActor::default())
+                    .await
+                    .unwrap();
+            } else {
+                get_manifest(
+                    &registry,
+                    Some(&repository),
+                    &[],
+                    &namespace,
+                    latest(),
+                    false,
+                    &EventActor::default(),
+                )
+                .await
+                .unwrap();
+            }
+
+            assert_eq!(stamps.load(Ordering::SeqCst), 1, "head: {head}");
+        }
     }
 
     /// A delete cascades the manifest's config, layer and child links, which it can
