@@ -344,6 +344,9 @@ own memory whatever this setting, so a write to Redis cannot plant a signing key
 | `url`        | string | required | Redis URL (e.g., `"redis://localhost:6379"`) |
 | `key_prefix` | string | required | Prefix for cache keys                        |
 
+While Redis is unreachable, a cache call gives up after two connection attempts
+of at most 500 ms each, and Angos requests the upstream token as on a miss.
+
 ---
 
 ## Blob Storage (`blob_store`)

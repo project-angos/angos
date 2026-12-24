@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Uploads to S3 hold at most 8 part buffers per replica, so upload memory stays under 8 × `multipart_part_size` and further uploads wait instead of exhausting memory.
 - The Kustomize manifests under `contrib/kubernetes/` run `ghcr.io/project-angos/angos:1.14.0` instead of 1.8.0, which could not read their `configmap:` config source, and a release build fails when they name another version.
 - The Docker Compose example sets `default = "allow"` on its two pull-through repositories, which the retired `default_allow` key left denying every request.
+- While Redis is unreachable, a cache call gives up within about a second instead of waiting out a full reconnect schedule, and concurrent calls share one connection attempt instead of queueing.
 
 ### Security
 
