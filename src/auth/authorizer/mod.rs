@@ -60,6 +60,20 @@ impl Authorizer {
         request: &Parts,
         registry: &Registry,
     ) -> Result<(), Error> {
+        if let Some(webhook) = self.enforce_policies(action, identity, registry)? {
+            enforce_webhook(webhook, action, identity, request).await?;
+        }
+        Ok(())
+    }
+
+    /// The access-policy half of [`Self::authorize_request`]: on an allow, the
+    /// webhook that must still agree, if any.
+    fn enforce_policies(
+        &self,
+        action: &Action,
+        identity: &ClientIdentity,
+        registry: &Registry,
+    ) -> Result<Option<&WebhookAuthorizer>, Error> {
         let namespace = action.namespace();
         let repository =
             namespace.and_then(|namespace| registry.repository_for_namespace(namespace));
@@ -78,14 +92,10 @@ impl Authorizer {
         // A namespace no `[repository]` declares has no repository policy and no
         // repository webhook, so the global webhook gates it as it does a request
         // carrying no namespace at all.
-        if let (Some(repository), Some(namespace)) = (repository, namespace) {
-            self.authorize_namespace_request(repository, namespace, action, identity, request)
-                .await?;
-        } else if let Some(webhook) = &self.global_authorization_webhook {
-            enforce_webhook(webhook, "global webhook", action, identity, request).await?;
-        }
-
-        Ok(())
+        let (Some(repository), Some(namespace)) = (repository, namespace) else {
+            return Ok(self.global_authorization_webhook.as_deref());
+        };
+        self.enforce_namespace_policies(repository, namespace, action, identity)
     }
 
     /// Resolves a source namespace from which `identity` may already read
@@ -106,26 +116,32 @@ impl Authorizer {
                 namespace: source.clone(),
                 digest: mount.digest.clone(),
             };
-            match self
-                .authorize_request(&action, identity, request, registry)
-                .await
-            {
-                Ok(()) => return Ok(Some(source)),
-                Err(Error::Unauthorized(_)) => {}
+            let webhook = match self.enforce_policies(&action, identity, registry) {
+                Ok(webhook) => webhook,
+                Err(Error::Unauthorized(_)) => continue,
                 Err(error) => return Err(error),
-            }
+            };
+            // Only the first candidate the policies allow asks the webhook, so
+            // a mount costs one round-trip at most.
+            let Some(webhook) = webhook else {
+                return Ok(Some(source));
+            };
+            return match enforce_webhook(webhook, &action, identity, request).await {
+                Ok(()) => Ok(Some(source)),
+                Err(Error::Unauthorized(_)) => Ok(None),
+                Err(error) => Err(error),
+            };
         }
         Ok(None)
     }
 
-    async fn authorize_namespace_request(
+    fn enforce_namespace_policies(
         &self,
         repository: &Repository,
         namespace: &Namespace,
         action: &Action,
         identity: &ClientIdentity,
-        request: &Parts,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<&WebhookAuthorizer>, Error> {
         debug!(
             "Evaluating repository access policy for namespace: {namespace} ({})",
             repository.name
@@ -157,15 +173,10 @@ impl Authorizer {
             ));
         }
 
-        let webhook = auth_repo
+        Ok(auth_repo
             .authorization_webhook
-            .as_ref()
-            .or(self.global_authorization_webhook.as_ref());
-        if let Some(webhook) = webhook {
-            enforce_webhook(webhook, "webhook", action, identity, request).await?;
-        }
-
-        Ok(())
+            .as_deref()
+            .or(self.global_authorization_webhook.as_deref()))
     }
 
     /// Whether `identity` may see `namespace` in the catalog listing under the
@@ -296,19 +307,17 @@ fn enforce_policy(
 }
 
 /// Evaluate `webhook` for the request, denying when it does not grant access.
-/// `label` names the scope in the logs (e.g. `"webhook"`, `"global webhook"`).
 async fn enforce_webhook(
     webhook: &WebhookAuthorizer,
-    label: &str,
     action: &Action,
     identity: &ClientIdentity,
     request: &Parts,
 ) -> Result<(), Error> {
-    debug!("Evaluating {label} authorization: {}", webhook.name());
+    debug!("Evaluating webhook authorization: {}", webhook.name());
     if webhook.authorize(action, identity, request).await? {
         return Ok(());
     }
-    log_denial(&format!("{label} '{}'", webhook.name()), identity);
+    log_denial(&format!("webhook '{}'", webhook.name()), identity);
     Err(Error::Unauthorized(ACCESS_DENIED.to_string()))
 }
 

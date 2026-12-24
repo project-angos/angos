@@ -503,3 +503,60 @@ async fn authorize_mount_source_requires_read_on_the_source() {
     })
     .await;
 }
+
+/// A from-less mount asks the webhook once, for the first source the policies
+/// allow, however many namespaces hold the blob.
+#[tokio::test]
+async fn a_from_less_mount_asks_the_webhook_once() {
+    let mock_server = MockServer::start().await;
+    let config = load_config(&format!(
+        r#"
+            [global.access_policy]
+            default = "allow"
+
+            [repository."test-repo"]
+            authorization_webhook = "gatekeeper"
+
+            [auth.webhook.gatekeeper]
+            url = "{url}"
+            timeout_ms = 1000
+        "#,
+        url = mock_server.uri()
+    ));
+    let authorizer = Authorizer::new(&config).unwrap();
+
+    for_each_backend(async |test_case| {
+        mock_server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&mock_server)
+            .await;
+        let digest = put_blob_direct(&test_case.blob_store(), b"widely held blob").await;
+        for source in ["test-repo/a", "test-repo/b", "test-repo/c"] {
+            test_case
+                .metadata_store()
+                .grant(&Namespace::new(source).unwrap(), &digest)
+                .await
+                .unwrap();
+        }
+        let mount = BlobMount { digest, from: None };
+
+        let source = authorizer
+            .authorize_mount_source(
+                &mount,
+                &ClientIdentity::new(None),
+                &parts_with_uri("/v2/"),
+                test_case.registry(),
+            )
+            .await
+            .unwrap();
+
+        assert!(source.is_none(), "the webhook denied the mount");
+        assert_eq!(
+            mock_server.received_requests().await.unwrap().len(),
+            1,
+            "three candidates must cost one webhook call"
+        );
+    })
+    .await;
+}

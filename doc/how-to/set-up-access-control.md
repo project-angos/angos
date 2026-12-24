@@ -164,9 +164,11 @@ rules = [
 A cross-repository mount (`POST .../blobs/uploads/?mount={digest}[&from={repository}]`) grants the target
 namespace a reference to an existing blob with no upload. Angos grants it only when the caller is
 authorized to **read** the blob from a namespace that holds it: the source repository named by
-`{repository}`, or (for a from-less mount) any namespace that references the blob. A caller who cannot read
-the source falls back to a normal upload instead, so a mount never hands over a blob the caller could
-not otherwise pull; you do not have to write a policy to close that gap.
+`{repository}`, or (for a from-less mount) the first namespace referencing the blob that the access
+policies let the caller read. The authorization webhook decides on that one source only, so a mount costs
+at most one webhook call. A caller who cannot read the source falls back to a normal upload instead, so a
+mount never hands over a blob the caller could not otherwise pull; you do not have to write a policy to
+close that gap.
 
 Beyond that source-read check, a mount is its own route and CEL action, `mount-blob`, distinct from
 `start-upload`, so a policy can restrict who may mount **at all** with a single
