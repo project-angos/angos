@@ -168,8 +168,9 @@ impl MetadataStore {
     /// a stale index key of an emptied namespace does not.
     ///
     /// `allowed` decides who may see a name and runs before the content probe
-    /// costs a round trip; `page` bounds both the listing and the probes in
-    /// flight, so a caller after two namespaces never pays to probe a thousand.
+    /// costs a round trip. The index lists in full pages whatever `allowed`
+    /// hides, and the probes run one `page` at a time, so a caller after two
+    /// namespaces never pays to probe a thousand.
     pub fn stream_namespaces<'a>(
         &'a self,
         last: Option<&str>,
@@ -191,7 +192,7 @@ impl MetadataStore {
             };
             let listed = self
                 .object_store()
-                .list_after(CAT_ROOT, page, token, start_after)
+                .list_after(CAT_ROOT, LIST_PAGE, token, start_after)
                 .await?;
             let mut probes = Vec::new();
             for key in &listed.items {
@@ -210,10 +211,11 @@ impl MetadataStore {
                         .map(|listable| listable.then_some(namespace))
                 });
             }
-            // Fanned out, but ordered, so the listing's lexical order survives
-            // and a caller taking one page probes little beyond it.
+            // Fanned out, but ordered, so the listing's lexical order survives,
+            // and chunked, so the read-ahead stops at the end of a `page`.
             let probing = stream::iter(probes)
-                .buffered(fan_out)
+                .chunks(usize::from(page))
+                .flat_map(move |chunk| stream::iter(chunk).buffered(fan_out))
                 .try_filter_map(|found| ready(Ok(found)));
             Ok(Some((
                 probing,
@@ -411,7 +413,7 @@ mod tests {
     use angos_storage::Page;
     use angos_storage::test_util::StoreOp;
 
-    use crate::registry::keys::{NamespaceExt, TagEntryKind};
+    use crate::registry::keys::{CAT_ROOT, NamespaceExt, TagEntryKind};
     use crate::registry::metadata_store::{LIST_PAGE, LinkKind, LinkMetadata, MetadataStore};
     use crate::registry::test_utils::{
         FSRegistryTestCase, RegistryTestCase, counting_metadata_store, create_link,
@@ -826,6 +828,31 @@ mod tests {
             "a page of 2 out of 10 namespaces must not probe them all; probed {}",
             count.load(Ordering::SeqCst)
         );
+    }
+
+    /// Names hidden from the caller cost no extra index listing: the index is
+    /// read in full pages, whatever page size the caller asked for.
+    #[tokio::test]
+    async fn hidden_namespaces_cost_no_extra_index_listing() {
+        let case = FSRegistryTestCase::new();
+        let store = case.metadata_store();
+        let names: Vec<String> = (0..10).map(|i| format!("cat-hidden-{i}")).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.push("cat-shown");
+        seed_namespaces(&store, &names).await;
+
+        let (paged, lists) = counting_metadata_store(
+            store.object_store().clone(),
+            |op| matches!(op, StoreOp::List { prefix } if *prefix == CAT_ROOT),
+        );
+        let shown = Namespace::new("cat-shown").unwrap();
+        let page = paged
+            .list_namespaces(1, None, &|namespace| *namespace == shown)
+            .await
+            .unwrap();
+
+        assert_eq!(page.items, [shown]);
+        assert_eq!(lists.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
