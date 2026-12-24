@@ -14,7 +14,9 @@ use crate::command::maintenance::Error;
 use crate::command::maintenance::action::{Action, AtimeCompaction, WalkedStore};
 use crate::command::scrub::validate::Validator;
 use crate::registry::Error as RegistryError;
-use crate::registry::keys::{NamespaceExt, TagEntry, atime_entry_name, parse_atime_entry};
+use crate::registry::keys::{
+    DigestExt, NamespaceExt, TagEntry, atime_entry_name, parse_atime_entry,
+};
 use crate::registry::manifest::referenced_digests;
 use crate::registry::metadata_store::access_time::ATIME_CHUNK_CAP;
 use crate::registry::metadata_store::{AccessEntry, LIST_PAGE, LinkKind, PullHistoryConfig};
@@ -542,14 +544,9 @@ impl Validator {
         blob: &Digest,
         link: &LinkKind,
     ) -> Result<(), Error> {
-        match self
-            .metadata_store
-            .read_blob_index_namespace(namespace, blob)
-            .await
-        {
-            Ok(links) if links.contains(link) => return Ok(()),
-            Ok(_) | Err(RegistryError::NotFound) => {}
-            Err(e) => return Err(e.into()),
+        let key = blob.blob_ref_path(namespace, link);
+        if self.metadata_exists(&key).await? {
+            return Ok(());
         }
         match self.blob_store.size(blob).await {
             Ok(_) => {}
@@ -560,17 +557,8 @@ impl Validator {
             }
             Err(e) => return Err(e.into()),
         }
-        let recorded = match self
-            .metadata_store
-            .read_blob_index_namespace(namespace, blob)
-            .await
-        {
-            Ok(links) => links.contains(link),
-            Err(RegistryError::NotFound) => false,
-            Err(e) => return Err(e.into()),
-        };
         // A concurrent write took the decision; this run leaves it alone.
-        if recorded {
+        if self.metadata_exists(&key).await? {
             return Ok(());
         }
         self.emit(Action::GrantBlobIndexLink {
