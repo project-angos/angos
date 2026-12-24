@@ -5,12 +5,11 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use hyper::header::{HOST, HeaderMap, HeaderValue};
 use hyper::{Request, StatusCode, Uri};
-use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::MockServer;
 
 use angos_cache::Config as CacheConfig;
 use angos_cache::redis_backend::{BackendConfig, RedisUrl};
-use angos_oci::{Digest, Namespace, Reference, Tag};
+use angos_oci::{Namespace, Reference, Tag};
 use angos_oci_service::{Endpoint as OciEndpoint, ManifestEndpoint};
 use angos_secret::Secret;
 
@@ -22,10 +21,9 @@ use crate::command::server::server_context::{
 };
 use crate::configuration::{Configuration, TrustedProxy};
 use crate::event_webhook::dispatcher::EventDispatcher;
-use crate::event_webhook::event::{Event, EventSubject};
 use crate::identity::RequestScheme;
 use crate::registry::test_utils::test_job_store;
-use crate::registry::{Error as RegistryError, Registry, RegistryConfig};
+use crate::registry::{Registry, RegistryConfig};
 use crate::test_fixtures::configuration::{load_config, minimal_config};
 use crate::test_fixtures::mocks::{mount_jwks, static_jwks_response};
 use crate::test_fixtures::oidc::KID;
@@ -55,21 +53,6 @@ pub async fn create_test_server_context_from_config(config: &Configuration) -> S
     };
     let registry = Registry::new(blob_store, metadata_store, repositories, registry_config);
     ServerContext::new(config, registry).unwrap()
-}
-
-pub fn create_test_event() -> Event {
-    let digest: Digest = "sha256:abc1230000000000000000000000000000000000000000000000000000000000"
-        .parse()
-        .expect("test digest should parse");
-    Event::new(
-        EventSubject::ManifestPush {
-            digest: digest.clone(),
-            reference: Reference::Digest(digest),
-        },
-        &Namespace::new("test/repo").expect("test namespace should parse"),
-        "test-repo",
-        None,
-    )
 }
 
 #[tokio::test]
@@ -318,16 +301,6 @@ async fn proxy_namespace_refuses_a_name_it_cannot_map() {
     );
 }
 
-#[tokio::test]
-async fn test_dispatch_event_with_no_dispatcher() {
-    let context = create_test_server_context().await;
-
-    let event = create_test_event();
-
-    let result = context.registry.dispatch_events(&[event]).await;
-    assert!(result.is_ok());
-}
-
 /// Only proxies append on the right, some as a new field line, so the rightmost
 /// untrusted entry is the client. A malformed entry breaks the chain rather than
 /// falling back to the client-settable `X-Real-IP`.
@@ -374,79 +347,6 @@ fn resolve_forwarded_ip_takes_the_rightmost_untrusted_entry() {
         Some("192.168.1.100"),
         "a mapped IPv4 reads as its dotted form"
     );
-}
-
-/// A failed event fails the action, so the events after it go undelivered.
-#[tokio::test]
-async fn dispatch_events_stops_at_the_first_failed_event() {
-    // With max_retries = 0 each event fails in a single attempt, so the mock
-    // records exactly one POST per event delivered.
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(500))
-        .mount(&mock_server)
-        .await;
-
-    let config = load_config(&format!(
-        r#"
-        event_webhooks = ["test_hook"]
-
-        [event_webhook.test_hook]
-        url = "{}/webhook"
-        policy = "required"
-        max_retries = 0
-        events = ["manifest.push"]
-    "#,
-        mock_server.uri()
-    ));
-    let context = create_test_server_context_from_config(&config).await;
-
-    let events = vec![
-        create_test_event(),
-        create_test_event(),
-        create_test_event(),
-    ];
-    let result = context.registry.dispatch_events(&events).await;
-
-    assert!(
-        matches!(result, Err(RegistryError::EventDelivery(_))),
-        "a delivery failure must surface overall"
-    );
-    let requests = mock_server.received_requests().await.unwrap();
-    assert_eq!(
-        requests.len(),
-        1,
-        "no event may be delivered after one that failed"
-    );
-}
-
-#[tokio::test]
-async fn dispatch_events_all_success_returns_ok() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&mock_server)
-        .await;
-
-    let config = load_config(&format!(
-        r#"
-        event_webhooks = ["test_hook"]
-
-        [event_webhook.test_hook]
-        url = "{}/webhook"
-        policy = "required"
-        events = ["manifest.push"]
-    "#,
-        mock_server.uri()
-    ));
-    let context = create_test_server_context_from_config(&config).await;
-
-    let events = vec![create_test_event(), create_test_event()];
-    let result = context.registry.dispatch_events(&events).await;
-
-    assert!(result.is_ok());
-    let requests = mock_server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 2);
 }
 
 /// `global` is appended to the minimal config's `[global]` table, so it must come

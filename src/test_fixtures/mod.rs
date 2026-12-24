@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod configuration;
+pub mod events;
 pub mod logging;
 pub mod mocks;
 pub mod mtls;
