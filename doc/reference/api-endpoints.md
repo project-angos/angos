@@ -558,7 +558,8 @@ target. The content type is the listing's media type, guessed from the name for 
 without one, and `download` adds a `Content-Disposition: attachment` header. A
 `Range: bytes=…` header gets `206 Partial Content` with that part of the file only. The
 response carries `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so
-an HTML or SVG file opened from a link runs no script on the registry's origin. A gzipped
+an HTML or SVG file opened from a link runs no script on the registry's origin. JavaScript
+goes out as `text/plain`, so no page there can load it as a script either. A gzipped
 layer is decoded from the nearest of the checkpoints the index job recorded, at the first
 deflate block boundary past every 4 MiB of output, rather than from its start. A read that
 starts more than 64 MiB of output past that checkpoint, which only a layer compressed into

@@ -84,6 +84,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The registry client sends credentials and upload sessions only to the configured registry's origin: it answers no `401` challenge from a host the registry redirected it to, and refuses an upload `Location` or pagination `Link` off that origin.
 - The registry client refuses a redirect from `https` to `http`, and a redirect to `localhost` or to a loopback, link-local or unspecified IP address unless the configured registry is itself on one, so a hostile upstream can no longer make Angos serve a cloud metadata or loopback service as a blob.
 - The scanner service passes Trivy its pull identity through a Docker configuration that names the scanned registry alone, so the identity no longer reaches the registry Trivy downloads its database from.
+- The web UI sends a Content-Security-Policy that admits only its own scripts and previews pushed images as `data:` URLs, and the layer file endpoint serves JavaScript as `text/plain`.
 - Building from source runs `npm ci`, so the binary and image embed exactly the UI dependencies in `ui/package-lock.json`.
 - CI pins grcov, cargo-audit, the OCI conformance suite and the Redis test image, checks the zot benchmark download against its sha256, and Renovate pins GitHub Actions by digest.
 

@@ -189,6 +189,13 @@ impl Registry {
             },
             |content| content.mime_type.clone(),
         );
+        // The UI's `script-src 'self'` admits this origin, so no file may load as a script.
+        let content_type =
+            if content_type.ends_with("javascript") || content_type.ends_with("ecmascript") {
+                "text/plain".to_string()
+            } else {
+                content_type
+            };
 
         let reader = self.stream_reader(&digest, &listing, offset, size).await?;
         Ok(LayerFile {

@@ -5,15 +5,7 @@
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<link rel="icon" href="/logo.svg" type="image/svg+xml" />
 		<link rel="icon" href="/favicon-32x32.png" type="image/png" />
-		<script>
-			(function() {
-				let theme = localStorage.getItem('theme-preference') || 'system';
-				if (theme === 'system') {
-					theme = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-				}
-				document.documentElement.setAttribute('data-theme', theme === 'light' ? 'light' : 'dark');
-			})();
-		</script>
+		<script src="/theme.js"></script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">

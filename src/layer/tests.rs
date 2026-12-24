@@ -957,6 +957,39 @@ async fn the_file_endpoint_serves_a_range() {
     ));
 }
 
+/// The UI admits scripts from its own origin, so a file listed as JavaScript
+/// is served as plain text, which a browser refuses to run.
+#[tokio::test]
+async fn the_file_endpoint_serves_a_script_as_text() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
+    indexer(&stack).index(&digest, false).await.unwrap();
+    let mut entries = stack.metadata_store.read_entries(&digest, 0).await.unwrap();
+    for entry in &mut entries {
+        if let Some(content) = &mut entry.content {
+            content.mime_type = "text/javascript".to_string();
+        }
+    }
+    stack
+        .metadata_store
+        .put_entries(&digest, 0, &entries)
+        .await
+        .unwrap();
+    let (registry, _) = apps_registry(&stack);
+    let file = registry
+        .handle_get_layer_file(LayerFileRequest {
+            namespace,
+            digest,
+            path: "usr/bin/hello".to_string(),
+            download: false,
+            range: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(file.content_type, "text/plain");
+}
+
 /// A deflate block has no length limit and checkpoints sit between blocks, so
 /// a file listed far past the nearest one is refused rather than decoded to.
 #[tokio::test]
