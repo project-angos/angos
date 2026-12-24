@@ -324,7 +324,15 @@ fn scanner_main(options: &scanner::Options, loader: &Loader) -> i32 {
         }
     };
     runtime.block_on(traced(document.observability, async {
-        report("Scanner", scanner::run(options, document.scanner).await)
+        tokio::select! {
+            result = scanner::run(options, document.scanner) => report("Scanner", result),
+            // Scans in flight end with the runtime, which kills their scanners;
+            // the registry retries their jobs.
+            () = shutdown_signal() => {
+                info!("Shutting down scanner service");
+                0
+            }
+        }
     }))
 }
 

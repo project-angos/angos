@@ -26,7 +26,6 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::signal;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
@@ -143,14 +142,7 @@ async fn serve(address: SocketAddr, service: Arc<Service>) -> Result<(), Error> 
         service.scanner.as_str()
     );
     loop {
-        let accepted = tokio::select! {
-            () = shutdown_signal() => {
-                info!("Shutting down scanner service");
-                return Ok(());
-            }
-            accepted = listener.accept() => accepted,
-        };
-        let (stream, _peer) = match accepted {
+        let (stream, _peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 warn!("Failed to accept a scanner connection: {e}");
@@ -187,12 +179,6 @@ async fn refresh_database(service: Arc<Service>) {
                 service.scanner.as_str()
             );
         }
-    }
-}
-
-async fn shutdown_signal() {
-    if let Err(e) = signal::ctrl_c().await {
-        error!("Failed to listen for shutdown signal: {e}");
     }
 }
 
