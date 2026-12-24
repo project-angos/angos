@@ -36,6 +36,7 @@ use crate::registry::content_discovery::DEFAULT_PAGE_SIZE;
 use crate::registry::manifest::read_manifest;
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry};
+use crate::scan::SCAN_ANNOTATION_PREFIX;
 
 /// Bounds the per-namespace stat fan-out so a repository with many namespaces
 /// does not open one request per namespace at once.
@@ -93,11 +94,17 @@ fn analyze_manifest(manifest: &Manifest) -> ManifestAnalysis {
         let mut linked = HashSet::new();
         for child in manifests {
             match child.docker_reference_subject() {
-                Some(subject) => referrer_candidates.push(DockerReferrerCandidate {
-                    subject,
-                    child_digest: child.digest.clone(),
-                    info: child.into(),
-                }),
+                Some(subject) => {
+                    // The index's pusher wrote these annotations, not the scan job.
+                    let mut info = ReferrerInfo::from(child);
+                    info.annotations
+                        .retain(|key, _| !key.starts_with(SCAN_ANNOTATION_PREFIX));
+                    referrer_candidates.push(DockerReferrerCandidate {
+                        subject,
+                        child_digest: child.digest.clone(),
+                        info,
+                    });
+                }
                 None => {
                     if linked.insert(&child.digest) {
                         parent_links.push((child.digest.clone(), child.platform.clone()));
@@ -1230,10 +1237,10 @@ mod tests {
             media_type: media_type("application/vnd.oci.image.manifest.v1+json"),
             digest: referrer_digest.clone(),
             size: 0,
-            annotations: HashMap::from([(
-                DOCKER_REFERENCE_DIGEST.to_string(),
-                subject.to_string(),
-            )]),
+            annotations: HashMap::from([
+                (DOCKER_REFERENCE_DIGEST.to_string(), subject.to_string()),
+                ("io.angos.scan.critical".to_string(), "0".to_string()),
+            ]),
             artifact_type: None,
             platform: None,
         };
@@ -1260,6 +1267,15 @@ mod tests {
         assert_eq!(
             analysis.referrer_candidates[0].child_digest,
             referrer_digest
+        );
+        assert_eq!(
+            analysis.referrer_candidates[0]
+                .info
+                .annotations
+                .keys()
+                .collect::<Vec<_>>(),
+            [DOCKER_REFERENCE_DIGEST],
+            "only the scan job's own record may carry report annotations"
         );
     }
 

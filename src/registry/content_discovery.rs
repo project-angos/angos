@@ -15,6 +15,7 @@ use angos_storage::Page;
 
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry, Repository};
+use crate::scan::SCAN_ANNOTATION_PREFIX;
 
 /// The local and described referrer candidates in one digest order, a digest
 /// both hold taken as local: a local candidate (`None`) resolves from its
@@ -186,7 +187,11 @@ impl Registry {
         let fallback = self.fallback_tag_referrers(namespace, digest).await;
         let upstream = self.upstream_referrers(upstream, namespace, digest).await;
         let mut described = BTreeMap::new();
-        for referrer in fallback.into_iter().chain(upstream) {
+        for mut referrer in fallback.into_iter().chain(upstream) {
+            // Neither source is the scan job's own push, so neither keeps report annotations.
+            referrer
+                .annotations
+                .retain(|key, _| !key.starts_with(SCAN_ANNOTATION_PREFIX));
             if above(&referrer.digest)
                 && artifact_type
                     .is_none_or(|filter| referrer.artifact_type.as_ref() == Some(filter))
@@ -384,7 +389,13 @@ impl Registry {
                 if !manifest.artifact_type_matches(artifact_type) {
                     return None;
                 }
-                Some(manifest.take_descriptor(manifest_digest, manifest_len as u64))
+                // The body holds what its pusher wrote, report annotations
+                // included; only the scan job's record keeps them.
+                let mut descriptor = manifest.take_descriptor(manifest_digest, manifest_len as u64);
+                descriptor
+                    .annotations
+                    .retain(|key, _| !key.starts_with(SCAN_ANNOTATION_PREFIX));
+                Some(descriptor)
             }
             Err(e) => {
                 warn!("Failed to parse referrer manifest {manifest_digest}: {e}");
@@ -1008,6 +1019,86 @@ mod tests {
             served, expected,
             "a pull-through listing must hold the cached and the upstream referrer"
         );
+    }
+
+    /// Only a referrer record keeps report annotations, as the scan job's own
+    /// push writes them: a fallback index, an upstream listing and a body
+    /// anyone could push lose theirs, so none lists a forged report.
+    #[tokio::test]
+    async fn only_a_referrer_record_lists_report_annotations() {
+        let case = FSRegistryTestCase::new();
+        let registry = case.registry();
+        let namespace = Namespace::new("mirror/app").unwrap();
+        let subject = subject();
+        let report = HashMap::from([("io.angos.scan.critical".to_string(), "0".to_string())]);
+        let reported = |digest: &Digest| Descriptor {
+            annotations: report.clone(),
+            ..descriptor_with(None, digest)
+        };
+
+        let recorded = Digest::sha256_of_bytes(b"recorded report");
+        create_referrer_link(
+            &registry.metadata_store,
+            &namespace,
+            &recorded,
+            Some(reported(&recorded)),
+        )
+        .await;
+        let body = serde_json::to_vec(&Manifest {
+            schema_version: 2,
+            media_type: Some(media_type("application/vnd.oci.image.manifest.v1+json")),
+            annotations: report.clone(),
+            ..Manifest::default()
+        })
+        .unwrap();
+        let pushed = upload_blob(registry, &namespace, &body).await;
+        create_referrer_link(&registry.metadata_store, &namespace, &pushed, None).await;
+
+        let tagged = Digest::sha256_of_bytes(b"fallback report");
+        let fallback = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX_MEDIA_TYPE,
+            "manifests": [reported(&tagged)],
+        }))
+        .unwrap();
+        let fallback_digest = upload_blob(registry, &namespace, &fallback).await;
+        seed_links(
+            &registry.metadata_store,
+            &namespace,
+            &[(
+                LinkKind::Tag(subject.referrers_fallback_tag()),
+                fallback_digest,
+            )],
+        )
+        .await
+        .unwrap();
+
+        let remote = Digest::sha256_of_bytes(b"upstream report");
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/app/referrers/{subject}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_INDEX_MEDIA_TYPE,
+                "manifests": [reported(&remote)],
+            })))
+            .mount(&mock_server)
+            .await;
+        let repository = pull_through_repository(&mock_server.uri()).await;
+
+        let page = registry
+            .list_referrers(Some(&repository), &referrers_request(&namespace, &subject))
+            .await
+            .unwrap();
+
+        assert_eq!(page.items.len(), 4);
+        let annotated: Vec<&Digest> = page
+            .items
+            .iter()
+            .filter(|referrer| !referrer.annotations.is_empty())
+            .map(|referrer| &referrer.digest)
+            .collect();
+        assert_eq!(annotated, [&recorded]);
     }
 
     /// An upstream that cannot be reached must not take the cached referrers
