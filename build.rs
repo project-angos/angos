@@ -19,12 +19,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let node_modules = ui_dir.join("node_modules");
     if !node_modules.exists() {
         let status = Command::new("npm")
-            .arg("install")
+            .arg("ci")
             .current_dir(&ui_dir)
             .status()?;
 
         if !status.success() {
-            return Err("npm install failed".into());
+            return Err("npm ci failed".into());
         }
     }
 
