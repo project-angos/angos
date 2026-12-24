@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `[global] reference_write_concurrency`, 64 by default, sets how many reference keys a manifest push or pull-through fill writes at once.
 - `SECURITY.md` names the supported versions and takes vulnerability reports through GitHub's private advisory form.
 
+### Changed
+
+- A manifest push with a duplicated key fails with `MANIFEST_INVALID`, since no later read of that body could parse it.
+
 ### Fixed
 
 - A refused configuration reload no longer leaves job loops running on the refused configuration, nor applies part of it to the server or the worker.
@@ -29,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Angos reads a stored manifest only up to `max_manifest_size`, so a client naming a large layer in a digest delete or an index can no longer make it buffer the layer; lowering the setting makes larger stored manifests unreadable.
 - Angos requires `url` 2.5.9 and `serde_json` 1.0.157, which fix RUSTSEC-2026-0592, RUSTSEC-2026-0649 and RUSTSEC-2026-0650; the first let a hostile upstream, downstream or OIDC issuer crash the process with a deeply nested `blob:` URL.
 - The authorization webhook receives one `X-Registry-Tag` header per tag a manifest push creates, so it can guard the `?tag=` tags of a push by digest, whose `X-Registry-Reference` is the digest.
+- A manifest push no longer builds a JSON tree of its body before parsing it, so a body of tiny objects costs about its own size in memory instead of up to a hundred times that.
 - CI tags and signs images only after the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
 
 ## 1.14.0

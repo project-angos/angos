@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::mem;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 
 use crate::types::constants::IN_TOTO_PREDICATE_TYPE;
 use crate::types::{Descriptor, Digest, Error, MediaType};
@@ -33,6 +33,15 @@ struct ContentFields {
     config: Option<Box<Descriptor>>,
     #[serde(default)]
     layers: Vec<Descriptor>,
+}
+
+/// Which shapes a pushed document carries, read without building it.
+#[derive(Deserialize)]
+struct Shape {
+    manifests: Option<Vec<IgnoredAny>>,
+    config: Option<IgnoredAny>,
+    #[serde(default)]
+    layers: Vec<IgnoredAny>,
 }
 
 impl<'de> Deserialize<'de> for Content {
@@ -98,27 +107,26 @@ impl Manifest {
 
     /// Parses a pushed manifest: it carries one shape only, the pinned
     /// `schemaVersion`, and a `mediaType` agreeing with its `Content-Type`
-    /// when both are present. The shapes are checked on the raw object because
-    /// [`Content`] keeps only one, which keeps a stored hybrid readable.
+    /// when both are present. The shapes are checked in a pass of their own
+    /// because [`Content`] keeps only one, which keeps a stored hybrid readable.
     ///
     /// # Errors
     ///
     /// Returns an error when the bytes are not a JSON manifest object, or when
     /// the object breaks one of those rules.
     pub fn from_pushed(s: &[u8], content_type: Option<&MediaType>) -> Result<Self, Error> {
-        let raw: Value = serde_json::from_slice(s)?;
-        let non_empty_array = |field: &str| {
-            raw.get(field)
-                .and_then(Value::as_array)
-                .is_some_and(|entries| !entries.is_empty())
-        };
-        let image = raw.get("config").is_some_and(|c| !c.is_null()) || non_empty_array("layers");
-        if image && non_empty_array("manifests") {
+        let shape: Shape = serde_json::from_slice(s)?;
+        let image = shape.config.is_some() || !shape.layers.is_empty();
+        if image
+            && shape
+                .manifests
+                .is_some_and(|manifests| !manifests.is_empty())
+        {
             return Err(Error::Manifest(
                 "a manifest carries either config/layers or manifests, never both".to_string(),
             ));
         }
-        let manifest: Self = serde_json::from_value(raw)?;
+        let manifest: Self = serde_json::from_slice(s)?;
         if manifest.schema_version != OCI_MANIFEST_SCHEMA_VERSION {
             return Err(Error::Manifest(format!(
                 "unsupported schemaVersion {}, expected {OCI_MANIFEST_SCHEMA_VERSION}",
@@ -223,7 +231,7 @@ impl Default for Manifest {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::types::Digest;
@@ -419,6 +427,19 @@ mod tests {
         assert!(
             matches!(Manifest::from_pushed(&body, None), Err(Error::Manifest(_))),
             "a document carrying both shapes must not enter the store"
+        );
+    }
+
+    /// Every read of a stored body fails on a duplicated key, so a push
+    /// carrying one is refused.
+    #[test]
+    fn pushing_a_duplicated_key_is_refused() {
+        let body = br#"{"schemaVersion":2,"schemaVersion":2}"#;
+
+        assert!(Manifest::from_slice(body).is_err());
+        assert!(
+            Manifest::from_pushed(body, None).is_err(),
+            "a body no read can parse must not enter the store"
         );
     }
 
