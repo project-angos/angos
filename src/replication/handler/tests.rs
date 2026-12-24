@@ -366,6 +366,27 @@ async fn execute_push_stamps_resolved_source_timestamp() {
     drop(mock_server);
 }
 
+/// A delete retried after its tag was pushed again must not undo the push.
+#[tokio::test]
+async fn a_delete_of_a_tag_pushed_again_is_a_converged_noop() {
+    metrics_provider::initialize_metrics();
+    let mock_server = MockServer::start().await;
+    let (handler, _config_digest, _layer_digest, _dir) =
+        handler_with_downstream(DOWNSTREAM, &mock_server.uri()).await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let envelope = build_envelope(&sample_delete("2026-06-03T00:00:00Z")).unwrap();
+    handler
+        .execute(&envelope)
+        .await
+        .expect("a delete of a live tag must complete without a downstream call");
+    drop(mock_server);
+}
+
 #[tokio::test]
 async fn execute_delete_manifest_calls_downstream_delete() {
     metrics_provider::initialize_metrics();

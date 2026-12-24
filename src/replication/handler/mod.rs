@@ -293,6 +293,20 @@ impl ReplicationJobHandler {
                 "tag-less delete for '{namespace}' has no digest reference"
             ))
         })?;
+        // The push and delete jobs of one tag do not serialise, so a delete
+        // retried after a re-push must not undo it.
+        if self
+            .resolve_current_digest(namespace, target)
+            .await?
+            .is_some()
+        {
+            debug!(
+                namespace = %namespace,
+                %reference,
+                "Delete target exists locally again; treating as converged no-op"
+            );
+            return Ok(());
+        }
         let outcome = pipeline::delete_manifest(
             &downstream.registry_client,
             namespace,
