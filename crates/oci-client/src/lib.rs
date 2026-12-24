@@ -526,8 +526,9 @@ impl RegistryClient {
         let base = response.url();
         let joined = base.join(target).ok()?;
         // A cross-origin next link would send the paging request, and its auth,
-        // to a host the upstream chose; stop paging rather than follow it.
-        if joined.origin() != base.origin() {
+        // to a host the upstream chose; stop paging rather than follow it. The
+        // scheme goes first, as a `blob:` URL takes its inner URL's origin.
+        if !matches!(joined.scheme(), "http" | "https") || joined.origin() != base.origin() {
             warn!("refusing cross-origin pagination Link '{joined}' from {base}");
             return None;
         }

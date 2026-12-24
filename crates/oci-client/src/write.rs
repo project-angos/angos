@@ -91,8 +91,9 @@ impl RegistryClient {
             .join(location)
             .map_err(|e| Error::Internal(format!("invalid Location header '{location}': {e}")))?;
         // Following a cross-origin Location would carry the session's auth to
-        // a host the registry named, so a hostile upstream could harvest it.
-        if joined.origin() != base.origin() {
+        // a host the registry named, so a hostile upstream could harvest it. The
+        // scheme goes first, as a `blob:` URL takes its inner URL's origin.
+        if !matches!(joined.scheme(), "http" | "https") || joined.origin() != base.origin() {
             return Err(Error::Denied(format!(
                 "upstream Location '{joined}' points to a different origin than {base}"
             )));

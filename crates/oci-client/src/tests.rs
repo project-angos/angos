@@ -805,30 +805,33 @@ async fn test_blob_upload_sequence() {
 
 #[tokio::test]
 async fn start_upload_refuses_a_cross_origin_location() {
-    // A Location on another host would carry the upload's auth off-registry.
+    // A Location on another host would carry the upload's auth off-registry;
+    // a `blob:` URL shares the registry's origin but is no upload URL.
     let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v2/test/blobs/uploads/"))
-        .respond_with(ResponseTemplate::new(202).insert_header(
-            "Location",
-            "https://evil.example/v2/test/blobs/uploads/session-1",
-        ))
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+    for location in [
+        "https://evil.example/v2/test/blobs/uploads/session-1".to_string(),
+        format!("blob:{}/v2/test/blobs/uploads/session-1", mock_server.uri()),
+    ] {
+        let _mock = Mock::given(method("POST"))
+            .and(path("/v2/test/blobs/uploads/"))
+            .respond_with(ResponseTemplate::new(202).insert_header("Location", location.as_str()))
+            .expect(1)
+            .mount_as_scoped(&mock_server)
+            .await;
 
-    let outcome = client_for(&mock_server)
-        .start_upload(StartUploadRequest {
-            namespace: test_namespace(),
-            digest_algorithm: None,
-            target: None,
-        })
-        .await
-        .map(|_| ());
-    assert!(
-        matches!(outcome, Err(Error::Denied(_))),
-        "a cross-origin upload Location must be refused: {outcome:?}"
-    );
+        let outcome = client_for(&mock_server)
+            .start_upload(StartUploadRequest {
+                namespace: test_namespace(),
+                digest_algorithm: None,
+                target: None,
+            })
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(outcome, Err(Error::Denied(_))),
+            "upload Location {location} must be refused: {outcome:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1304,28 +1307,31 @@ async fn list_tags_breaks_on_cyclic_next_link() {
 #[tokio::test]
 async fn list_tags_stops_at_a_cross_origin_next_link() {
     // A next link pointing off-host would send the paging request and its auth
-    // elsewhere; pagination must stop with the page in hand.
+    // elsewhere, and a `blob:` URL shares the registry's origin but is no page;
+    // pagination must stop with the page in hand.
     let mock_server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/v2/test/tags/list"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({ "tags": ["a", "b"] }))
-                .insert_header(
-                    "Link",
-                    "<https://evil.example/v2/test/tags/list?last=z>; rel=\"next\"",
-                ),
-        )
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+    for next in [
+        "https://evil.example/v2/test/tags/list?last=z".to_string(),
+        format!("blob:{}/v2/test/tags/list?last=z", mock_server.uri()),
+    ] {
+        let _mock = Mock::given(method("GET"))
+            .and(path("/v2/test/tags/list"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "tags": ["a", "b"] }))
+                    .insert_header("Link", format!("<{next}>; rel=\"next\"")),
+            )
+            .expect(1)
+            .mount_as_scoped(&mock_server)
+            .await;
 
-    let tags = client_for(&mock_server)
-        .list_tags(list_tags_request("test"))
-        .await
-        .expect("a cross-origin next link stops paging, it does not error");
+        let tags = client_for(&mock_server)
+            .list_tags(list_tags_request("test"))
+            .await
+            .unwrap_or_else(|e| panic!("next link {next} stops paging, it does not error: {e}"));
 
-    assert_eq!(tags, vec![Tag::new("a").unwrap(), Tag::new("b").unwrap()]);
+        assert_eq!(tags, vec![Tag::new("a").unwrap(), Tag::new("b").unwrap()]);
+    }
 }
 
 /// A server-assigned upload-session URL carries signed state in its query, so

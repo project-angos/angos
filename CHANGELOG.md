@@ -41,6 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Angos reads a stored manifest only up to `max_manifest_size`, so a client naming a large layer in a digest delete or an index can no longer make it buffer the layer; lowering the setting makes larger stored manifests unreadable.
 - Angos requires `url` 2.5.9 and `serde_json` 1.0.157, which fix RUSTSEC-2026-0592, RUSTSEC-2026-0649 and RUSTSEC-2026-0650; the first let a hostile upstream, downstream or OIDC issuer crash the process with a deeply nested `blob:` URL.
 - Angos keeps each OIDC provider's JWKS and discovery documents in process memory instead of the configured cache, so whoever can write to a shared Redis can no longer plant a signing key and sign in as any user.
+- Angos sends an OIDC provider's bearer token only to an `http` or `https` URL, and the registry client refuses a pagination `Link` or upload `Location` with another scheme, even one naming the registry's own origin.
 - The authorization webhook receives one `X-Registry-Tag` header per tag a manifest push creates, so it can guard the `?tag=` tags of a push by digest, whose `X-Registry-Reference` is the digest.
 - A manifest push no longer builds a JSON tree of its body before parsing it, so a body of tiny objects costs about its own size in memory instead of up to a hundred times that.
 - CI tags and signs images only after the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
