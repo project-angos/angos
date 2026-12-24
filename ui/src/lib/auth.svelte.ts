@@ -21,9 +21,12 @@ interface Pending {
 const SESSION_KEY = 'angos-oidc-session';
 const PENDING_KEY = 'angos-oidc-pending';
 
+const query = typeof location === 'undefined' ? null : new URLSearchParams(location.search);
 /** One automatic sign-in per page load, so a token the registry keeps
- * refusing cannot bounce the browser between here and the provider. */
-let attempted = false;
+ * refusing cannot bounce the browser between here and the provider. A
+ * provider redirect counts as one: its own 401s must not restart sign-in
+ * while its code is exchanged, or loop on a refusal. */
+let attempted = Boolean(query?.get('code') || query?.get('error'));
 
 function base64url(bytes: Uint8Array): string {
 	return btoa(String.fromCharCode(...bytes))
@@ -163,6 +166,8 @@ export async function signIn(): Promise<void> {
 /** Starts sign-in on the first request the registry refuses, so a private
  * registry needs no click while a public one is still browsed anonymously. */
 export async function signInOnUnauthorized(): Promise<void> {
+	// A 401 can arrive before the layout has read whether sign-in is offered.
+	await loadConfig();
 	if (attempted || currentSession() || !signInAvailable()) return;
 	attempted = true;
 	await signIn();
