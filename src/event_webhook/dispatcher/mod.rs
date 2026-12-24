@@ -7,6 +7,7 @@ use angos_backoff::Backoff;
 use angos_mtls_client::build_client;
 use angos_secret::Secret;
 use bytes::Bytes;
+use futures_util::future::join_all;
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Client;
 use sha2::Sha256;
@@ -273,9 +274,9 @@ impl EventDispatcher {
         }
     }
 
-    /// Deliver `event` to every matching webhook its repository enables. A
-    /// required-policy failure is surfaced only after all endpoints got their
-    /// delivery, so one failing webhook cannot starve the others.
+    /// Deliver `event` to every matching webhook its repository enables, all
+    /// at once. A required-policy failure is surfaced only after all endpoints
+    /// got their delivery, so one failing webhook cannot starve the others.
     pub async fn dispatch(&self, event: &Event) -> Result<(), Error> {
         let body = serde_json::to_vec(event)
             .map(Bytes::from)
@@ -286,7 +287,7 @@ impl EventDispatcher {
             .get(&event.repository)
             .unwrap_or(&self.global);
 
-        let mut first_required_failure = None;
+        let mut deliveries = Vec::new();
         for name in enabled {
             let Some(endpoint) = self.endpoints.get(name) else {
                 continue;
@@ -300,13 +301,9 @@ impl EventDispatcher {
                 body: body.clone(),
                 event_kind_header,
             };
-            if let Err(e) = self.deliver(delivery).await
-                && first_required_failure.is_none()
-            {
-                first_required_failure = Some(e);
-            }
+            deliveries.push(self.deliver(delivery));
         }
 
-        first_required_failure.map_or(Ok(()), Err)
+        join_all(deliveries).await.into_iter().collect()
     }
 }

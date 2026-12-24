@@ -60,6 +60,11 @@ a fresh event `id`, so consumers needing idempotency must key on the payload
 | `optional` | Synchronous. Waits for response. Failure is logged but does not affect the client.       |
 | `async`    | Asynchronous. Dispatched in background. Client receives response immediately.            |
 
+The registry delivers an event to all its webhooks at once, so the client
+waits for the slowest synchronous one. An operation that emits several
+events delivers them in turn and stops at the first one a `required`
+webhook fails.
+
 ### Retry Behavior
 
 Retries apply to `required`, `optional`, and `async` policies when

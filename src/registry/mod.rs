@@ -192,23 +192,22 @@ impl Registry {
         self.config.event_dispatcher.clone()
     }
 
-    /// Delivers every event even when an earlier delivery fails, returning the
-    /// first error. Operations call this before performing the action, so a
-    /// performed action can never go unnotified (at-least-once) at the cost of
-    /// a false-positive notification when the action then fails.
+    /// Delivers the events in order and stops at the first that fails, since
+    /// that failure fails the action. Operations call this before performing
+    /// the action, so a performed action can never go unnotified
+    /// (at-least-once) at the cost of a false-positive notification when the
+    /// action then fails.
     pub async fn dispatch_events(&self, events: &[Event]) -> Result<(), Error> {
         let Some(dispatcher) = &self.config.event_dispatcher else {
             return Ok(());
         };
-        let mut outcome = Ok(());
         for event in events {
-            let delivered = dispatcher
+            dispatcher
                 .dispatch(event)
                 .await
-                .map_err(|error| Error::EventDelivery(error.to_string()));
-            outcome = outcome.and(delivered);
+                .map_err(|error| Error::EventDelivery(error.to_string()))?;
         }
-        outcome
+        Ok(())
     }
 
     /// Drains in-flight async webhook deliveries to completion.

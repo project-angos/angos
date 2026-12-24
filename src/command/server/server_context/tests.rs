@@ -376,10 +376,11 @@ fn resolve_forwarded_ip_takes_the_rightmost_untrusted_entry() {
     );
 }
 
+/// A failed event fails the action, so the events after it go undelivered.
 #[tokio::test]
-async fn dispatch_events_first_failure_does_not_abort_batch() {
+async fn dispatch_events_stops_at_the_first_failed_event() {
     // With max_retries = 0 each event fails in a single attempt, so the mock
-    // records exactly one POST per event.
+    // records exactly one POST per event delivered.
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(500))
@@ -414,8 +415,8 @@ async fn dispatch_events_first_failure_does_not_abort_batch() {
     let requests = mock_server.received_requests().await.unwrap();
     assert_eq!(
         requests.len(),
-        3,
-        "all events must be attempted even when an earlier one fails"
+        1,
+        "no event may be delivered after one that failed"
     );
 }
 
