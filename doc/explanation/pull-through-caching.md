@@ -391,6 +391,11 @@ url = "https://registry-1.docker.io"
 max_redirect = 5
 ```
 
+Angos refuses a redirect from `https` to `http`, and a redirect to `localhost` or to a loopback,
+link-local or unspecified IP address unless the upstream URL is itself on such a host. Private
+ranges stay reachable, since internal registries redirect to internal object stores. Angos checks
+the URL only, so it still follows a host name that resolves to a refused address.
+
 Credentials and upload sessions stay on the upstream URL's origin. Angos answers no `401`
 challenge from a host the upstream redirected to, and follows no upload `Location` or pagination
 `Link` to another origin. Replication downstreams follow the same rules.

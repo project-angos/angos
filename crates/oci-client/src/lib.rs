@@ -8,6 +8,7 @@ mod write;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io;
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -24,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 use tokio_util::io::StreamReader;
 use tracing::{debug, instrument, warn};
-use url::Url;
+use url::{Host, Url};
 
 use angos_oci::client;
 use angos_oci::header::DOCKER_CONTENT_DIGEST;
@@ -62,6 +63,34 @@ fn require_success(response: Response, op: &str, not_found: Error) -> Result<Res
 /// carries signed state that must not reach the logs.
 fn without_query(location: &str) -> &str {
     location.split_once('?').map_or(location, |(base, _)| base)
+}
+
+/// Whether a redirect may go to `next` from the chain `previous`, which starts
+/// at the request URL: never from https down to http, and to a loopback,
+/// link-local or unspecified address only from a request that started on one.
+fn redirect_allowed(next: &Url, previous: &[Url]) -> bool {
+    let downgrade =
+        next.scheme() == "http" && previous.last().is_some_and(|url| url.scheme() == "https");
+    let into_local = is_local(next) && !previous.first().is_some_and(is_local);
+    !downgrade && !into_local
+}
+
+/// A loopback, link-local or unspecified IP literal, or a `localhost` name.
+/// Names that resolve to such an address are not caught.
+fn is_local(url: &Url) -> bool {
+    let ip = match url.host() {
+        Some(Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.');
+            return domain == "localhost" || domain.ends_with(".localhost");
+        }
+        Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
+        Some(Host::Ipv6(ip)) => IpAddr::V6(ip),
+        None => return false,
+    };
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_unspecified(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified(),
+    }
 }
 
 /// Bound on a token or error body, which never needs more than a few kilobytes.
@@ -236,11 +265,25 @@ impl RegistryClient {
         cache: Arc<Cache>,
         max_manifest_size_bytes: usize,
     ) -> Result<Self, Error> {
+        let max_redirect = usize::from(config.max_redirect);
+        let redirect = Policy::custom(move |attempt| {
+            if attempt.previous().len() > max_redirect {
+                return attempt.error("too many redirects");
+            }
+            if redirect_allowed(attempt.url(), attempt.previous()) {
+                return attempt.follow();
+            }
+            let refused = format!(
+                "refusing redirect to {}",
+                without_query(attempt.url().as_str())
+            );
+            attempt.error(refused)
+        });
         // No whole-transfer deadline: a connect bound plus a per-read stall
         // bound so replicating a large blob is not capped by total time.
         let client = build_client(
             Client::builder()
-                .redirect(Policy::limited(config.max_redirect as usize))
+                .redirect(redirect)
                 .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
                 .read_timeout(Duration::from_secs(config.read_timeout_secs)),
             &config.tls,

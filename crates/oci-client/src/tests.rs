@@ -28,7 +28,7 @@ use angos_mtls_client::{BasicAuth, ClientTls, Pem};
 use angos_secret::Secret;
 
 use crate::auth::{token_cache_key, token_index_cache_key};
-use crate::{Error, RegistryClient, RegistryClientConfig, without_query};
+use crate::{Error, RegistryClient, RegistryClientConfig, redirect_allowed, without_query};
 
 /// The registry's default; inlined so the client crate's tests do not reach
 /// into the server-side manifest module.
@@ -978,6 +978,30 @@ async fn a_host_the_registry_redirects_to_gets_no_credentials() {
         .await
         .map(|_| ());
     assert!(matches!(upload, Err(Error::Denied(_))), "{upload:?}");
+}
+
+/// A redirect neither drops https nor reaches a local address, unless the
+/// registry itself is local; private ranges stay reachable for object stores.
+#[test]
+fn redirects_keep_https_and_stay_off_local_addresses() {
+    let url = |raw: &str| Url::parse(raw).unwrap();
+    let remote = [url("https://registry.example.com/v2/")];
+    for (next, allowed) in [
+        ("https://cdn.example.net/blob", true),
+        ("https://10.0.0.5/blob", true),
+        ("http://cdn.example.net/blob", false),
+        ("https://127.0.0.1/blob", false),
+        ("https://localhost:9000/blob", false),
+        ("https://169.254.169.254/latest/meta-data/", false),
+        ("https://0.0.0.0/blob", false),
+        ("https://[::ffff:127.0.0.1]/blob", false),
+        ("https://[fe80::1]/blob", false),
+    ] {
+        assert_eq!(redirect_allowed(&url(next), &remote), allowed, "{next}");
+    }
+
+    let local = [url("http://127.0.0.1:5000/v2/")];
+    assert!(redirect_allowed(&url("http://localhost:9000/blob"), &local));
 }
 
 #[tokio::test]
