@@ -23,8 +23,9 @@ use hyper::header::HeaderValue;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::sleep;
@@ -149,14 +150,22 @@ async fn serve(address: SocketAddr, service: Arc<Service>) -> Result<(), Error> 
                 continue;
             }
         };
-        let service = service.clone();
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let handler = service_fn(move |request| handle(service.clone(), request));
-            if let Err(e) = http1::Builder::new().serve_connection(io, handler).await {
-                debug!("scanner connection error: {e}");
-            }
-        });
+        tokio::spawn(serve_connection(stream, service.clone()));
+    }
+}
+
+async fn serve_connection<S>(stream: S, service: Arc<Service>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let handler = service_fn(move |request| handle(service.clone(), request));
+    // The timer arms hyper's 30-second `header_read_timeout`, inert without one.
+    if let Err(e) = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .serve_connection(TokioIo::new(stream), handler)
+        .await
+    {
+        debug!("scanner connection error: {e}");
     }
 }
 
@@ -263,9 +272,43 @@ fn text_response(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
 
 #[cfg(test)]
 mod tests {
-    use hyper::header::HeaderValue;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::bearer_valid;
+    use hyper::header::HeaderValue;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::sync::{RwLock, Semaphore};
+    use tokio::time::timeout;
+
+    use angos_secret::Secret;
+
+    use super::{Scanner, Service, bearer_valid, serve_connection};
+
+    /// A client stalling inside its request head loses its connection, so it
+    /// cannot hold one without ever presenting the token.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_stalling_in_its_request_head_is_dropped() {
+        let service = Arc::new(Service {
+            scanner: Scanner::Grype,
+            token: Secret::new("s3cret".to_string()),
+            registry_authority: "registry.example.com".to_string(),
+            plain_http: false,
+            credentials: None,
+            scans: Arc::new(Semaphore::new(1)),
+            scan_timeout: Duration::from_secs(1),
+            database: RwLock::new(()),
+        });
+        let (mut client, server) = duplex(1024);
+        tokio::spawn(serve_connection(server, service));
+        client
+            .write_all(b"POST /scan HTTP/1.1\r\nHost:")
+            .await
+            .unwrap();
+        timeout(Duration::from_mins(1), client.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the stalled connection must be closed")
+            .unwrap();
+    }
 
     #[test]
     fn bearer_check_accepts_the_token_alone() {

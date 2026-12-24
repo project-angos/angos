@@ -113,6 +113,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - CI pins grcov, cargo-audit, the OCI conformance suite and the Redis test image, checks the zot benchmark download against its sha256, and Renovate pins GitHub Actions by digest.
 - A request whose authorization webhook is down answers `503 PROVIDER_UNAVAILABLE` instead of a `401` that carried the webhook's URL and a sign-in challenge, and a cross-repository mount answers the same instead of falling back to an upload.
 - The web UI links a vulnerability finding to its help page only when the report gives an `http` or `https` address.
+- The scanner service closes a connection whose request head takes longer than 30 seconds, so a client without the token can no longer hold one open forever.
 
 ## 1.14.0
 
