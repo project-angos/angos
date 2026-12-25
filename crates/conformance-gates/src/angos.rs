@@ -1,19 +1,18 @@
 use std::env;
 use std::fmt;
 use std::fs::write;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
-use std::time::Duration;
 
 use tokio::process::Command;
-use tokio::time::sleep;
+use tokio::select;
 
 use crate::error::{GateError, GateResult, ensure};
 
-/// Delay step between chaos rounds: round N gets killed N steps in, so the
-/// walk dies at a different point every time.
-const CHAOS_KILL_STEP: Duration = Duration::from_millis(50);
+/// What `docker run` exits with when SIGKILL ended its container.
+const DOCKER_SIGKILL_CODE: i32 = 137;
 const SUMMARY_MARKER: &str = "scrub complete: walked";
 
 /// Runs the angos CLI under test, either as a local binary
@@ -101,45 +100,57 @@ impl AngosRunner {
         Ok(combined)
     }
 
-    /// Chaos round: start a scrub and SIGKILL it mid-run, `round` delay steps
-    /// in. Both run modes discard output; the kill must land while the walk
-    /// is still going.
-    pub async fn kill_mid_scrub(&self, round: u32) -> GateResult<()> {
-        let delay = CHAOS_KILL_STEP * round;
-        match &self.mode {
-            RunnerMode::Binary(_) => {
-                let mut child = self
-                    .command_with(&self.config, &["scrub"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
-                sleep(delay).await;
-                child.kill().await?;
-            }
+    /// Starts a scrub and SIGKILLs it once `mid_walk` resolves; `false` when
+    /// it completed first. `name` is the container's in docker mode.
+    pub async fn kill_scrub_when(
+        &self,
+        name: &str,
+        mid_walk: impl Future<Output = GateResult<()>>,
+    ) -> GateResult<bool> {
+        let mut command = match &self.mode {
+            RunnerMode::Binary(_) => self.command_with(&self.config, &["scrub"]),
             RunnerMode::Docker {
                 image,
                 conformance_dir,
                 user,
-            } => {
-                let name = format!("gate-chaos-{round}");
-                let start = docker_run(
-                    &["-d", "--name", &name],
-                    user.as_deref(),
-                    &self.config,
-                    conformance_dir,
-                    image,
-                    &["scrub"],
-                );
-                run_quiet(start).await?;
-                sleep(delay).await;
-                // The container may finish before the kill lands; both
-                // commands tolerate an already-gone target.
-                let _ = run_quiet(docker_command(&["kill", &name])).await;
-                let _ = run_quiet(docker_command(&["rm", "-f", &name])).await;
+            } => docker_run(
+                &["--rm", "--name", name],
+                user.as_deref(),
+                &self.config,
+                conformance_dir,
+                image,
+                &["scrub"],
+            ),
+        };
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let status = select! {
+            status = child.wait() => status?,
+            reached = mid_walk => {
+                reached?;
+                match &self.mode {
+                    RunnerMode::Binary(_) => child.start_kill()?,
+                    // Refused when the container has just exited, which its
+                    // status then tells.
+                    RunnerMode::Docker { .. } => {
+                        let _ = run_quiet(docker_command(&["kill", name])).await;
+                    }
+                }
+                child.wait().await?
             }
+        };
+        if status.success() {
+            return Ok(false);
         }
-        Ok(())
+        // A process a signal ended has no exit code.
+        ensure(
+            status.code().is_none_or(|code| code == DOCKER_SIGKILL_CODE),
+            || format!("the scrub to kill failed on its own: {status}"),
+        )?;
+        Ok(true)
     }
 
     fn command_with(&self, config: &str, args: &[&str]) -> Command {
@@ -262,7 +273,27 @@ async fn run_quiet(mut cmd: Command) -> GateResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{pending, ready};
+
     use super::*;
+
+    /// Only a scrub still running at the kill counts: one that completed first
+    /// is a miss, and one that failed by itself is an error.
+    #[tokio::test]
+    async fn only_a_running_scrub_counts_as_killed() {
+        // The runner passes its config after `-c`, where a shell takes a script.
+        let scrub = |script: &str| AngosRunner {
+            mode: RunnerMode::Binary("sh".to_string()),
+            config: script.to_string(),
+        };
+
+        let running = scrub("exec sleep 60");
+        assert!(running.kill_scrub_when("", ready(Ok(()))).await.unwrap());
+        let completed = scrub("exit 0");
+        assert!(!completed.kill_scrub_when("", pending()).await.unwrap());
+        let failed = scrub("exit 1");
+        assert!(failed.kill_scrub_when("", pending()).await.is_err());
+    }
 
     #[test]
     fn parse_reads_the_last_summary_and_ignores_timestamps() {
