@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use bytes::Bytes;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use http::StatusCode;
+use http::{Response, StatusCode};
 use http_body_util::BodyExt;
+use serde::Deserialize;
 use serde_json::Value;
 use tar::{Builder, EntryType, Header};
 use tokio::io::AsyncReadExt;
@@ -30,7 +32,7 @@ use angos_oci::request::PutManifestRequest;
 use angos_oci::{Digest, MediaType, Namespace, Reference};
 
 use crate::jobs::Queue;
-use crate::jobs::store::{ClaimMode, Error as JobError, JobStore};
+use crate::jobs::store::{ClaimMode, Error as JobError, JobHandler, JobStore};
 use crate::layer::handler::IndexLayerJobHandler;
 use crate::layer::{
     Checkpoints, IndexAction, IndexLayerPayload, IndexLimits, Indexed, Listing, SecretScanner,
@@ -616,6 +618,20 @@ async fn the_job_indexes_a_stored_layer_once() {
     );
 }
 
+/// What 1.14, whose own listings are of version 4, makes of the listing key.
+#[derive(Deserialize)]
+struct FormerListing {
+    #[serde(default)]
+    version: u32,
+    #[serde(rename = "compressed")]
+    _compressed: bool,
+    #[serde(rename = "uncompressed_size")]
+    _uncompressed_size: u64,
+    chunks: Vec<String>,
+    #[serde(default)]
+    checkpoints: Vec<u64>,
+}
+
 /// Bytes indexing cannot walk are refused for good: the job fails terminally,
 /// the entries endpoint answers why instead of enqueueing it again, and only a
 /// forced walk, here under larger limits, tries the layer again.
@@ -631,7 +647,7 @@ async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
     let Err(error) = registry
         .handle_list_layer_entries(LayerEntriesRequest {
             namespace: namespace.clone(),
-            digest: config,
+            digest: config.clone(),
             gzip: false,
             if_none_match: Vec::new(),
         })
@@ -641,6 +657,22 @@ async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
     };
     assert!(matches!(error, RegistryError::Unindexable(_)), "{error}");
     assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 0);
+
+    // 1.14, which knows no refusal, must find an older listing it can parse: it
+    // fails every request for the layer otherwise.
+    let (store, key) = (
+        stack.metadata_store.object_store(),
+        config.layer_listing_path(),
+    );
+    let former: FormerListing = serde_json::from_slice(&store.get(&key).await.unwrap()).unwrap();
+    assert!(former.version < 4 && former.chunks.is_empty() && former.checkpoints.is_empty());
+    // What this version wrote before stays a refusal.
+    let older = Bytes::from_static(br#"{"reason":"not a tar stream"}"#);
+    store.put(&key, older).await.unwrap();
+    assert!(matches!(
+        stack.metadata_store.read_listing(&config).await.unwrap(),
+        Some(Indexed::Unindexable { reason, .. }) if reason == "not a tar stream"
+    ));
 
     let layer = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     let few = IndexLayerJobHandler::new(
@@ -829,6 +861,70 @@ async fn the_listing_is_served_as_indexing_stored_it() {
         assert_eq!(response.headers()["etag"], etag.as_str());
     })
     .await;
+}
+
+/// A scrub of 1.14 moves the body away, which it does not know. The chunks still
+/// have it all, and a job stores the body again.
+#[tokio::test]
+async fn a_listing_without_its_body_is_served_and_made_again() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
+    let handler = indexer(&stack);
+    handler.index(&digest, false).await.unwrap();
+    let body = digest.layer_listing_body_path();
+    let store = stack.metadata_store.object_store();
+    let (registry, job_store) = apps_registry(&stack);
+    let entries = async |gzip: bool, if_none_match: Vec<String>| {
+        let entries = registry.handle_list_layer_entries(LayerEntriesRequest {
+            namespace: namespace.clone(),
+            digest: digest.clone(),
+            gzip,
+            if_none_match,
+        });
+        let response = entries.await.unwrap();
+        response
+            .into_response(registry.blob_stream_frame_size())
+            .unwrap()
+    };
+    let tag = |response: &Response<_>| {
+        let tag = response.headers()["etag"].to_str().unwrap();
+        tag.strip_prefix("W/").unwrap().to_string()
+    };
+    let whole = tag(&entries(false, Vec::new()).await);
+
+    for gzip in [false, true] {
+        store.delete(&body).await.unwrap();
+        // Whoever has the whole listing needs no other.
+        let response = entries(gzip, vec![whole.clone()]).await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 0);
+
+        let response = entries(gzip, Vec::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let partial = tag(&response);
+        assert_ne!(partial, whole, "the next one must replace it");
+        let mut served = response.into_body().collect().await.unwrap().to_bytes();
+        if gzip {
+            let mut json = Vec::new();
+            GzDecoder::new(&served[..]).read_to_end(&mut json).unwrap();
+            served = json.into();
+        }
+        let served: Value = serde_json::from_slice(&served).unwrap();
+        assert_eq!(served["entries"].as_array().map(Vec::len), Some(9));
+        assert_eq!(served["refreshing"], true);
+        let response = entries(gzip, vec![partial.clone()]).await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+        let claimed = job_store.claim_one(Queue::Index).await.unwrap().claimed;
+        let job = claimed.expect("a job stores the body again");
+        handler.execute(&job.envelope).await.unwrap();
+        job_store.complete(job).await.unwrap();
+        assert!(store.exists(&body).await.unwrap());
+        let response = entries(gzip, vec![partial]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(tag(&response), whole);
+    }
 }
 
 /// A listing an older version wrote, its files without contents, is served as

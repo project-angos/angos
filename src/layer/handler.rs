@@ -16,7 +16,7 @@ use angos_oci::Digest;
 
 use crate::jobs::store::{Error, JobEnvelope, JobHandler};
 use crate::layer::{
-    CHUNK_ENTRIES, Checkpoints, INDEX_LAYER_KIND, IndexLayerPayload, IndexLimits, Indexed,
+    CHUNK_ENTRIES, Checkpoints, INDEX_LAYER_KIND, IndexLayerPayload, IndexLimits, Indexed, Listing,
     index_stream,
 };
 use crate::registry::Error as RegistryError;
@@ -47,15 +47,17 @@ impl IndexLayerJobHandler {
     /// exists, or again when `force`; a layer whose bytes are gone has nothing
     /// to index and the job is done.
     pub async fn index(&self, digest: &Digest, force: bool) -> Result<(), Error> {
-        if !force
-            && self.metadata_store.read_listing(digest).await?.is_some_and(
-                |indexed| match indexed {
-                    Indexed::Listing(listing) => !listing.is_outdated(),
-                    Indexed::Unindexable { .. } => true,
-                },
-            )
-        {
-            return Ok(());
+        if !force {
+            let indexed = match self.metadata_store.read_listing(digest).await? {
+                Some(Indexed::Listing(listing)) => {
+                    !listing.is_outdated() && self.metadata_store.has_listing_body(digest).await?
+                }
+                Some(Indexed::Unindexable { .. }) => true,
+                None => false,
+            };
+            if indexed {
+                return Ok(());
+            }
         }
         let (reader, _) = match self.blob_store.reader(digest, None).await {
             Ok(reader) => reader,
@@ -98,6 +100,7 @@ impl IndexLayerJobHandler {
                 Err(e) => {
                     let refusal = Indexed::Unindexable {
                         reason: e.to_string(),
+                        former: Listing::default(),
                     };
                     self.metadata_store.put_listing(digest, &refusal).await?;
                     return Err(Error::Terminal(format!(

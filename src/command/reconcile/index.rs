@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tracing::info;
 
-use angos_oci::Namespace;
+use angos_oci::{Digest, Namespace};
 
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::maintenance::Error;
@@ -26,7 +26,7 @@ use crate::command::maintenance::tags::Rankings;
 use crate::command::maintenance::walk::for_each_key;
 use crate::command::scrub::default_concurrency;
 use crate::configuration::Configuration;
-use crate::layer::{IndexLayerPayload, filesystem_layers};
+use crate::layer::{IndexLayerPayload, Indexed, filesystem_layers};
 use crate::registry::blob_store::BlobStore;
 use crate::registry::keys::{LAYERS_ROOT, parse_layer_key};
 use crate::registry::manifest::read_manifest;
@@ -69,6 +69,21 @@ pub struct IndexChecker {
     pub seen: Mutex<HashSet<u64>>,
 }
 
+impl IndexChecker {
+    /// Whether `layer` has a listing to serve, which opening it walks again if
+    /// an older version wrote it. A listing that lost its body to a scrub of
+    /// 1.14 does not count.
+    async fn is_listed(&self, layer: &Digest) -> Result<bool, Error> {
+        Ok(match self.metadata_store.read_listing(layer).await? {
+            Some(Indexed::Listing(listing)) => {
+                listing.is_outdated() || self.metadata_store.has_listing_body(layer).await?
+            }
+            Some(Indexed::Unindexable { .. }) => true,
+            None => false,
+        })
+    }
+}
+
 #[async_trait]
 impl NamespaceChecker for IndexChecker {
     async fn check(&self, namespace: &Namespace, sink: &dyn ActionSink) -> Result<(), Error> {
@@ -106,7 +121,7 @@ impl NamespaceChecker for IndexChecker {
                 if !first || !self.enqueue {
                     continue;
                 }
-                if !self.force && self.metadata_store.read_listing(&layer).await?.is_some() {
+                if !self.force && self.is_listed(&layer).await? {
                     continue;
                 }
                 sink.apply(Action::Job(JobAction::EnqueueIndex(IndexLayerPayload {
@@ -332,6 +347,31 @@ mod tests {
         let sink = Mutex::new(Vec::new());
         checker(true, true).check(&namespace, &sink).await.unwrap();
         assert_eq!(enqueued(&sink), vec![(layer.to_string(), true)]);
+
+        // A listing of this version needs its body, which a scrub of 1.14
+        // moves away.
+        let listing = json!({
+            "version": u32::MAX,
+            "compressed": false,
+            "uncompressed_size": 0,
+            "chunks": [],
+        });
+        let listing = Bytes::from(listing.to_string());
+        store
+            .put(&layer.layer_listing_path(), listing)
+            .await
+            .unwrap();
+        let sink = Mutex::new(Vec::new());
+        checker(false, true).check(&namespace, &sink).await.unwrap();
+        assert_eq!(enqueued(&sink), vec![(layer.to_string(), false)]);
+        stack
+            .metadata_store
+            .put_listing_body(&layer, Vec::new())
+            .await
+            .unwrap();
+        let sink = Mutex::new(Vec::new());
+        checker(false, true).check(&namespace, &sink).await.unwrap();
+        assert!(enqueued(&sink).is_empty(), "nothing is missing");
     }
 
     /// A listed layer no indexing repository uses is reclaimed, one they use
