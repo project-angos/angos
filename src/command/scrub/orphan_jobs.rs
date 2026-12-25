@@ -113,7 +113,7 @@ impl OrphanJobChecker {
     }
 
     /// Reads the raw payload for one storage key, `Ok(None)` for a key that
-    /// vanished mid-scan; decoding is left to [`classify`].
+    /// vanished mid-scan or holds no job; decoding is left to [`classify`].
     async fn read_payload(
         &self,
         state: JobState,
@@ -132,6 +132,11 @@ impl OrphanJobChecker {
             Ok(envelope) => Ok(Some(envelope.payload)),
             Err(JobStoreError::NotFound) => {
                 warn!("{queue} job '{storage_key}' vanished mid-scan; skipping");
+                Ok(None)
+            }
+            // The walk deletes it, or only says so in a dry run.
+            Err(JobStoreError::Corrupt(e)) => {
+                warn!("{queue} job '{storage_key}' is no job record; skipping: {e}");
                 Ok(None)
             }
             Err(e) => Err(Error::JobQueue(format!(
@@ -240,6 +245,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
 
+    use bytes::Bytes;
     use serde_json::json;
 
     use angos_oci::{Namespace, Tag};
@@ -249,7 +255,7 @@ mod tests {
     use crate::command::maintenance::action::{Action, JobAction};
     use crate::command::maintenance::executor::Executor;
     use crate::command::scrub::orphan_jobs::{OrphanJobChecker, classify};
-    use crate::jobs::store::{ClaimMode, FailOutcome, JobEnvelope, JobStore};
+    use crate::jobs::store::{ClaimMode, FailOutcome, JobEnvelope, JobStore, job_pending_path};
     use crate::jobs::{JobState, Queue};
     use crate::policy::RetentionPolicy;
     use crate::registry::Repository;
@@ -518,6 +524,15 @@ mod tests {
         )
         .unwrap();
         job_store.enqueue(envelope).await.unwrap();
+        // The walk of a dry run leaves this one here.
+        metadata_store
+            .object_store()
+            .put(
+                &job_pending_path("replication", "0000000000000000-junk"),
+                Bytes::from_static(b"no record"),
+            )
+            .await
+            .unwrap();
 
         let actions = captured(job_store.clone(), Queue::Replication).await;
         assert!(
@@ -529,8 +544,8 @@ mod tests {
                 .count_pending(Queue::Replication, 0)
                 .await
                 .unwrap(),
-            1,
-            "the undecodable job must stay in the queue"
+            2,
+            "the undecodable jobs must stay in the queue"
         );
     }
 
