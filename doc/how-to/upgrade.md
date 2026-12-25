@@ -1063,7 +1063,7 @@ upstream outage, or treat a `5xx` from Angos as its own failure.
 
 ---
 
-## 1.14.0 → 1.14.1
+## 1.14.x → 1.15.0
 
 ### Unknown Configuration Keys Are Refused (Breaking Change)
 
