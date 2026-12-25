@@ -1,13 +1,17 @@
 //! WWW-Authenticate header parsing, bearer-token negotiation, and auth-token cache keys.
 
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use reqwest::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use reqwest::{Response, StatusCode};
 use serde::Deserialize;
+use tokio::sync::Mutex;
 use url::Url;
 
-use crate::{Error, RegistryClient, parse_header};
+use crate::{Error, RegistryClient, SMALL_BODY_LIMIT, parse_header, read_capped};
 
 fn authority_for_cache_key(url: &Url) -> Result<&str, Error> {
     url.host_str()
@@ -18,6 +22,9 @@ fn authority_for_cache_key(url: &Url) -> Result<&str, Error> {
 /// own remaining lifetime is not observable. Overshooting is harmless: a
 /// dangling entry costs one cache read before the normal challenge path.
 const CACHED_TOKEN_INDEX_TTL_SECS: u64 = 3600;
+
+/// Whole-request deadline of a token exchange, which holds its scope's lock.
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn credential_component(username: Option<&str>) -> String {
     match username {
@@ -156,6 +163,19 @@ impl RegistryClient {
                 challenge.param("scope"),
                 self.auth_username(),
             )?;
+            let scope_lock = {
+                let mut locks = self.token_refresh_locks.lock().await;
+                match locks.get(&cache_key).and_then(Weak::upgrade) {
+                    Some(lock) => lock,
+                    None => {
+                        locks.retain(|_, lock| lock.strong_count() > 0);
+                        let lock = Arc::new(Mutex::new(()));
+                        locks.insert(cache_key.clone(), Arc::downgrade(&lock));
+                        lock
+                    }
+                }
+            };
+            let _guard = scope_lock.lock().await;
             if let Some(auth_header) = self.cached_auth_header_for_key(&cache_key).await
                 && Some(auth_header.as_str()) != attempted_auth
             {
@@ -194,6 +214,7 @@ impl RegistryClient {
         }
 
         let resp = req
+            .timeout(TOKEN_REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|e| Error::Internal(format!("Token request failed: {e}")))?;
@@ -212,9 +233,10 @@ impl RegistryClient {
             )));
         }
 
-        let bearer: BearerToken = resp
-            .json()
-            .await
+        let body = read_capped(resp, SMALL_BODY_LIMIT)
+            .await?
+            .ok_or_else(|| Error::Internal("Token response is too large".to_string()))?;
+        let bearer: BearerToken = serde_json::from_slice(&body)
             .map_err(|e| Error::Internal(format!("Failed to parse token response: {e}")))?;
 
         let ttl = bearer.expires_in;

@@ -190,6 +190,15 @@ fn wildcard_accept_members_survive_and_malformed_ones_are_dropped() {
 }
 
 #[test]
+fn if_none_match_lists_every_tag_weak_or_strong() {
+    let request = headers(&[("if-none-match", r#"W/"a", "b""#), ("if-none-match", "*")]);
+    assert_eq!(
+        RequestHeaders::new(&request).if_none_match(),
+        [r#""a""#, r#""b""#, "*"]
+    );
+}
+
+#[test]
 fn accepts_gzip_honours_a_zero_quality() {
     let accepts =
         |value: &str| RequestHeaders::new(&headers(&[("accept-encoding", value)])).accepts_gzip();

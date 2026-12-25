@@ -39,6 +39,9 @@ const SIGNING_ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 const EMPTY_PAYLOAD_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// A larger body, blob bytes rather than XML or a metadata record, is sent as
+/// UNSIGNED-PAYLOAD like a stream, so no attempt hashes it on the worker.
+const MAX_SIGNED_PAYLOAD: usize = 1024 * 1024;
 const USER_AGENT_VALUE: &str = concat!("angos/", env!("CARGO_PKG_VERSION"));
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
@@ -547,6 +550,9 @@ impl S3Client {
         let date = now.format("%Y%m%d").to_string();
         let (payload_hash, content_length) = match &body {
             RequestBody::Bytes(b) if b.is_empty() => (Cow::Borrowed(EMPTY_PAYLOAD_SHA256), 0),
+            RequestBody::Bytes(b) if b.len() > MAX_SIGNED_PAYLOAD => {
+                (Cow::Borrowed(UNSIGNED_PAYLOAD), b.len() as u64)
+            }
             RequestBody::Bytes(b) => (
                 Cow::Owned(hex::encode(Sha256::digest(b.as_ref()))),
                 b.len() as u64,
@@ -921,8 +927,50 @@ async fn read_response_prefix(response: Response) -> Bytes {
 #[cfg(test)]
 mod tests {
     use http::Response as HttpResponse;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::test_util::mock_config;
+
+    #[tokio::test]
+    async fn a_body_past_the_signed_limit_is_sent_unsigned() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = S3Client::new(&mock_config(server.uri())).unwrap();
+        let signed = Bytes::from(vec![0u8; MAX_SIGNED_PAYLOAD]);
+        let unsigned = Bytes::from(vec![0u8; MAX_SIGNED_PAYLOAD + 1]);
+
+        for body in [signed.clone(), unsigned] {
+            client
+                .send(
+                    Method::PUT,
+                    "k",
+                    Vec::new(),
+                    HeaderMap::new(),
+                    body,
+                    SendOpts::default(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        let hashes: Vec<&str> = requests
+            .iter()
+            .map(|request| request.headers["x-amz-content-sha256"].to_str().unwrap())
+            .collect();
+        assert_eq!(
+            hashes,
+            [
+                hex::encode(Sha256::digest(&signed)).as_str(),
+                UNSIGNED_PAYLOAD
+            ]
+        );
+    }
 
     /// A response with no `Content-Length` must not read as an empty object:
     /// a HEAD would report a stored blob as zero bytes and a GET would serve

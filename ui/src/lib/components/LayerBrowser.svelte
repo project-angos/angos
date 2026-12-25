@@ -386,7 +386,12 @@
 {/snippet}
 
 <Card title="Filesystem" count={tree ? total : undefined}>
-	{#if error}
+	{#if error === 'HTTP 404'}
+		<p class="notice fs-notice" role="status">
+			The registry has no filesystem listing for this image. In a pull-through repository, it indexes images only when
+			the repository has an index policy.
+		</p>
+	{:else if error}
 		<ErrorState message="Could not load the layer listings ({error})." />
 	{:else if !tree}
 		<LoadingState

@@ -88,8 +88,8 @@ impl RetentionPolicy {
     pub fn should_retain(
         &self,
         manifest: &ManifestImage,
-        last_pushed: &[String],
-        last_pulled: &[String],
+        last_pushed: &Arc<[String]>,
+        last_pulled: &Arc<[String]>,
     ) -> Result<bool, Error> {
         if self.rules.is_empty() {
             return Ok(true);
@@ -116,8 +116,8 @@ impl RetentionPolicy {
     pub fn evaluate(
         &self,
         manifest: &ManifestImage,
-        last_pushed: &[String],
-        last_pulled: &[String],
+        last_pushed: &Arc<[String]>,
+        last_pulled: &Arc<[String]>,
     ) -> Result<RuleOutcome, Error> {
         let mut context = rule_context()?;
         context.add_variable("image", manifest)?;
@@ -128,11 +128,11 @@ impl RetentionPolicy {
         context.add_function("minutes", |m: i64| m.saturating_mul(60))?;
         context.add_function(
             "top_pushed",
-            top_fn(manifest.tag.clone(), last_pushed.to_vec()),
+            top_fn(manifest.tag.clone(), Arc::clone(last_pushed)),
         )?;
         context.add_function(
             "top_pulled",
-            top_fn(manifest.tag.clone(), last_pulled.to_vec()),
+            top_fn(manifest.tag.clone(), Arc::clone(last_pulled)),
         )?;
         Ok(evaluate_rules(&self.rules, &context))
     }
@@ -141,7 +141,7 @@ impl RetentionPolicy {
 /// A `top_pushed`/`top_pulled` function over a tag ranking. Untagged subjects
 /// never match, which lets a count-only policy reclaim the revisions its own
 /// tag deletions orphan.
-fn top_fn(tag: Option<String>, ranking: Vec<String>) -> impl Fn(i64) -> bool + Send + Sync {
+fn top_fn(tag: Option<String>, ranking: Arc<[String]>) -> impl Fn(i64) -> bool + Send + Sync {
     move |count: i64| {
         let Some(ref tag) = tag else {
             return false;
@@ -196,14 +196,23 @@ mod tests {
                 Utc::now(),
             )
         };
-        assert!(policy.should_retain(&image("prod/api"), &[], &[]).unwrap());
-        assert!(!policy.should_retain(&image("dev/api"), &[], &[]).unwrap());
+        assert!(
+            policy
+                .should_retain(&image("prod/api"), &Arc::default(), &Arc::default())
+                .unwrap()
+        );
+        assert!(
+            !policy
+                .should_retain(&image("dev/api"), &Arc::default(), &Arc::default())
+                .unwrap()
+        );
     }
 
     #[test]
     fn top_n_matches_the_tag_ranking() {
-        let pushed = ["v3".to_string(), "v2".to_string(), "v1".to_string()];
-        let pulled = ["v1".to_string(), "v2".to_string()];
+        let pushed: Arc<[String]> =
+            Arc::new(["v3".to_string(), "v2".to_string(), "v1".to_string()]);
+        let pulled: Arc<[String]> = Arc::new(["v1".to_string(), "v2".to_string()]);
         for (rule, tag, retained) in [
             ("top_pushed(2)", Some("v2"), true),
             ("top_pushed(2)", Some("v1"), false),
@@ -226,10 +235,14 @@ mod tests {
             last_pulled_at: fixed_now().timestamp() - offset,
             ..Default::default()
         };
-        assert!(policy.should_retain(&pulled_at(0), &[], &[]).unwrap());
+        assert!(
+            policy
+                .should_retain(&pulled_at(0), &Arc::default(), &Arc::default())
+                .unwrap()
+        );
         assert!(
             !policy
-                .should_retain(&pulled_at(2 * 3600), &[], &[])
+                .should_retain(&pulled_at(2 * 3600), &Arc::default(), &Arc::default())
                 .unwrap()
         );
     }
@@ -239,7 +252,9 @@ mod tests {
         let policy =
             policy(&["days(7) == 604800 && days(9223372036854775807) == 9223372036854775807"]);
         assert!(matches!(
-            policy.evaluate(&tagged(None), &[], &[]).unwrap(),
+            policy
+                .evaluate(&tagged(None), &Arc::default(), &Arc::default())
+                .unwrap(),
             RuleOutcome::Matched(1)
         ));
     }
@@ -255,7 +270,7 @@ mod tests {
             (&["nonexistent_var"][..], true),
         ] {
             let kept = policy(rules)
-                .should_retain(&tagged(Some("v1")), &[], &[])
+                .should_retain(&tagged(Some("v1")), &Arc::default(), &Arc::default())
                 .unwrap();
             assert_eq!(kept, retained, "{rules:?}");
         }

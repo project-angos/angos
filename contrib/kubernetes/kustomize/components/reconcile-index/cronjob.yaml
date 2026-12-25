@@ -4,7 +4,8 @@
 # listing of the images an index policy applies to, and reclaims the listings
 # of every other layer. Include this component only with an index policy
 # configured: on a registry without one it drops every listing an on-demand
-# open left behind, which then indexes again when opened.
+# open left behind. Those images then index again when opened, except in a
+# pull-through repository.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -39,7 +40,7 @@ spec:
           containers:
             - name: reconcile-index
               # The same tag as the Deployment, for the reason given there.
-              image: ghcr.io/project-angos/angos:1.8.0
+              image: ghcr.io/project-angos/angos:1.14.0
               args:
                 - -c
                 - configmap:angos-config/config.toml

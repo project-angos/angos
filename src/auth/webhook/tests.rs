@@ -8,7 +8,8 @@ use url::Url;
 use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use angos_oci::{Namespace, Reference, Tag};
+use angos_oci::request::ManifestPutTarget;
+use angos_oci::{Digest, Namespace, Reference, Tag};
 
 use crate::metrics_provider::initialize_metrics;
 
@@ -21,16 +22,14 @@ use crate::test_fixtures::requests::parts_with_uri;
 use angos_mtls_client::{ClientTls, build_client};
 use angos_secret::Secret;
 
-/// `cache_ttl` configured a decision cache that is gone; a configuration
-/// carrying it must keep loading, like every other key of a removed subsystem.
+/// Either scheme's key sits beside the webhook's own, flattened into it.
 #[test]
-fn config_parses_auth_and_ignores_cache_ttl() {
+fn config_parses_either_auth_scheme() {
     let config: Config = toml::from_str(
         r#"
         url = "https://example.com"
         timeout_ms = 1000
         basic_auth = { username = "user", password = "pass" }
-        cache_ttl = 60
     "#,
     )
     .unwrap();
@@ -185,6 +184,40 @@ fn test_build_headers_optional_and_multi_valued_fields() {
     assert_eq!(orgs, ["org1", "org2"]);
 }
 
+/// The reference of a by-digest push is the digest, so a webhook guarding a tag
+/// needs every tag the push creates.
+#[test]
+fn a_manifest_push_names_every_tag_it_creates() {
+    let digest: Digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        .parse()
+        .unwrap();
+    for (target, expected) in [
+        (ManifestPutTarget::Tag(Tag::new("v1").unwrap()), vec!["v1"]),
+        (
+            ManifestPutTarget::Digest {
+                digest,
+                tags: vec![Tag::new("prod").unwrap(), Tag::new("v1").unwrap()],
+            },
+            vec!["prod", "v1"],
+        ),
+    ] {
+        let action = Action::PutManifest {
+            namespace: Namespace::new("ns").unwrap(),
+            target,
+        };
+        let parts = parts_with_uri("https://example.com/v2/ns/manifests/v1");
+
+        let headers = build_headers(&[], &action, &ClientIdentity::new(None), &parts).unwrap();
+
+        let tags: Vec<&str> = headers
+            .get_all("X-Registry-Tag")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(tags, expected);
+    }
+}
+
 fn build_test_webhook(url: &str, auth: Option<WebhookAuth>) -> WebhookAuthorizer {
     initialize_metrics();
     let config = Config {
@@ -237,17 +270,10 @@ async fn the_request_carries_the_configured_credential_and_context_headers() {
     }
 }
 
-/// 2xx allows, 401/403 are decisions the webhook made, and any other status is
-/// an unavailable webhook, which fails closed with an error.
+/// 2xx allows and 401/403 are decisions the webhook made.
 #[tokio::test]
 async fn the_status_decides_the_outcome() {
-    for (status, expected) in [
-        (200, Some(true)),
-        (401, Some(false)),
-        (403, Some(false)),
-        (404, None),
-        (500, None),
-    ] {
+    for (status, expected) in [(200, true), (401, false), (403, false)] {
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(status))
@@ -259,21 +285,35 @@ async fn the_status_decides_the_outcome() {
         let result = webhook
             .authorize(&Action::ApiVersion, &ClientIdentity::new(None), &parts)
             .await;
-        assert_eq!(result.ok(), expected, "status {status}");
+        assert_eq!(result.unwrap(), expected, "status {status}");
     }
 }
 
+/// Any other status and a refused connection fail closed as an outage, not as a
+/// denial, whose answer would carry the message to the client.
 #[tokio::test]
-async fn test_authorize_returns_err_on_unreachable_url() {
-    let webhook = build_test_webhook("http://127.0.0.1:1", None);
-    let parts = parts_with_uri("https://example.com/v2/");
+async fn an_outage_is_unavailable_rather_than_a_denial() {
+    let mut urls = vec!["http://127.0.0.1:1".to_string()];
+    let mut servers = Vec::new();
+    for status in [404, 429, 500] {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&mock_server)
+            .await;
+        urls.push(mock_server.uri());
+        servers.push(mock_server);
+    }
 
-    let err = webhook
-        .authorize(&Action::ApiVersion, &ClientIdentity::new(None), &parts)
-        .await
-        .expect_err("unreachable URL must produce Err, not Ok(false)");
-    assert!(
-        err.to_string().contains("unreachable"),
-        "a transport failure must read differently from an unavailable status: {err}"
-    );
+    for url in urls {
+        let webhook = build_test_webhook(&url, None);
+        let parts = parts_with_uri("https://example.com/v2/");
+        let result = webhook
+            .authorize(&Action::ApiVersion, &ClientIdentity::new(None), &parts)
+            .await;
+        assert!(
+            matches!(result, Err(Error::ProviderUnavailable(_))),
+            "{url}: {result:?}"
+        );
+    }
 }

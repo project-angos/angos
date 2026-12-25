@@ -17,6 +17,11 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`Error`] when the Redis backend cannot be constructed.
+    ///
+    /// # Panics
+    ///
+    /// For the Redis backend outside a Tokio runtime, which its connection
+    /// manager spawns a task on.
     pub fn to_backend(&self) -> Result<Arc<Cache>, Error> {
         match self {
             Config::Redis(config) => {
@@ -37,8 +42,8 @@ mod tests {
     use crate::redis_backend::{BackendConfig, RedisUrl};
 
     /// Construction is lazy, so no live server is needed.
-    #[test]
-    fn redis_config_to_backend_constructs_without_connecting() {
+    #[tokio::test]
+    async fn redis_config_to_backend_constructs_without_connecting() {
         let backend = Config::Redis(BackendConfig {
             url: Secret::new(RedisUrl::try_from("redis://localhost:6379/0".to_string()).unwrap()),
             key_prefix: "test:".to_string(),

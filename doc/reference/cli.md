@@ -80,7 +80,7 @@ Scrub streams every object key in both stores (blob and metadata), categorizes i
 
 - Repairs every revision and referrer record a manifest implies, and re-issues missing blob-index grants.
 - Removes tags whose target manifest blob is missing, revisions whose manifest blob is missing, orphan referrer records, and stale blob-index entries.
-- Reclaims the filesystem listings of layers no image an index policy applies to uses, the same pass as [`reconcile index`](#reconcile-index); images outside those repositories index again when opened.
+- Reclaims the filesystem listings of layers no image an index policy applies to uses, the same pass as [`reconcile index`](#reconcile-index); images outside those repositories index again when opened, except in a pull-through repository without an index policy.
 - Deletes queued jobs, pending or dead-lettered, whose downstream or repository is no longer configured; [`reconcile`](#reconcile) re-issues the work if the configuration returns.
 - Deletes objects whose content is unreadable (a job record or access entry that does not parse).
 - Reclaims blobs with no references, past the reclamation grace period and fenced by a `v2/gc/` run marker at apply time, so it is safe alongside a live server.
@@ -97,7 +97,7 @@ Because a repair can create new derivable state, a heavily damaged store may nee
 | Option                | Short  | Description                                                                 |
 |-----------------------|--------|------------------------------------------------------------------------------|
 | `--dry-run`           | `-d`   | Preview what would be changed without applying anything                     |
-| `--concurrency <N>`   |        | Number of keys validated concurrently per pass (default 25)                  |
+| `--concurrency <N>`   |        | Number of keys validated concurrently per pass, and of namespaces checked, then listings reclaimed, concurrently (default 25) |
 | `--delete-unknown`    |        | Delete unrecognized keys outright instead of quarantining them              |
 
 **Examples:**
@@ -169,7 +169,7 @@ Prune is the config-and-time command: run it against the same configuration file
 |---------------------|-------|---------------------------------------------------------------------------|
 | `--dry-run`         | `-d`  | Preview what would be deleted without changes                            |
 | `--uploads <dur>`   | `-u`  | Age window for upload-lifecycle reclamation (default `1h`)               |
-| `--concurrency <N>` |       | Namespaces, uploads, blobs, or index entries checked concurrently per sweep (default 25); each namespace adds a small fixed tag-read fan-out of its own |
+| `--concurrency <N>` |       | Namespaces, uploads, blobs, or index entries checked concurrently per sweep (default 25); each namespace adds a small fixed fan-out of its own over its tags and revisions |
 
 **Examples:**
 
@@ -222,12 +222,13 @@ Enqueue a scan job for every image manifest its repository's scan policy applies
 
 #### reconcile index
 
-Enqueue a filesystem index job for every tar layer of the images an index policy applies to that has no listing yet, so the web UI opens them without an "Indexing" wait, and reclaim the listings of every other layer. A layer shared by several images is enqueued once, and kept while any image an index policy applies to uses it. Any image indexes itself the first time its filesystem is opened, so this is for having the listings ready ahead of that, or, with `--force`, for walking every layer again; the reclaim drops what those on-demand opens left behind in repositories without the flag, which index again when opened. The running server or a worker drains the jobs; the command returns once they are enqueued and the listings reclaimed. See [Explore Image Filesystems](../how-to/explore-image-filesystems.md).
+Enqueue a filesystem index job for every tar layer of the images an index policy applies to that has no listing yet, so the web UI opens them without an "Indexing" wait, and reclaim the listings of every other layer. A layer shared by several images is enqueued once, and kept while any image an index policy applies to uses it. Any image indexes itself the first time its filesystem is opened, except in a pull-through repository without an index policy, so this is for having the listings ready ahead of that, or, with `--force`, for walking every layer again; the reclaim drops what those on-demand opens left behind in repositories without the flag, which index again when opened. The running server or a worker drains the jobs; the command returns once they are enqueued and the listings reclaimed. See [Explore Image Filesystems](../how-to/explore-image-filesystems.md).
 
 | Option      | Short | Description                                                 |
 |-------------|-------|-------------------------------------------------------------|
 | `--dry-run` | `-d`  | Preview what would be enqueued and reclaimed without changes |
 | `--force`   |       | Walk every layer again, rewriting its listing               |
+| `--concurrency <N>` | | Namespaces checked, then listings reclaimed, concurrently (default 25); each namespace adds a small fixed tag-read fan-out when a policy has rules |
 
 **Examples:**
 
@@ -277,7 +278,7 @@ finish on the components they started with.
 | Option | Default | Description |
 |---|---|---|
 | `--queue <name>` | every configured queue | Queue to drain: `cache`, `replication` or `scan`. Repeatable; each queue runs its own worker pool sized by `max_concurrent_cache_jobs`, `max_concurrent_replication_jobs` or `max_concurrent_scan_jobs`. |
-| `--poll-interval <duration>` | `1s` | Minimum idle sleep between claim attempts. When the queue contains only backed-off envelopes, the worker extends the wait up to the soonest `not_before` (capped at 1 minute, or `--poll-interval` if it is larger). |
+| `--poll-interval <duration>` | `1s` | Minimum idle sleep between claim attempts. While the queue stays empty, the sleep doubles up to 15 seconds (or `--poll-interval` if it is larger), plus jitter. When the queue contains only backed-off envelopes, the worker extends the wait up to the soonest `not_before` (capped at 1 minute, or `--poll-interval` if it is larger). |
 
 **Example:**
 
@@ -299,8 +300,9 @@ angos -c /etc/angos/scanner.toml scanner grype
 ```
 
 Reads the `[scanner]` section alone, so its configuration file need not
-describe a registry. The scanner, `grype` or `trivy`, must be on `PATH`. A
-request is checked against `[scanner] token` when one is set. See
+describe a registry. The scanner, `grype` or `trivy`, must be on `PATH`. Every
+request must carry `[scanner] token`. On `SIGTERM` or `SIGINT` the service stops
+at once and kills the scans in flight, and the registry retries their jobs. See
 [Scan Images](../how-to/scan-images.md).
 
 **Arguments:**

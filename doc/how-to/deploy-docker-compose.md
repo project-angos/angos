@@ -192,9 +192,8 @@ enabled = true
 
 ## With a Shared Redis Cache for Multi-Replica
 
-Replicas need no coordination backend. Redis is optional: it shares the link,
-token, and key caches across replicas, so a write on one replica is visible to
-the others immediately instead of after the cache TTL.
+Replicas need no coordination backend. Redis is optional: it shares the tokens
+Angos holds against pull-through upstreams, so a new replica starts warm.
 
 ### docker-compose.yml
 
@@ -216,6 +215,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "YOUR_REDIS_PASSWORD"]
     volumes:
       - redis-data:/data
     restart: unless-stopped
@@ -240,9 +240,12 @@ root_dir = "/data"
 root_dir = "/data"
 
 [cache.redis]
-url = "redis://redis:6379"
+url = "redis://:YOUR_REDIS_PASSWORD@redis:6379"
 key_prefix = "angos"
 ```
+
+Replace `YOUR_REDIS_PASSWORD` in both files with the same random value, such as
+the output of `openssl rand -hex 32`.
 
 ---
 

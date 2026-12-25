@@ -32,10 +32,10 @@ use crate::configuration::RegexPattern;
 use crate::configuration::global::NamespaceCounts;
 use crate::jobs::store::{Error as JobStoreError, parse_not_before};
 use crate::jobs::{JobState, Queue};
-use crate::registry::content_discovery::{DEFAULT_PAGE_SIZE, REFERRER_RESOLVE_CONCURRENCY};
-use crate::registry::manifest::read_manifest;
+use crate::registry::content_discovery::DEFAULT_PAGE_SIZE;
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry};
+use crate::scan::SCAN_ANNOTATION_PREFIX;
 
 /// Bounds the per-namespace stat fan-out so a repository with many namespaces
 /// does not open one request per namespace at once.
@@ -44,6 +44,10 @@ const NAMESPACE_STAT_CONCURRENCY: usize = 32;
 /// Manifests whose analysis the revision listing keeps in memory per replica.
 pub const DEFAULT_REVISION_CACHE_ENTRIES: NonZeroUsize =
     NonZeroUsize::MIN.saturating_add(100_000 - 1);
+
+/// Bound on the manifest body bytes the cached analyses were read from, per
+/// replica.
+const REVISION_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 struct RepositoryConfig {
     pull_through_cache: bool,
@@ -54,12 +58,11 @@ struct RepositoryConfig {
 
 /// A child descriptor that points back at a `subject` via the Docker reference
 /// digest annotation.
-#[derive(Clone)]
 struct DockerReferrerCandidate {
     subject: Digest,
     child_digest: Digest,
     /// Annotations are not yet enriched with the in-toto predicate type; the
-    /// caller does that after reading the child manifest body.
+    /// caller does that from the child's own analysis.
     info: ReferrerInfo,
 }
 
@@ -75,35 +78,126 @@ struct ListingInputs {
     analyses: HashMap<Digest, Arc<ManifestAnalysis>>,
 }
 
-/// The children an index body lists, none for any other manifest. A digest
-/// fixes its body, so an analysis never goes stale.
+/// The children an index body lists, none for any other manifest, and the
+/// in-toto predicate an attestation's layers carry. A digest fixes its body,
+/// so an analysis never goes stale.
 pub struct ManifestAnalysis {
     /// Index children that are not referrers, each paired with its platform.
     parent_links: Vec<(Digest, Option<Platform>)>,
     referrer_candidates: Vec<DockerReferrerCandidate>,
+    in_toto_predicate: Option<String>,
+    /// Length of the body, which bounds what the analysis holds.
+    body_len: usize,
 }
 
 /// Partitions an index's child descriptors into parent-links and Docker-style
 /// referrer candidates, the children whose reference digest annotation parses.
-fn analyze_manifest(manifest: &Manifest) -> ManifestAnalysis {
+/// A child listed twice keeps its first parent-link only.
+fn analyze_manifest(manifest: &Manifest, body_len: usize) -> ManifestAnalysis {
     let mut parent_links = Vec::new();
     let mut referrer_candidates = Vec::new();
     if let Content::Index { manifests } = &manifest.content {
+        let mut linked = HashSet::new();
         for child in manifests {
             match child.docker_reference_subject() {
-                Some(subject) => referrer_candidates.push(DockerReferrerCandidate {
-                    subject,
-                    child_digest: child.digest.clone(),
-                    info: child.into(),
-                }),
-                None => parent_links.push((child.digest.clone(), child.platform.clone())),
+                Some(subject) => {
+                    // The index's pusher wrote these annotations, not the scan job.
+                    let mut info = ReferrerInfo::from(child);
+                    info.annotations
+                        .retain(|key, _| !key.starts_with(SCAN_ANNOTATION_PREFIX));
+                    referrer_candidates.push(DockerReferrerCandidate {
+                        subject,
+                        child_digest: child.digest.clone(),
+                        info,
+                    });
+                }
+                None => {
+                    if linked.insert(&child.digest) {
+                        parent_links.push((child.digest.clone(), child.platform.clone()));
+                    }
+                }
             }
         }
     }
     ManifestAnalysis {
         parent_links,
         referrer_candidates,
+        in_toto_predicate: manifest.in_toto_predicate_type().map(str::to_string),
+        body_len,
     }
+}
+
+/// Adds `read` to `cache`, emptying it whole first when it would pass
+/// `capacity` entries or [`REVISION_CACHE_BYTES`] of body, which only costs a
+/// namespace larger than the cache its saving. An analysis that does not fit
+/// an empty cache stays out.
+fn cache_analyses(
+    cache: &mut HashMap<Digest, Arc<ManifestAnalysis>>,
+    read: &[(Digest, Arc<ManifestAnalysis>)],
+    capacity: usize,
+) {
+    if read.is_empty() {
+        return;
+    }
+    let mut bytes: usize = cache.values().map(|analysis| analysis.body_len).sum();
+    let incoming: usize = read.iter().map(|(_, analysis)| analysis.body_len).sum();
+    if cache.len() + read.len() > capacity || bytes + incoming > REVISION_CACHE_BYTES {
+        cache.clear();
+        bytes = 0;
+    }
+    for (digest, analysis) in read {
+        if cache.len() < capacity && bytes + analysis.body_len <= REVISION_CACHE_BYTES {
+            bytes += analysis.body_len;
+            cache.insert(digest.clone(), analysis.clone());
+        }
+    }
+}
+
+/// Each child's parents, with the platform each lists it under.
+type ChildParents = HashMap<Digest, Vec<(Digest, Option<Platform>)>>;
+
+/// The parents of each `served` revision, and the Docker-style referrers of
+/// each `served` subject, each with the in-toto predicate its child's
+/// analysis found.
+fn build_parent_and_referrer_maps(
+    revisions: &[Digest],
+    analyses: &HashMap<Digest, Arc<ManifestAnalysis>>,
+    served: &HashSet<&Digest>,
+) -> (ChildParents, HashMap<Digest, Vec<ReferrerInfo>>) {
+    // Walked in revision order so each entry's parents are deterministic.
+    let mut child_to_parents = ChildParents::new();
+    let mut docker_referrers: HashMap<Digest, Vec<ReferrerInfo>> = HashMap::new();
+    for digest in revisions {
+        let Some(manifest) = analyses.get(digest) else {
+            continue;
+        };
+        for (child, platform) in &manifest.parent_links {
+            if served.contains(child) {
+                child_to_parents
+                    .entry(child.clone())
+                    .or_default()
+                    .push((digest.clone(), platform.clone()));
+            }
+        }
+        for candidate in &manifest.referrer_candidates {
+            if !served.contains(&candidate.subject) {
+                continue;
+            }
+            let mut info = candidate.info.clone();
+            if let Some(predicate) = analyses
+                .get(&candidate.child_digest)
+                .and_then(|child| child.in_toto_predicate.clone())
+            {
+                info.annotations
+                    .insert(IN_TOTO_PREDICATE_TYPE.to_string(), predicate);
+            }
+            docker_referrers
+                .entry(candidate.subject.clone())
+                .or_default()
+                .push(info);
+        }
+    }
+    (child_to_parents, docker_referrers)
 }
 
 /// Reads one job record per storage key, keeping the keyset (time) order; a
@@ -140,21 +234,33 @@ where
 fn parent_refs_for(
     digest: &Digest,
     child_to_parents: &HashMap<Digest, Vec<(Digest, Option<Platform>)>>,
-    digest_to_tags: &HashMap<Digest, Vec<Tag>>,
 ) -> Vec<ParentRef> {
     child_to_parents.get(digest).map_or_default(|parents| {
         parents
             .iter()
             .map(|(parent_digest, platform)| ParentRef {
                 digest: parent_digest.to_string(),
-                tags: digest_to_tags
-                    .get(parent_digest)
-                    .cloned()
-                    .unwrap_or_default(),
                 platform: platform.clone(),
             })
             .collect()
     })
+}
+
+/// The tags of each tagged parent in `child_to_parents`, cloned once per
+/// parent however many children name it.
+fn parent_tags_of(
+    child_to_parents: &HashMap<Digest, Vec<(Digest, Option<Platform>)>>,
+    digest_to_tags: &HashMap<Digest, Vec<Tag>>,
+) -> HashMap<String, Vec<Tag>> {
+    let parents: HashSet<&Digest> = child_to_parents
+        .values()
+        .flatten()
+        .map(|(parent, _)| parent)
+        .collect();
+    parents
+        .into_iter()
+        .filter_map(|parent| Some((parent.to_string(), digest_to_tags.get(parent)?.clone())))
+        .collect()
 }
 
 /// `ordering` as a listing sorted in `order` reads it.
@@ -439,13 +545,14 @@ impl Registry {
             analyses,
         };
         let (served, total, next) = select_revisions(&inputs, &selection);
-        let manifests = self
+        let (manifests, parent_tags) = self
             .build_manifest_entries(namespace, &served, inputs)
             .await;
 
         Ok(RevisionsBody {
             name: namespace.to_string(),
             manifests,
+            parent_tags,
             total,
             next,
         })
@@ -730,100 +837,36 @@ impl Registry {
 
         let read: Vec<(Digest, Arc<ManifestAnalysis>)> = stream::iter(unread)
             .map(|digest| async move {
-                let manifest = read_manifest(&self.blob_store, &digest)
-                    .await
-                    .ok()
-                    .flatten()?;
-                Some((digest, Arc::new(analyze_manifest(&manifest))))
+                let body = self.blob_store.read(&digest).await.ok()?;
+                let manifest = Manifest::from_slice(&body).ok()?;
+                Some((digest, Arc::new(analyze_manifest(&manifest, body.len()))))
             })
             .buffer_unordered(self.config.listing_read_concurrency.get())
             .filter_map(|analysis| async move { analysis })
             .collect()
             .await;
 
-        {
-            let capacity = self.config.revision_cache_entries.get();
-            let mut cache = self
+        cache_analyses(
+            &mut self
                 .manifest_analyses
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // Emptied whole when full, which only costs a namespace larger
-            // than the cache its saving.
-            if cache.len() + read.len() > capacity {
-                cache.clear();
-            }
-            cache.extend(read.iter().take(capacity).cloned());
-        }
+                .unwrap_or_else(PoisonError::into_inner),
+            &read,
+            self.config.revision_cache_entries.get(),
+        );
         analyses.extend(read);
         analyses
     }
 
-    /// The parents of each `served` revision, and the Docker-style referrers
-    /// of each `served` subject with their in-toto predicates read.
-    async fn build_parent_and_referrer_maps(
-        &self,
-        revisions: &[Digest],
-        analyses: &HashMap<Digest, Arc<ManifestAnalysis>>,
-        served: &HashSet<&Digest>,
-    ) -> (
-        HashMap<Digest, Vec<(Digest, Option<Platform>)>>,
-        HashMap<Digest, Vec<ReferrerInfo>>,
-    ) {
-        // Walked in revision order so each entry's parents are deterministic.
-        let mut child_to_parents: HashMap<Digest, Vec<(Digest, Option<Platform>)>> = HashMap::new();
-        let mut candidates = Vec::new();
-        for digest in revisions {
-            let Some(manifest) = analyses.get(digest) else {
-                continue;
-            };
-            for (child, platform) in &manifest.parent_links {
-                if served.contains(child) {
-                    child_to_parents
-                        .entry(child.clone())
-                        .or_default()
-                        .push((digest.clone(), platform.clone()));
-                }
-            }
-            candidates.extend(
-                manifest
-                    .referrer_candidates
-                    .iter()
-                    .filter(|candidate| served.contains(&candidate.subject))
-                    .cloned(),
-            );
-        }
-
-        let enriched: Vec<(Digest, ReferrerInfo)> = stream::iter(candidates)
-            .map(|mut candidate| async move {
-                if let Ok(Some(child)) =
-                    read_manifest(&self.blob_store, &candidate.child_digest).await
-                    && let Some(predicate) = child.in_toto_predicate_type()
-                {
-                    candidate
-                        .info
-                        .annotations
-                        .insert(IN_TOTO_PREDICATE_TYPE.to_string(), predicate.to_string());
-                }
-                (candidate.subject, candidate.info)
-            })
-            .buffered(self.config.listing_read_concurrency.get())
-            .collect()
-            .await;
-        let mut docker_referrers: HashMap<Digest, Vec<ReferrerInfo>> = HashMap::new();
-        for (subject, info) in enriched {
-            docker_referrers.entry(subject).or_default().push(info);
-        }
-        (child_to_parents, docker_referrers)
-    }
-
     /// The entries at `served` in `inputs.revisions`, with the reads they alone
-    /// need: referrer descriptors, in-toto predicates, push and pull times.
+    /// need: referrer descriptors, push and pull times.
+    /// Alongside, the tags of each parent the entries name.
     async fn build_manifest_entries(
         &self,
         namespace: &Namespace,
         served: &[usize],
         inputs: ListingInputs,
-    ) -> Vec<ManifestEntry> {
+    ) -> (Vec<ManifestEntry>, HashMap<String, Vec<Tag>>) {
         let ListingInputs {
             revisions,
             digest_to_tags,
@@ -860,15 +903,15 @@ impl Registry {
             .cloned()
             .collect();
         let pushed_at = self.read_push_times(namespace, &roots).await;
-        let (child_to_parents, mut docker_referrers) = self
-            .build_parent_and_referrer_maps(&revisions, &analyses, &is_served)
-            .await;
+        let (child_to_parents, mut docker_referrers) =
+            build_parent_and_referrer_maps(&revisions, &analyses, &is_served);
+        let parent_tags = parent_tags_of(&child_to_parents, &digest_to_tags);
 
         let served: Vec<(Digest, ManifestEntry)> = served
             .into_iter()
             .map(|digest| {
                 let tags = digest_to_tags.get(&digest).cloned().unwrap_or_default();
-                let parents = parent_refs_for(&digest, &child_to_parents, &digest_to_tags);
+                let parents = parent_refs_for(&digest, &child_to_parents);
                 // The index-annotation candidates join the recorded referrers,
                 // which win where both name a manifest: they carry the
                 // artifact type the annotation does not.
@@ -901,7 +944,8 @@ impl Registry {
         // Pull times exist only while pulls are recorded: with recording off
         // every read below would list an empty directory.
         if !self.config.update_pull_time {
-            return served.into_iter().map(|(_, entry)| entry).collect();
+            let entries: Vec<ManifestEntry> = served.into_iter().map(|(_, entry)| entry).collect();
+            return (entries, parent_tags);
         }
         let tags: Vec<Tag> = served
             .iter()
@@ -909,7 +953,7 @@ impl Registry {
             .collect();
         let tag_pulls = &self.newest_tag_pulls(namespace, tags).await;
         let leaves = &leaves;
-        stream::iter(served)
+        let entries: Vec<ManifestEntry> = stream::iter(served)
             .map(|(digest, mut entry)| async move {
                 // A revision's last pull lives in its access entries; a leaf
                 // shows no pull time.
@@ -936,14 +980,15 @@ impl Registry {
             })
             .buffered(self.config.listing_read_concurrency.get())
             .collect()
-            .await
+            .await;
+        (entries, parent_tags)
     }
 
     /// Each subject's referrers as the listing serves them. Recorded referrers
-    /// that fit one page resolve directly with no cursor; any other subject
-    /// takes the OCI listing path, merging the fallback tag and a pull-through
-    /// upstream, so the cursor the UI follows through that path cuts the same
-    /// candidates.
+    /// that fit one page resolve straight from their records, cut as a
+    /// referrers page is; any other subject takes the OCI listing path, merging
+    /// the fallback tag and a pull-through upstream, so the cursor the UI
+    /// follows through that path cuts the same candidates.
     async fn resolve_subject_referrers(
         &self,
         namespace: &Namespace,
@@ -964,20 +1009,9 @@ impl Registry {
                     && !tag_names.contains(&subject.referrers_fallback_tag())
                 {
                     recorded.sort();
-                    let subject = &subject;
-                    let items: Vec<Descriptor> = stream::iter(recorded)
-                        .map(|referrer| async move {
-                            self.resolve_referrer_descriptor(namespace, subject, referrer, None)
-                                .await
-                        })
-                        .buffered(REFERRER_RESOLVE_CONCURRENCY)
-                        .filter_map(|descriptor| async move { descriptor })
-                        .collect()
-                        .await;
-                    Page {
-                        items,
-                        next_token: None,
-                    }
+                    let candidates = stream::iter(recorded).map(|referrer| Ok((referrer, None)));
+                    self.fill_referrer_page(namespace, &subject, None, candidates)
+                        .await
                 } else {
                     let listing = GetReferrersRequest {
                         namespace: namespace.clone(),
@@ -985,13 +1019,12 @@ impl Registry {
                         artifact_type: None,
                         last: None,
                     };
-                    self.list_referrers(upstream, &listing)
-                        .await
-                        .unwrap_or(Page {
-                            items: Vec::new(),
-                            next_token: None,
-                        })
+                    self.list_referrers(upstream, &listing).await
                 };
+                let listed = listed.unwrap_or(Page {
+                    items: Vec::new(),
+                    next_token: None,
+                });
                 (subject, listed)
             })
             .buffer_unordered(self.config.listing_read_concurrency.get())
@@ -1088,16 +1121,16 @@ mod tests {
         SortOrder,
     };
     use angos_oci::{
-        Content, DOCKER_REFERENCE_DIGEST, Descriptor, Digest, Manifest, Namespace,
-        OCI_INDEX_MEDIA_TYPE, Platform, Reference, Tag, UploadSessionId,
+        Content, DOCKER_REFERENCE_DIGEST, Descriptor, Digest, IN_TOTO_PREDICATE_TYPE, Manifest,
+        Namespace, OCI_INDEX_MEDIA_TYPE, Platform, Reference, Tag, UploadSessionId,
     };
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
 
     use crate::configuration::global::NamespaceCounts;
     use crate::registry::admin::{
-        ListPullsRequest, ListingInputs, ManifestAnalysis, analyze_manifest, parent_refs_for,
-        select_revisions,
+        ListPullsRequest, ListingInputs, ManifestAnalysis, REVISION_CACHE_BYTES, analyze_manifest,
+        cache_analyses, parent_refs_for, select_revisions,
     };
     use crate::registry::blob_store::BlobStore;
     use crate::registry::content_discovery::DEFAULT_PAGE_SIZE;
@@ -1108,9 +1141,10 @@ mod tests {
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
         FSRegistryTestCase, FsTestStack, RegistryTestCase, create_test_blob, create_test_registry,
-        create_test_registry_recording_pulls, create_test_repositories, for_each_backend,
-        fs_test_stack, media_type, metadata_store_over, put_access_entry_at, put_blob_direct,
-        response_json, seed_links, single_repo_resolver, test_job_store,
+        create_test_registry_recording_pulls, create_test_registry_with_max_manifest_size,
+        create_test_repositories, for_each_backend, fs_test_stack, media_type, metadata_store_over,
+        put_access_entry_at, put_blob_direct, response_json, seed_links, single_repo_resolver,
+        test_job_store,
     };
     use crate::registry::{Error as RegistryError, Registry, RegistryConfig};
     use crate::test_fixtures::client::test_client_config;
@@ -1218,10 +1252,10 @@ mod tests {
             media_type: media_type("application/vnd.oci.image.manifest.v1+json"),
             digest: referrer_digest.clone(),
             size: 0,
-            annotations: HashMap::from([(
-                DOCKER_REFERENCE_DIGEST.to_string(),
-                subject.to_string(),
-            )]),
+            annotations: HashMap::from([
+                (DOCKER_REFERENCE_DIGEST.to_string(), subject.to_string()),
+                ("io.angos.scan.critical".to_string(), "0".to_string()),
+            ]),
             artifact_type: None,
             platform: None,
         };
@@ -1240,7 +1274,7 @@ mod tests {
             ..Manifest::default()
         };
 
-        let analysis = analyze_manifest(&manifest);
+        let analysis = analyze_manifest(&manifest, 0);
         assert_eq!(analysis.parent_links.len(), 1);
         assert_eq!(analysis.referrer_candidates.len(), 1);
         assert_eq!(analysis.parent_links[0].0, index_child_digest);
@@ -1249,10 +1283,46 @@ mod tests {
             analysis.referrer_candidates[0].child_digest,
             referrer_digest
         );
+        assert_eq!(
+            analysis.referrer_candidates[0]
+                .info
+                .annotations
+                .keys()
+                .collect::<Vec<_>>(),
+            [DOCKER_REFERENCE_DIGEST],
+            "only the scan job's own record may carry report annotations"
+        );
     }
 
-    /// Each parent carries its tags and the platform it lists the child under,
-    /// in the order the parents were recorded.
+    /// Past its byte bound the cache empties whole, and an analysis that
+    /// cannot fit an empty cache is never cached.
+    #[test]
+    fn the_analysis_cache_is_bounded_by_body_bytes() {
+        let analysis = |body_len| {
+            Arc::new(ManifestAnalysis {
+                parent_links: Vec::new(),
+                referrer_candidates: Vec::new(),
+                in_toto_predicate: None,
+                body_len,
+            })
+        };
+        let half = REVISION_CACHE_BYTES / 2;
+        let mut cache = HashMap::new();
+        cache_analyses(
+            &mut cache,
+            &[
+                (digest("1"), analysis(REVISION_CACHE_BYTES + 1)),
+                (digest("2"), analysis(half)),
+            ],
+            10,
+        );
+        assert_eq!(cache.keys().collect::<Vec<_>>(), [&digest("2")]);
+        cache_analyses(&mut cache, &[(digest("3"), analysis(half + 1))], 10);
+        assert_eq!(cache.keys().collect::<Vec<_>>(), [&digest("3")]);
+    }
+
+    /// Each parent carries the platform it lists the child under, in the order
+    /// the parents were recorded.
     #[test]
     fn parent_refs_for_keeps_each_parent_in_order() {
         let child = digest("1234");
@@ -1269,20 +1339,72 @@ mod tests {
                 (parent_a.clone(), None),
             ],
         )]);
-        let digest_to_tags = HashMap::from([(parent_a.clone(), vec![Tag::new("v2").unwrap()])]);
 
-        let parents: Vec<(String, Vec<Tag>, Option<Platform>)> =
-            parent_refs_for(&child, &child_to_parents, &digest_to_tags)
-                .into_iter()
-                .map(|parent| (parent.digest, parent.tags, parent.platform))
-                .collect();
+        let parents: Vec<(String, Option<Platform>)> = parent_refs_for(&child, &child_to_parents)
+            .into_iter()
+            .map(|parent| (parent.digest, parent.platform))
+            .collect();
         assert_eq!(
             parents,
             [
-                (parent_b.to_string(), Vec::new(), Some(platform)),
-                (parent_a.to_string(), vec![Tag::new("v2").unwrap()], None),
+                (parent_b.to_string(), Some(platform)),
+                (parent_a.to_string(), None),
             ]
         );
+    }
+
+    /// A child an index lists twice names that parent once, and the parent's
+    /// tags are listed once beside the entries rather than in every edge.
+    #[tokio::test]
+    async fn a_parent_is_named_once_with_its_tags_beside_the_entries() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = Namespace::new("test-repo/repeated").unwrap();
+            let child = digest("c1");
+            let listed = json!({
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": child.to_string(),
+                "size": 1
+            });
+            let index = json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_INDEX_MEDIA_TYPE,
+                "manifests": [listed, listed]
+            });
+            let index_digest = put_blob_direct(
+                registry.blob_store.as_ref(),
+                &serde_json::to_vec(&index).unwrap(),
+            )
+            .await;
+            seed_tagged_revision(
+                &registry.metadata_store,
+                &namespace,
+                &index_digest,
+                &["v1", "v2"],
+            )
+            .await;
+            seed_tagged_revision(&registry.metadata_store, &namespace, &child, &[]).await;
+
+            let body = response_json(
+                registry
+                    .handle_list_revisions(&namespace, RevisionSelection::Digest(child.clone()))
+                    .await
+                    .unwrap()
+                    .into_response()
+                    .unwrap(),
+            )
+            .await;
+
+            assert_eq!(
+                body["manifests"][0]["parents"],
+                json!([{ "digest": index_digest.to_string() }])
+            );
+            assert_eq!(
+                body["parent_tags"],
+                json!({ index_digest.to_string(): ["v1", "v2"] })
+            );
+        })
+        .await;
     }
 
     /// A namespace holding only an in-progress upload has no `_manifests`
@@ -1602,6 +1724,8 @@ mod tests {
                 Arc::new(ManifestAnalysis {
                     parent_links: vec![(child.clone(), None)],
                     referrer_candidates: Vec::new(),
+                    in_toto_predicate: None,
+                    body_len: 0,
                 }),
             )]),
         };
@@ -1720,6 +1844,88 @@ mod tests {
             *metadata_reads.lock().unwrap(),
             [namespace.revision_record_path(&tops[1])],
             "only the served revision's record is read"
+        );
+    }
+
+    /// A Docker-style attestation lists with the in-toto predicate its own
+    /// analysis found, so a listing served from the cache reads no body.
+    #[tokio::test]
+    async fn a_docker_attestation_predicate_comes_from_its_cached_analysis() {
+        let FsTestStack {
+            dir: _dir,
+            metadata_store,
+            blob_store,
+        } = fs_test_stack();
+        let namespace = Namespace::new("test-repo/buildx").unwrap();
+        let predicate = "https://slsa.dev/provenance/v1";
+        let image = put_blob_direct(&blob_store, br#"{"schemaVersion":2}"#).await;
+        let attestation = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "layers": [{
+                "mediaType": "application/vnd.in-toto+json",
+                "digest": digest("1a").to_string(),
+                "size": 1,
+                "annotations": { IN_TOTO_PREDICATE_TYPE: predicate }
+            }]
+        });
+        let attestation =
+            put_blob_direct(&blob_store, &serde_json::to_vec(&attestation).unwrap()).await;
+        let index = json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX_MEDIA_TYPE,
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": image.to_string(),
+                    "size": 1
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": attestation.to_string(),
+                    "size": 1,
+                    "annotations": { DOCKER_REFERENCE_DIGEST: image.to_string() }
+                }
+            ]
+        });
+        let index = put_blob_direct(&blob_store, &serde_json::to_vec(&index).unwrap()).await;
+        for revision in [&index, &image, &attestation] {
+            seed_tagged_revision(&metadata_store, &namespace, revision, &[]).await;
+        }
+
+        let blob_reads = Arc::new(Mutex::new(Vec::new()));
+        let registry = create_test_registry(
+            Arc::new(BlobStore::new(
+                Arc::new(HookedStore::new(
+                    blob_store.object_store().clone(),
+                    ReadLog(blob_reads.clone()),
+                )),
+                None,
+            )),
+            metadata_store,
+        );
+        registry
+            .handle_list_revisions(&namespace, FIRST_REVISIONS)
+            .await
+            .unwrap();
+        blob_reads.lock().unwrap().clear();
+        let body = registry
+            .handle_list_revisions(&namespace, FIRST_REVISIONS)
+            .await
+            .unwrap();
+
+        assert_eq!(*blob_reads.lock().unwrap(), Vec::<String>::new());
+        let entry = body
+            .manifests
+            .iter()
+            .find(|entry| entry.digest == image.to_string())
+            .unwrap();
+        assert_eq!(
+            entry.referrers[0]
+                .annotations
+                .get(IN_TOTO_PREDICATE_TYPE)
+                .map(String::as_str),
+            Some(predicate)
         );
     }
 
@@ -2090,6 +2296,50 @@ mod tests {
                 referrers[0]["artifactType"], "application/vnd.docker.attestation.manifest.v1+json",
                 "the referrers-index entry carries the artifact type the annotation does not"
             );
+        })
+        .await;
+    }
+
+    /// A subject's referrers list as one referrers page would serve them: cut
+    /// before the one whose annotations pass the manifest size limit, with the
+    /// cursor the UI follows for the rest.
+    #[tokio::test]
+    async fn a_subject_lists_the_referrers_that_fit_one_manifest() {
+        for_each_backend(async |test_case| {
+            let registry = create_test_registry_with_max_manifest_size(
+                test_case.blob_store(),
+                test_case.metadata_store(),
+                100,
+            );
+            let namespace = Namespace::new("test-repo/annotated").unwrap();
+            let subject = digest("50b1");
+            seed_tagged_revision(&registry.metadata_store, &namespace, &subject, &["v1"]).await;
+            let referrers = [digest("a1"), digest("a2")];
+            for referrer in &referrers {
+                let descriptor = Descriptor {
+                    media_type: media_type("application/vnd.oci.image.manifest.v1+json"),
+                    digest: referrer.clone(),
+                    size: 1,
+                    annotations: HashMap::from([("k".to_string(), "v".repeat(60))]),
+                    artifact_type: None,
+                    platform: None,
+                };
+                registry
+                    .metadata_store
+                    .put_referrer(&namespace, &subject, referrer, Some(&descriptor))
+                    .await
+                    .unwrap();
+            }
+
+            let body = registry
+                .handle_list_revisions(&namespace, RevisionSelection::Digest(subject))
+                .await
+                .unwrap();
+
+            let entry = &body.manifests[0];
+            let served: Vec<&str> = entry.referrers.iter().map(|r| r.digest.as_str()).collect();
+            assert_eq!(served, [referrers[0].to_string()]);
+            assert_eq!(entry.referrers_next, Some(referrers[0].to_string()));
         })
         .await;
     }

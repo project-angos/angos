@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::select;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use angos_backoff::Backoff;
 
@@ -16,10 +16,13 @@ use crate::jobs::store::{
 /// Floor on the wait for a backed-off job due at a known instant.
 const IDLE_POLL: Duration = Duration::from_secs(1);
 
+/// Ceiling on the wait between polls of an empty queue, before jitter.
+pub const IDLE_POLL_CEILING: Duration = Duration::from_secs(15);
+
 /// Wait between polls of an empty queue. Each poll is a `LIST`, so the wait
 /// grows while the queue stays empty; this process's enqueues cut it short.
 const IDLE_BACKOFF: Backoff =
-    Backoff::exponential(Duration::from_secs(1), Duration::from_secs(15)).with_jitter();
+    Backoff::exponential(Duration::from_secs(1), IDLE_POLL_CEILING).with_jitter();
 
 /// One in-process claim loop over `queue`, where `handler` is the handler bound
 /// to it. Cancellation races the claim and the idle wait only, so a job already
@@ -78,6 +81,10 @@ pub async fn execute_one(consumer: &JobStore, handler: &dyn JobHandler, claimed:
                 warn!(lock_key, "Commit failed; job moved to dead-letter");
             }
             Err(e) => error!(lock_key, error = %e, "Failed to complete or fail job"),
+        },
+        Some(Err(Error::Deferred(reason))) => match consumer.defer(claimed).await {
+            Ok(next_at) => debug!(lock_key, %next_at, reason, "Job deferred"),
+            Err(e) => error!(lock_key, error = %e, "Failed to defer job"),
         },
         Some(Err(err)) => {
             warn!(lock_key, error = %err, "Job handler returned error");
@@ -143,7 +150,7 @@ mod tests {
     use crate::jobs::store::tests::claimed_job;
     use crate::jobs::store::{ClaimMode, Error, JobEnvelope, JobHandler, JobStore};
     use crate::metrics_provider;
-    use crate::registry::test_utils::metadata_store_over;
+    use crate::registry::test_utils::{RegistryTestCase, for_each_backend, metadata_store_over};
 
     struct OkHandler;
 
@@ -446,6 +453,61 @@ mod tests {
             0,
             "a terminal job must not be re-queued for retry"
         );
+    }
+
+    struct DeferringHandler;
+
+    #[async_trait]
+    impl JobHandler for DeferringHandler {
+        async fn execute(&self, _envelope: &JobEnvelope) -> Result<(), Error> {
+            Err(Error::Deferred("downstream busy".to_string()))
+        }
+    }
+
+    /// A deferral spends no attempt, so even a single-run budget survives it,
+    /// and puts the job back for later rather than at the head of the queue.
+    #[tokio::test]
+    async fn a_deferred_job_waits_without_spending_an_attempt() {
+        metrics_provider::initialize_metrics();
+        for_each_backend(async |case: &dyn RegistryTestCase| {
+            let store = JobStore::new(&case.metadata_store(), "test-worker", ClaimMode::Atomic);
+            let mut envelope = JobEnvelope::new(
+                Queue::Cache,
+                "test.deferred",
+                "cache.ns:sha256:deferred",
+                &(),
+            )
+            .expect("envelope");
+            envelope.max_attempts = Some(1);
+            store.enqueue(envelope).await.expect("enqueue");
+
+            assert!(
+                run_once(&store, &DeferringHandler, Queue::Cache)
+                    .await
+                    .expect("run_once"),
+                "the enqueued job must be claimed"
+            );
+            assert!(
+                !run_once(&store, &DeferringHandler, Queue::Cache)
+                    .await
+                    .expect("run_once"),
+                "a deferred job must not be claimable again at once"
+            );
+
+            assert_eq!(
+                store.count_failed(Queue::Cache).await.expect("failed"),
+                0,
+                "a deferral must not dead-letter a single-run job"
+            );
+            let keys = store.list_pending(Queue::Cache, 10).await.expect("pending");
+            assert_eq!(keys.len(), 1, "the deferred job must stay pending");
+            let envelope = store
+                .read_pending(Queue::Cache, &keys[0])
+                .await
+                .expect("read pending");
+            assert_eq!(envelope.attempts, 0, "a deferral must not spend an attempt");
+        })
+        .await;
     }
 
     /// Sleeps for `duration` and records whether it ran to completion.

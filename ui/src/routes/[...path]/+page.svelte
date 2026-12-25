@@ -52,6 +52,7 @@
 	let digest: string | null = $state(null);
 	let tags: string[] = $state([]);
 	let referencedBy: ParentRef[] = $state([]);
+	let parentTags: Record<string, string[]> = $state({});
 	let childReferrers: Map<string, ReferrerInfo[]> = $state(new Map());
 	// Where each manifest's referrer listing continues; a manifest absent from
 	// the map has none left to load.
@@ -134,6 +135,7 @@
 		if (view.kind === 'manifest') {
 			tags = [];
 			referencedBy = [];
+			parentTags = {};
 			childReferrers = new Map();
 			childReferrersNext = new Map();
 			applyManifest(view.manifest, view.revision);
@@ -246,7 +248,9 @@
 			'namespaces',
 			() => fetchNamespaces(repository, data.path, namespaceOrder, offset, PAGE),
 			(page) => {
-				children = [...children, ...descendantNamespaces(page.namespaces, data.path)];
+				// A namespace pushed meanwhile shifts the pages, and a second click refetches one.
+				const loaded = new Set(children.map((child) => child.path));
+				children = [...children, ...descendantNamespaces(page.namespaces, data.path).filter((child) => !loaded.has(child.path))];
 				namespacesNext = page.next;
 				namespacesTotal = page.total;
 			}
@@ -277,7 +281,8 @@
 			'uploads',
 			() => fetchUploads(data.path, offset, PAGE),
 			(page) => {
-				uploads = [...uploads, ...page.uploads];
+				const loaded = new Set(uploads.map((upload) => upload.uuid));
+				uploads = [...uploads, ...page.uploads.filter((upload) => !loaded.has(upload.uuid))];
 				uploadsNext = page.next;
 				uploadsTotal = page.total;
 			}
@@ -307,6 +312,7 @@
 				tags = entry.tags;
 				referencedBy = entry.parents ?? [];
 			}
+			parentTags = revisionsResult.data.parent_tags ?? {};
 			const newChildReferrers = new Map<string, ReferrerInfo[]>();
 			const newChildReferrersNext = new Map<string, string>();
 			for (const m of manifests) {
@@ -580,6 +586,7 @@
 		{digest}
 		{tags}
 		{referencedBy}
+		{parentTags}
 		{childReferrers}
 		{childReferrersNext}
 		{loadingReferrers}

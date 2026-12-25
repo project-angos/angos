@@ -104,7 +104,6 @@ pub struct ListNamespacesRequest {
 #[derive(Serialize, Debug, Clone)]
 pub struct ParentRef {
     pub digest: String,
-    pub tags: Vec<Tag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
 }
@@ -150,6 +149,9 @@ pub struct RevisionsBody {
     pub name: String,
     /// The page's top-level revisions, each followed by the revisions it holds.
     pub manifests: Vec<ManifestEntry>,
+    /// The tags of each tagged parent the entries name, by parent digest.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub parent_tags: HashMap<String, Vec<Tag>>,
     /// Top-level revisions across every page.
     pub total: usize,
     /// The offset of the next page, when there is one.
@@ -322,17 +324,24 @@ pub struct LayerEntriesRequest {
     pub digest: Digest,
     /// Whether the client takes a gzipped listing.
     pub gzip: bool,
+    /// The entity tags of the client's `If-None-Match`, weak ones without
+    /// their `W/`.
+    pub if_none_match: Vec<String>,
 }
 
-/// The listing of a layer, or a signal that it is still being indexed. The two
-/// arms are exclusive: an indexing layer has no listing yet, and a ready one is
-/// never also indexing.
-pub enum LayerEntries {
+/// The listing of a layer, or a signal that it is still being indexed.
+pub enum LayerEntries<R> {
     Indexing,
-    /// The [`LayerListing`] as JSON, gzipped when `gzip` is set.
+    /// The client's `If-None-Match` names the listing's `etag`.
+    NotModified {
+        etag: String,
+    },
+    /// The [`LayerListing`] as `size` bytes of JSON, gzipped when `gzip` is set.
     Ready {
-        body: Vec<u8>,
+        body: R,
+        size: u64,
         gzip: bool,
+        etag: String,
     },
 }
 

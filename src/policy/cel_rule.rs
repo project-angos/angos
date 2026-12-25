@@ -1,7 +1,7 @@
 //! CEL rules, compiled when the configuration is parsed so a bad rule fails
 //! at startup rather than at request time.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use cel::common::types::{CelBool, DYN_TYPE, LIST_TYPE};
 use cel::common::value::CowVal;
@@ -29,9 +29,9 @@ impl CelRule {
     }
 }
 
-/// A context to evaluate rules in: the CEL standard library, whose `contains`
-/// takes strings only, plus the `list.contains(value)` angos documents.
-pub fn rule_context<'p, 'v>() -> Result<Context<'p, 'v>, DeclarationError> {
+/// The CEL standard library, whose `contains` takes strings only, plus the
+/// `list.contains(value)` angos documents, shared by every evaluation.
+static RULE_ENV: LazyLock<Result<Arc<Env>, DeclarationError>> = LazyLock::new(|| {
     let mut env = Env::stdlib();
     env.add_member_overload(
         "contains",
@@ -40,7 +40,11 @@ pub fn rule_context<'p, 'v>() -> Result<Context<'p, 'v>, DeclarationError> {
         vec![DYN_TYPE],
         list_contains,
     )?;
-    Ok(Context::with_env(Arc::new(env)))
+    Ok(Arc::new(env))
+});
+
+pub fn rule_context<'p, 'v>() -> Result<Context<'p, 'v>, DeclarationError> {
+    RULE_ENV.clone().map(Context::with_env)
 }
 
 /// `list.contains(value)`, the same test as `value in list`.

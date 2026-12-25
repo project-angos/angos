@@ -10,6 +10,7 @@
 //! "nothing references it".
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -18,7 +19,7 @@ use futures_util::future::try_join;
 use futures_util::stream::{self, TryStreamExt};
 use tracing::instrument;
 
-use angos_oci::{Digest, Namespace};
+use angos_oci::{Digest, Namespace, namespace_belongs_to};
 use angos_storage::Error as StorageError;
 
 use crate::registry::Error;
@@ -54,7 +55,8 @@ impl MetadataStore {
     /// reachable, so a crash leaves only an over-approximated reference; the
     /// clearance vouches for one grace period counted from the first key, and
     /// a caller slower than that cannot be vouched for at all, so it fails
-    /// closed and the client retries.
+    /// closed and the client retries. A covering run may sweep the keys just
+    /// written, so they are written again once it has expired.
     pub async fn pin_references(
         &self,
         namespace: &Namespace,
@@ -63,6 +65,26 @@ impl MetadataStore {
         if pins.is_empty() {
             return Ok(());
         }
+        let digests: Vec<&Digest> = pins.iter().map(|(digest, _)| digest).collect();
+        if self.try_pin_references(namespace, pins, &digests).await?
+            || (self.gc_wait_out(&digests).await?
+                && self.try_pin_references(namespace, pins, &digests).await?)
+        {
+            return Ok(());
+        }
+        Err(Error::ReclamationInProgress(
+            "blob reclamation in progress for a referenced blob; retry".to_string(),
+        ))
+    }
+
+    /// One wave of [`Self::pin_references`]. `false` means an unexpired
+    /// collector run covers one of `digests`, so the keys cannot be relied on.
+    async fn try_pin_references(
+        &self,
+        namespace: &Namespace,
+        pins: &[(Digest, LinkKind)],
+        digests: &[&Digest],
+    ) -> Result<bool, Error> {
         let started_at = Instant::now();
         stream::iter(pins.iter().map(Ok))
             .try_for_each_concurrent(
@@ -71,18 +93,15 @@ impl MetadataStore {
             )
             .await?;
 
-        let digests: Vec<&Digest> = pins.iter().map(|(digest, _)| digest).collect();
-        if !self.gc_clear(&digests).await? {
-            return Err(Error::ReclamationInProgress(
-                "blob reclamation in progress for a referenced blob; retry".to_string(),
-            ));
+        if self.gc_blocked(digests).await? {
+            return Ok(false);
         }
         if started_at.elapsed().as_secs() > self.settings.gc_grace_secs {
             return Err(Error::ReclamationInProgress(
                 "reference wave outlasted the reclamation grace period; retry".to_string(),
             ));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Record that `namespace` references `digest` through `link`. Idempotent:
@@ -136,6 +155,15 @@ impl MetadataStore {
             .await
     }
 
+    /// Whether `namespace` holds the `own` key on `digest`, granted by an
+    /// upload, a mount or a cache fill.
+    pub async fn owns(&self, namespace: &Namespace, digest: &Digest) -> Result<bool, Error> {
+        Ok(self
+            .object_store()
+            .exists(&digest.blob_ref_own_path(namespace))
+            .await?)
+    }
+
     /// Whether `namespace` holds a live reference to `digest`: read
     /// authorization for its bytes, and the ownership a push must already
     /// hold to reference them. Writers never remove reference keys, so a raw
@@ -144,11 +172,7 @@ impl MetadataStore {
     /// counts only while [`Self::reference_backed`] vouches for it, or a stale
     /// manifest reference would resurrect a blob the namespace deleted.
     pub async fn can_read(&self, namespace: &Namespace, digest: &Digest) -> Result<bool, Error> {
-        if self
-            .object_store()
-            .exists(&digest.blob_ref_own_path(namespace))
-            .await?
-        {
+        if self.owns(namespace, digest).await? {
             return Ok(true);
         }
         for entry in &self.listed_ref_entries(namespace, digest).await? {
@@ -160,18 +184,40 @@ impl MetadataStore {
     }
 
     /// The first `limit` local namespaces referencing `digest`, in name order;
-    /// empty when none do. Keys list in namespace order, since the `!` ending
-    /// a namespace sorts below every character one holds, so each page
-    /// resumes past the last namespace it reached: one referencing the blob
-    /// through thousands of manifests costs a page, not a read through.
+    /// empty when none do.
     pub async fn referencing_namespaces(
         &self,
         digest: &Digest,
         limit: usize,
     ) -> Result<Vec<Namespace>, Error> {
-        let dir = digest.blob_ref_dir();
         let mut namespaces: Vec<Namespace> = Vec::new();
-        let mut after = None;
+        self.visit_referencing_namespaces(digest, None, |namespace| {
+            if namespaces.last() != Some(&namespace) {
+                namespaces.push(namespace);
+            }
+            if namespaces.len() == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .await?;
+        Ok(namespaces)
+    }
+
+    /// Passes the namespace of each reference key on `digest` to `visit`, in
+    /// name order from `after`, until it breaks. Keys list in namespace order,
+    /// since the `!` ending a namespace sorts below every character one holds,
+    /// so each page resumes past the last namespace it reached: one
+    /// referencing the blob through thousands of manifests costs a page, not a
+    /// read through.
+    async fn visit_referencing_namespaces(
+        &self,
+        digest: &Digest,
+        mut after: Option<String>,
+        mut visit: impl FnMut(Namespace) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        let dir = digest.blob_ref_dir();
         loop {
             let page = self
                 .object_store()
@@ -184,15 +230,12 @@ impl MetadataStore {
                 let Ok(namespace) = Namespace::new(&raw) else {
                     continue;
                 };
-                if namespaces.last() != Some(&namespace) {
-                    namespaces.push(namespace);
-                }
-                if namespaces.len() == limit {
-                    return Ok(namespaces);
+                if visit(namespace).is_break() {
+                    return Ok(());
                 }
             }
             let (Some(_), Some(last)) = (page.next_token, page.items.last()) else {
-                return Ok(namespaces);
+                return Ok(());
             };
             // `"` follows `!` and sorts below every namespace character, so
             // listing after `<namespace>"` resumes at the next namespace.
@@ -203,19 +246,29 @@ impl MetadataStore {
         }
     }
 
-    /// The lexicographically-smallest namespace referencing `digest`, excluding
-    /// `exclude`; `None` when no other namespace references it.
-    pub async fn smallest_referencing_namespace(
+    /// The first namespace `accepts` keeps, in name order, among `repository`
+    /// and those under it referencing `digest`.
+    pub async fn referencing_namespace_in(
         &self,
         digest: &Digest,
-        exclude: &str,
+        repository: &Namespace,
+        accepts: impl Fn(&Namespace) -> bool,
     ) -> Result<Option<Namespace>, Error> {
-        // The namespaces are distinct, so `exclude` is at most one of two.
-        Ok(self
-            .referencing_namespaces(digest, 2)
-            .await?
-            .into_iter()
-            .find(|namespace| namespace.as_ref() != exclude))
+        // `0` follows `/`, so every name from this one on is past the repository.
+        let end = format!("{repository}0");
+        let mut found = None;
+        self.visit_referencing_namespaces(digest, Some(repository.to_string()), |namespace| {
+            if namespace.as_ref() >= end.as_str() {
+                return ControlFlow::Break(());
+            }
+            if namespace_belongs_to(&namespace, repository) && accepts(&namespace) {
+                found = Some(namespace);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })
+        .await?;
+        Ok(found)
     }
 
     /// Every namespace referencing `digest` with the links it references
@@ -503,11 +556,19 @@ mod tests {
             );
             let first = m.referencing_namespaces(&digest, 2).await.unwrap();
             assert_eq!(listed(first), names[..2]);
+            let (heavy, heavy_b) = (&heavy, &Namespace::new("ref-heavy-b").unwrap());
             assert_eq!(
-                m.smallest_referencing_namespace(&digest, "ref-heavy")
+                m.referencing_namespace_in(&digest, heavy, |namespace| namespace != heavy)
                     .await
                     .unwrap(),
-                Some(Namespace::new("ref-heavy-b").unwrap())
+                Some(Namespace::new("ref-heavy/b").unwrap()),
+                "a name sharing only the prefix is no part of the repository"
+            );
+            assert_eq!(
+                m.referencing_namespace_in(&digest, heavy_b, |namespace| namespace != heavy_b)
+                    .await
+                    .unwrap(),
+                None
             );
         })
         .await;

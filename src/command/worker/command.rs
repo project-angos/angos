@@ -9,11 +9,13 @@ use argh::FromArgs;
 use async_trait::async_trait;
 use humantime::Duration as HumanDuration;
 use tokio::select;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
+
+use angos_backoff::Backoff;
 
 use crate::cache_fill::CacheFillJobHandler;
 use crate::command::bootstrap;
@@ -21,9 +23,10 @@ use crate::command::bootstrap::{Error, StoreContext};
 use crate::configuration::Configuration;
 use crate::configuration::reloader::ConfigNotifier;
 use crate::jobs::Queue;
-use crate::jobs::runner::execute_one;
+use crate::jobs::runner::{IDLE_POLL_CEILING, execute_one};
 use crate::jobs::store::{
-    ClaimMode, Error as JobStoreError, JobHandler, JobQueueConfig, JobStore, ensure_claim_support,
+    ClaimMode, ClaimOutcome, Error as JobStoreError, JobHandler, JobQueueConfig, JobStore,
+    ensure_claim_support,
 };
 use crate::layer::IndexLimits;
 use crate::layer::handler::IndexLayerJobHandler;
@@ -164,37 +167,51 @@ impl Command {
 }
 
 /// Single claim-loop task. Claim-error backoff is handled inside the job queue
-/// (`JobStore::claim_one`), so a broken backend is not hammered.
+/// (`JobStore::claim_one`), so a broken backend is not hammered. Each poll is
+/// a `LIST`, so the wait grows while the queue stays empty.
 async fn worker_loop(
     inner: Arc<ArcSwap<Components>>,
     queue: Queue,
     poll_interval: Duration,
     shutdown: CancellationToken,
 ) {
+    let idle_backoff =
+        Backoff::exponential(poll_interval, poll_interval.max(IDLE_POLL_CEILING)).with_jitter();
+    let mut empty_polls: u32 = 0;
     loop {
         let snapshot = inner.load_full();
-        select! {
-            () = shutdown.cancelled() => {
-                debug!("Worker poll loop stopping");
-                return;
-            }
+        let wait = select! {
+            () = shutdown.cancelled() => break,
             result = snapshot.consumer.claim_one(queue) => match result {
                 // `claim_one` self-throttles on a backend error; just log it.
-                Err(e) => error!(error = %e, "claim_one failed; backing off"),
-                Ok(outcome) => match outcome.claimed {
-                    None => sleep(outcome.idle_sleep(poll_interval)).await,
-                    Some(claimed) => {
-                        execute_one(
-                            snapshot.consumer.as_ref(),
-                            snapshot.handler.as_ref(),
-                            claimed,
-                        )
-                        .await;
-                    }
-                },
-            }
+                Err(e) => {
+                    error!(error = %e, "claim_one failed; backing off");
+                    continue;
+                }
+                Ok(ClaimOutcome { claimed: Some(claimed), .. }) => {
+                    empty_polls = 0;
+                    execute_one(
+                        snapshot.consumer.as_ref(),
+                        snapshot.handler.as_ref(),
+                        claimed,
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(idle) if idle.next_ready.is_some() => idle.idle_sleep(poll_interval),
+                Ok(_) => {
+                    empty_polls = empty_polls.saturating_add(1);
+                    idle_backoff.delay(empty_polls - 1)
+                }
+            },
+        };
+        // A sibling's claim that leaves more ready jobs cuts the wait short.
+        select! {
+            () = shutdown.cancelled() => break,
+            _ = timeout(wait, snapshot.consumer.waker(queue).notified()) => {}
         }
     }
+    debug!("Worker poll loop stopping");
 }
 
 #[async_trait]
@@ -239,6 +256,8 @@ struct WorkerContext {
     claim_mode: ClaimMode,
     scan: Option<ScanConfig>,
     index_limits: IndexLimits,
+    replication_jobs_per_downstream: NonZeroUsize,
+    max_blob_size: u64,
 }
 
 impl WorkerContext {
@@ -278,6 +297,8 @@ impl WorkerContext {
             claim_mode,
             scan: config.global.scan.clone(),
             index_limits: config.global.index_limits(),
+            replication_jobs_per_downstream: config.global.replication_jobs_per_downstream(),
+            max_blob_size: config.global.max_blob_size.as_u64(),
         })
     }
 
@@ -295,12 +316,14 @@ impl WorkerContext {
                 self.repositories.clone(),
                 self.blob_store.clone(),
                 self.metadata_store.clone(),
+                self.replication_jobs_per_downstream,
             )),
             Queue::Cache => Arc::new(CacheFillJobHandler::new(
                 self.repositories.clone(),
                 self.blob_store.clone(),
                 self.metadata_store.clone(),
                 self.registry.event_dispatcher(),
+                self.max_blob_size,
             )),
             Queue::Scan => {
                 let scan = self.scan.as_ref().ok_or_else(|| {
@@ -335,15 +358,22 @@ mod tests {
     use std::collections::HashMap;
     use std::iter::zip;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use arc_swap::ArcSwap;
+    use async_trait::async_trait;
     use humantime::Duration as HumanDuration;
     use tempfile::TempDir;
+    use tokio::spawn;
+    use tokio::time::{sleep, timeout};
+    use tokio_util::sync::CancellationToken;
 
-    use angos_storage::ObjectStore;
     use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
+    use angos_storage::{Error as StorageError, ObjectStore};
 
-    use super::{Command, Components, Options, WorkerContext, resolve_queues};
+    use super::{Command, Components, Options, WorkerContext, resolve_queues, worker_loop};
     use crate::cache_fill::CACHE_FETCH_BLOB_KIND;
     use crate::configuration::Configuration;
     use crate::configuration::global::GlobalConfig;
@@ -354,6 +384,7 @@ mod tests {
     use crate::registry::blob_store::BlobStore;
     use crate::registry::metadata_store::{MetadataStore, Settings};
     use crate::registry::repository_resolver::RepositoryResolver;
+    use crate::registry::test_utils::metadata_store_over;
     use crate::registry::{Registry, RegistryConfig};
     use crate::replication::REPLICATION_PUSH_MANIFEST_KIND;
     use crate::test_fixtures::configuration::parse_config;
@@ -427,6 +458,9 @@ mod tests {
             registry,
             scan: None,
             index_limits: GlobalConfig::default().index_limits(),
+            replication_jobs_per_downstream: GlobalConfig::default()
+                .replication_jobs_per_downstream(),
+            max_blob_size: GlobalConfig::default().max_blob_size.as_u64(),
         };
         (context, dir)
     }
@@ -480,6 +514,62 @@ mod tests {
         );
     }
 
+    /// Counts the polls of a pending queue.
+    #[derive(Clone, Default)]
+    struct PollCount(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl StoreHook for PollCount {
+        async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+            if let StoreOp::List { prefix } = op
+                && prefix.contains("/pending")
+            {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_worker_loop_backs_off_and_stops_at_shutdown() {
+        let (context, dir) = worker_context();
+        let polls = PollCount::default();
+        let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
+            Arc::new(StorageFsBackend::new(dir.path(), false)),
+            polls.clone(),
+        ));
+        let components = Components {
+            consumer: Arc::new(JobStore::new(
+                &metadata_store_over(object),
+                "worker-test",
+                ClaimMode::Atomic,
+            )),
+            ..context.components_for(Queue::Cache).unwrap()
+        };
+        let shutdown = CancellationToken::new();
+        let task = spawn(worker_loop(
+            Arc::new(ArcSwap::from_pointee(components)),
+            Queue::Cache,
+            Duration::from_secs(1),
+            shutdown.clone(),
+        ));
+
+        sleep(Duration::from_mins(2)).await;
+        // A fixed 1 s interval would poll about 120 times; waits doubling to
+        // 15 s poll at most 12 times.
+        let polled = polls.0.load(Ordering::Relaxed);
+        assert!(
+            polled <= 12,
+            "an idle loop polled {polled} times in 2 minutes"
+        );
+
+        shutdown.cancel();
+        timeout(Duration::from_millis(1), task)
+            .await
+            .expect("an idle loop must stop at shutdown, not at the end of its wait")
+            .unwrap();
+    }
+
     /// A worker configuration over filesystem stores in `dir`, with `extra`
     /// appended after `[global.job_queue]`.
     fn worker_config(dir: &TempDir, extra: &str) -> Configuration {
@@ -524,6 +614,7 @@ mod tests {
             r#"
             [global.scan]
             url = "http://127.0.0.1:1"
+            token = "scan-secret"
         "#,
         );
         let command = Command::new(&options, &with_scanner).await.unwrap();

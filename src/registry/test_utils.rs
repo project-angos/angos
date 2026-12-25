@@ -259,6 +259,24 @@ pub fn create_test_registry_recording_pulls(
     Registry::new(blob_store, metadata_store, resolver, config)
 }
 
+/// Like [`create_test_registry`] but with its own manifest size limit.
+pub fn create_test_registry_with_max_manifest_size(
+    blob_store: Arc<BlobStore>,
+    metadata_store: Arc<MetadataStore>,
+    max_manifest_size_bytes: usize,
+) -> Arc<Registry> {
+    let resolver = Arc::new(
+        RepositoryResolver::new(create_test_repositories())
+            .expect("test repositories must not have overlapping prefixes"),
+    );
+    let config = RegistryConfig {
+        max_manifest_size_bytes,
+        ..RegistryConfig::new(test_job_store(&metadata_store))
+    };
+
+    Registry::new(blob_store, metadata_store, resolver, config)
+}
+
 /// Parse a media type that tests know to be valid.
 pub fn media_type(value: &str) -> MediaType {
     MediaType::new(value).unwrap()
@@ -366,8 +384,8 @@ pub async fn put_blob_direct(blob_store: &BlobStore, content: &[u8]) -> Digest {
     digest
 }
 
-/// A downstream with the defaults: event+reconcile mode, a match-all filter,
-/// no prune and a verbatim namespace mapping.
+/// A downstream of the `nginx` repository with the defaults: event+reconcile
+/// mode, a match-all filter, no prune and a verbatim namespace mapping.
 pub fn test_downstream(
     name: String,
     registry_client: Arc<RegistryClient>,
@@ -379,7 +397,7 @@ pub fn test_downstream(
         namespace_filter: Vec::new(),
         max_concurrent_pushes: NonZeroUsize::new(4).unwrap(),
         prune: false,
-        local_namespace: None,
+        local_namespace: Namespace::new("nginx").unwrap(),
         target_namespace: None,
     }
 }
@@ -394,7 +412,11 @@ pub async fn get_blob(
     digest: &Digest,
     range: Option<RequestRange>,
 ) -> Result<Response<ResponseBody>, Error> {
-    let has_access = registry.metadata_store.can_read(namespace, digest).await?;
+    let has_access = if repository.is_pull_through() {
+        registry.metadata_store.owns(namespace, digest).await?
+    } else {
+        registry.metadata_store.can_read(namespace, digest).await?
+    };
     let request = GetBlobRequest {
         namespace: namespace.clone(),
         digest: digest.clone(),

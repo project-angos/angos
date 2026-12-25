@@ -56,13 +56,12 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
     // Sequential on purpose: there is no per-namespace concurrency knob here.
     check::check_namespaces(&metadata_store, &checker, sink.as_ref(), 1).await?;
     if let Some(job_store) = job_store {
-        let handler = ReplicationJobHandler::new(repositories, blob_store, metadata_store);
-        drain(
-            &job_store,
-            &handler,
-            config.global.max_concurrent_replication_jobs,
-        )
-        .await;
+        // The drain ends at the first empty poll and would strand a deferred
+        // job, so every loop may serve the same downstream.
+        let concurrency = config.global.max_concurrent_replication_jobs;
+        let handler =
+            ReplicationJobHandler::new(repositories, blob_store, metadata_store, concurrency);
+        drain(&job_store, &handler, concurrency).await;
     }
     Ok(())
 }

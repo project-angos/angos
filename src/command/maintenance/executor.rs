@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
+use futures_util::stream::{self, TryStreamExt};
 use tracing::{debug, info};
 use uuid::Uuid;
 
@@ -10,7 +11,7 @@ use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::command::bootstrap;
 use crate::command::maintenance::action::{
-    Action, AtimeCompaction, JobAction, LOST_AND_FOUND_PREFIX, WalkedStore,
+    ATIME_CONCURRENCY, Action, AtimeCompaction, JobAction, LOST_AND_FOUND_PREFIX, WalkedStore,
 };
 use crate::command::maintenance::error::Error;
 use crate::configuration::Configuration;
@@ -442,15 +443,33 @@ impl Executor {
             return Ok(());
         }
 
-        self.retention_registry()?
-            .remove_manifest(
-                Some(EventActor::internal(RETENTION_ACTOR)),
-                None,
-                &namespace,
-                &Reference::Digest(digest),
-            )
-            .await?;
-        Ok(())
+        // Under a marker, a push pinning the digest after the re-check backs
+        // off instead of landing a reference the delete then strands.
+        let registry = self.retention_registry()?;
+        self.metadata_store
+            .with_gc_claim(&digest, &digest, async |claim| {
+                if !self.metadata_store.gc_refresh(claim).await?
+                    || self
+                        .metadata_store
+                        .referenced_within_grace(&namespace, &digest)
+                        .await?
+                {
+                    info!(
+                        "skipping orphan manifest deletion: '{namespace}@{digest}' was referenced under the marker"
+                    );
+                    return Ok(());
+                }
+                registry
+                    .remove_manifest(
+                        Some(EventActor::internal(RETENTION_ACTOR)),
+                        None,
+                        &namespace,
+                        &Reference::Digest(digest.clone()),
+                    )
+                    .await
+            })
+            .await
+            .map_err(Error::from)
     }
 
     async fn apply_job(&self, job: JobAction) -> Result<(), Error> {
@@ -614,9 +633,11 @@ impl Executor {
         for (key, body) in chunks {
             store.put(&key, body).await.map_err(RegistryError::from)?;
         }
-        for key in retired {
-            store.delete(&key).await.map_err(RegistryError::from)?;
-        }
+        stream::iter(retired.into_iter().map(Ok))
+            .try_for_each_concurrent(ATIME_CONCURRENCY, |key: String| async move {
+                store.delete(&key).await.map_err(RegistryError::from)
+            })
+            .await?;
         Ok(())
     }
 }
@@ -1335,6 +1356,94 @@ mod tests {
                 .target,
             digest
         );
+    }
+
+    /// A push tagging `digest`, landed through `store` just before the
+    /// revision record's delete: a re-tag racing an orphan-manifest delete.
+    struct TagBeforeRevisionDelete {
+        store: Arc<MetadataStore>,
+        namespace: Namespace,
+        digest: Digest,
+        fired: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StoreHook for TagBeforeRevisionDelete {
+        async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+            let StoreOp::Delete { key } = op else {
+                return Ok(());
+            };
+            if key != self.namespace.revision_record_path(&self.digest)
+                || self.fired.swap(true, Ordering::SeqCst)
+            {
+                return Ok(());
+            }
+            let tag = Tag::new("prod").unwrap();
+            // A refused pin fails the push, which the client retries.
+            if self
+                .store
+                .pin_references(
+                    &self.namespace,
+                    &[(self.digest.clone(), LinkKind::Tag(tag.clone()))],
+                )
+                .await
+                .is_ok()
+            {
+                self.store
+                    .put_tag_entry(&self.namespace, &tag, &self.digest, None)
+                    .await
+                    .map_err(|e| StorageError::Backend(e.to_string()))?;
+            }
+            Ok(())
+        }
+    }
+
+    /// A tag landing on an old orphan after the delete's liveness check must
+    /// not end up naming a revision the delete then removes.
+    #[tokio::test]
+    async fn executor_orphan_manifest_delete_fences_a_tag_landing_mid_delete() {
+        for_each_backend(async |test_case| {
+            let metadata_store = test_case.metadata_store();
+            let namespace = Namespace::new("test-repo/fenced").unwrap();
+            let digest =
+                put_blob_direct(&test_case.blob_store(), b"an orphan being retagged").await;
+            let revision = LinkKind::Digest(digest.clone());
+            seed_links(
+                &metadata_store,
+                &namespace,
+                &[(revision.clone(), digest.clone())],
+            )
+            .await
+            .unwrap();
+            let hook = Arc::new(HookedStore::new(
+                metadata_store.object_store().clone(),
+                TagBeforeRevisionDelete {
+                    store: metadata_store.clone(),
+                    namespace: namespace.clone(),
+                    digest: digest.clone(),
+                    fired: AtomicBool::new(false),
+                },
+            ));
+
+            test_executor(test_case.blob_store(), metadata_store_over(hook))
+                .apply(Action::DeleteOrphanManifest {
+                    namespace: namespace.clone(),
+                    digest,
+                })
+                .await
+                .unwrap();
+
+            let tag = LinkKind::Tag(Tag::new("prod").unwrap());
+            assert!(
+                metadata_store.read_link(&namespace, &tag).await.is_err()
+                    || metadata_store
+                        .read_link(&namespace, &revision)
+                        .await
+                        .is_ok(),
+                "the tag must not name a deleted revision"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

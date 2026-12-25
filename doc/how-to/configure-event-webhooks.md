@@ -104,52 +104,77 @@ events = ["manifest.pull", "blob.pull"]
 
 ## Authentication
 
-### Bearer Token with HMAC Signing
+### Bearer Token
 
-When a `token` is configured, the registry sends it as a Bearer token and signs the payload with HMAC-SHA256:
+The registry sends `token` as a bearer token with each delivery:
 
 ```toml
 [event_webhook.secure]
 url = "https://hooks.example.com/events"
 policy = "optional"
-token = "my-webhook-secret"
+token = "my-webhook-token"
 events = ["manifest.push"]
 ```
 
+The token authenticates the registry to your endpoint, but whoever sees one
+delivery can reuse it. Add a signing secret to detect forged and replayed
+events.
+
+### Signed Deliveries
+
+The registry signs each delivery with `signing_secret`, which it never sends:
+
+```toml
+[event_webhook.secure]
+url = "https://hooks.example.com/events"
+policy = "optional"
+token = "my-webhook-token"
+signing_secret = "my-signing-secret"
+events = ["manifest.push"]
+```
+
+You can set either key without the other, but not both to the same value. Without a
+`signing_secret`, a delivery carries no signature or timestamp header.
+
 The registry sends these headers:
 
-| Header                     | Value                          |
-|----------------------------|--------------------------------|
-| `Authorization`            | `Bearer my-webhook-secret`     |
-| `X-Registry-Signature-256` | `sha256=<hmac-hex-digest>`     |
-| `X-Registry-Event`         | Event type (e.g. `manifest.push`) |
-| `Content-Type`             | `application/json`             |
+| Header                     | Value                             | Sent                         |
+|----------------------------|-----------------------------------|------------------------------|
+| `Authorization`            | `Bearer my-webhook-token`         | when `token` is set          |
+| `X-Registry-Timestamp`     | Sending time, in Unix seconds     | when `signing_secret` is set |
+| `X-Registry-Signature-256` | `sha256=<hmac-hex-digest>`        | when `signing_secret` is set |
+| `X-Registry-Event`         | Event type (e.g. `manifest.push`) | always                       |
+| `Content-Type`             | `application/json`                | always                       |
 
 ---
 
-## Verify HMAC Signatures
+## Verify Signatures
 
-When you configure a `token`, verify the signature on your webhook endpoint to ensure the payload is authentic.
+The signature is the HMAC-SHA256 of the `X-Registry-Timestamp` value, a `.` and
+the raw request body, keyed by the `signing_secret`. Compute it over the body as
+received, before parsing it, and refuse a delivery whose timestamp is more than
+five minutes from your clock, so that nobody can replay a captured one later. A
+replay or a retry inside that window repeats an event `id`: answer `2xx` to one you
+have already processed, without processing it again.
 
 ### Python
 
 ```python
 import hashlib
 import hmac
+import time
 
-def verify_signature(secret: str, body: bytes, signature_header: str) -> bool:
-    """Verify X-Registry-Signature-256 header."""
-    if not signature_header.startswith("sha256="):
+MAX_AGE_SECS = 300
+
+def verify_signature(secret: str, timestamp: str, body: bytes, signature: str) -> bool:
+    """Verify the X-Registry-Timestamp and X-Registry-Signature-256 headers."""
+    message = timestamp.encode() + b"." + body
+    digest = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(f"sha256={digest}".encode(), signature.encode()):
         return False
 
-    expected = hmac.new(
-        secret.encode(),
-        body,
-        hashlib.sha256
-    ).hexdigest()
-
-    received = signature_header[len("sha256="):]
-    return hmac.compare_digest(expected, received)
+    # The registry signed the timestamp, so it is a number.
+    return abs(time.time() - int(timestamp)) <= MAX_AGE_SECS
 
 # Usage in Flask:
 from flask import Flask, request, abort
@@ -158,8 +183,9 @@ app = Flask(__name__)
 
 @app.route('/events', methods=['POST'])
 def handle_event():
+    timestamp = request.headers.get('X-Registry-Timestamp', '')
     signature = request.headers.get('X-Registry-Signature-256', '')
-    if not verify_signature('my-webhook-secret', request.data, signature):
+    if not verify_signature('my-signing-secret', timestamp, request.data, signature):
         abort(401)
 
     event = request.json
@@ -176,21 +202,27 @@ import (
     "crypto/hmac"
     "crypto/sha256"
     "encoding/hex"
-    "fmt"
-    "strings"
+    "strconv"
+    "time"
 )
 
-func verifySignature(secret string, body []byte, signatureHeader string) bool {
-    if !strings.HasPrefix(signatureHeader, "sha256=") {
+const maxAge = 5 * time.Minute
+
+// verifySignature checks the X-Registry-Timestamp and X-Registry-Signature-256 headers.
+func verifySignature(secret, timestamp string, body []byte, signature string) bool {
+    mac := hmac.New(sha256.New, []byte(secret))
+    mac.Write([]byte(timestamp + "."))
+    mac.Write(body)
+    expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+    if !hmac.Equal([]byte(expected), []byte(signature)) {
         return false
     }
 
-    mac := hmac.New(sha256.New, []byte(secret))
-    mac.Write(body)
-    expected := hex.EncodeToString(mac.Sum(nil))
-    received := signatureHeader[len("sha256="):]
-
-    return hmac.Equal([]byte(expected), []byte(received))
+    sentAt, err := strconv.ParseInt(timestamp, 10, 64)
+    if err != nil {
+        return false
+    }
+    return time.Since(time.Unix(sentAt, 0)).Abs() <= maxAge
 }
 ```
 
@@ -256,7 +288,7 @@ Configure different webhooks for different purposes:
 [event_webhook.audit]
 url = "https://audit.example.com/events"
 policy = "required"
-token = "audit-secret"
+signing_secret = "audit-signing-secret"
 events = ["manifest.push", "manifest.delete"]
 max_retries = 3
 
@@ -290,7 +322,7 @@ Event webhook configuration reloads without a restart (see [Reloading](../refere
 
 - Adding new webhooks
 - Removing webhooks
-- Changing webhook URLs, tokens, policies, or filters
+- Changing webhook URLs, tokens, signing secrets, policies, or filters
 
 In-flight deliveries on the old configuration continue to completion.
 

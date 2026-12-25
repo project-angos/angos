@@ -6,15 +6,16 @@
 //! repositories that do not index.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use argh::FromArgs;
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use tracing::info;
 
-use angos_oci::{Digest, Namespace};
+use angos_oci::Namespace;
 
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::maintenance::Error;
@@ -23,6 +24,7 @@ use crate::command::maintenance::check::{self, NamespaceChecker};
 use crate::command::maintenance::executor::{ActionSink, Executor, run_job_store, run_sink};
 use crate::command::maintenance::tags::Rankings;
 use crate::command::maintenance::walk::for_each_key;
+use crate::command::scrub::default_concurrency;
 use crate::configuration::Configuration;
 use crate::layer::{IndexLayerPayload, filesystem_layers};
 use crate::registry::blob_store::BlobStore;
@@ -44,20 +46,27 @@ pub struct Options {
     #[argh(switch)]
     /// walk every layer again, listings or not
     pub force: bool,
+    #[argh(option, default = "default_concurrency()")]
+    /// number of namespaces checked, then of listings reclaimed, concurrently;
+    /// each namespace adds a small fixed tag-read fan-out of its own when a
+    /// policy has rules
+    pub concurrency: usize,
 }
 
 /// Enqueues one index job per unlisted tar layer of the images an index
 /// policy applies to; `force` drops the listing check, `enqueue` off only
 /// collects. A layer shared by several images is enqueued once per run, and
-/// `seen` ends up holding every layer those images use, the ones whose
-/// listing is kept.
+/// `seen` ends up holding the `hasher` hash of every layer those images use,
+/// the ones whose listing is kept; a collision only keeps a listing or skips
+/// an enqueue.
 pub struct IndexChecker {
     pub blob_store: Arc<BlobStore>,
     pub metadata_store: Arc<MetadataStore>,
     pub resolver: Arc<RepositoryResolver>,
     pub force: bool,
     pub enqueue: bool,
-    pub seen: Mutex<HashSet<Digest>>,
+    pub hasher: RandomState,
+    pub seen: Mutex<HashSet<u64>>,
 }
 
 #[async_trait]
@@ -93,7 +102,7 @@ impl NamespaceChecker for IndexChecker {
                     .seen
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(layer.clone());
+                    .insert(self.hasher.hash_one(&layer));
                 if !first || !self.enqueue {
                     continue;
                 }
@@ -112,12 +121,14 @@ impl NamespaceChecker for IndexChecker {
     }
 }
 
-/// Reclaims the listing of every layer outside `kept`: one an image indexed
-/// on demand comes back the next time the image is opened.
+/// Reclaims the listing of every layer whose `hasher` hash is outside `kept`:
+/// one an image indexed on demand comes back the next time the image is opened.
 async fn reclaim_listings(
     metadata_store: &MetadataStore,
-    kept: &HashSet<Digest>,
+    kept: &HashSet<u64>,
+    hasher: &RandomState,
     sink: &dyn ActionSink,
+    concurrency: usize,
 ) -> Result<(), Error> {
     let unwanted = Mutex::new(HashSet::new());
     let found = &unwanted;
@@ -126,7 +137,9 @@ async fn reclaim_listings(
         LAYERS_ROOT,
         1,
         |key| async move {
-            if let Some(digest) = parse_layer_key(&key).filter(|digest| !kept.contains(digest)) {
+            if let Some(digest) =
+                parse_layer_key(&key).filter(|digest| !kept.contains(&hasher.hash_one(digest)))
+            {
                 found
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -138,10 +151,11 @@ async fn reclaim_listings(
     let unwanted = unwanted
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
-    for digest in unwanted {
-        sink.apply(Action::ReclaimListing(digest)).await?;
-    }
-    Ok(())
+    stream::iter(unwanted.into_iter().map(Ok))
+        .try_for_each_concurrent(concurrency, |digest| {
+            sink.apply(Action::ReclaimListing(digest))
+        })
+        .await
 }
 
 /// Walks every namespace with `checker`, then reclaims the listings of the
@@ -150,13 +164,16 @@ async fn check_and_reclaim(
     checker: IndexChecker,
     metadata_store: &Arc<MetadataStore>,
     sink: &dyn ActionSink,
+    concurrency: usize,
 ) -> Result<(), Error> {
-    check::check_namespaces(metadata_store, &checker, sink, 1).await?;
+    // `try_for_each_concurrent` takes 0 for no limit.
+    let concurrency = concurrency.max(1);
+    check::check_namespaces(metadata_store, &checker, sink, concurrency).await?;
     let kept = checker
         .seen
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
-    reclaim_listings(metadata_store, &kept, sink).await
+    reclaim_listings(metadata_store, &kept, &checker.hasher, sink, concurrency).await
 }
 
 /// Reclaims the listings no image an index policy applies to uses,
@@ -166,6 +183,7 @@ pub async fn reclaim_unused_listings(
     metadata_store: &Arc<MetadataStore>,
     resolver: Arc<RepositoryResolver>,
     sink: &dyn ActionSink,
+    concurrency: usize,
 ) -> Result<(), Error> {
     let checker = IndexChecker {
         blob_store,
@@ -173,9 +191,10 @@ pub async fn reclaim_unused_listings(
         resolver,
         force: false,
         enqueue: false,
+        hasher: RandomState::new(),
         seen: Mutex::new(HashSet::new()),
     };
-    check_and_reclaim(checker, metadata_store, sink).await
+    check_and_reclaim(checker, metadata_store, sink, concurrency).await
 }
 
 pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error> {
@@ -190,6 +209,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         resolver: repositories,
         force: options.force,
         enqueue: true,
+        hasher: RandomState::new(),
         seen: Mutex::new(HashSet::new()),
     };
     let sink = run_sink(options.dry_run, || {
@@ -200,7 +220,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
             None,
         ))
     })?;
-    check_and_reclaim(checker, &metadata_store, sink.as_ref()).await?;
+    check_and_reclaim(checker, &metadata_store, sink.as_ref(), options.concurrency).await?;
     info!("Index reconciliation complete; the server or a worker drains the enqueued jobs");
     Ok(())
 }
@@ -208,21 +228,30 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::hash::{BuildHasher, RandomState};
     use std::sync::Mutex;
+    use std::time::Duration;
 
+    use async_trait::async_trait;
     use bytes::Bytes;
+    use serde_json::json;
+    use tokio::sync::Barrier;
+    use tokio::time::timeout;
 
     use angos_oci::{Digest, Namespace};
 
-    use super::{IndexChecker, reclaim_listings};
+    use super::{IndexChecker, check_and_reclaim, reclaim_listings};
+    use crate::command::maintenance::Error;
     use crate::command::maintenance::action::{Action, JobAction};
     use crate::command::maintenance::check::NamespaceChecker;
+    use crate::command::maintenance::executor::ActionSink;
     use crate::layer::IndexAction;
     use crate::policy::{ImagePolicy, PolicyConfig};
     use crate::registry::keys::DigestExt;
     use crate::registry::metadata_store::LinkKind;
     use crate::registry::test_utils::{
-        fs_test_stack, repository_with_replication, seed_links, seed_manifest, single_repo_resolver,
+        fs_test_stack, put_blob_direct, repository_with_replication, seed_links, seed_manifest,
+        single_repo_resolver,
     };
 
     fn enqueued(actions: &Mutex<Vec<Action>>) -> Vec<(String, bool)> {
@@ -271,6 +300,7 @@ mod tests {
                 resolver: single_repo_resolver("apps", repository),
                 force,
                 enqueue: true,
+                hasher: RandomState::new(),
                 seen: Mutex::new(HashSet::new()),
             }
         };
@@ -324,7 +354,9 @@ mod tests {
         }
 
         let sink = Mutex::new(Vec::new());
-        reclaim_listings(&stack.metadata_store, &HashSet::from([kept]), &sink)
+        let hasher = RandomState::new();
+        let kept = HashSet::from([hasher.hash_one(&kept)]);
+        reclaim_listings(&stack.metadata_store, &kept, &hasher, &sink, 1)
             .await
             .unwrap();
         let reclaimed: Vec<String> = sink
@@ -340,6 +372,91 @@ mod tests {
             reclaimed,
             vec![stray.to_string()],
             "the stray layer once, the kept one never"
+        );
+    }
+
+    /// Applies an action only while a second one is in flight.
+    struct PairSink {
+        pair: Barrier,
+        applied: Mutex<Vec<Action>>,
+    }
+
+    #[async_trait]
+    impl ActionSink for PairSink {
+        async fn apply(&self, action: Action) -> Result<(), Error> {
+            self.pair.wait().await;
+            self.applied.apply(action).await
+        }
+    }
+
+    /// Both the namespace walk and the reclaim run at the given concurrency.
+    #[tokio::test]
+    async fn concurrency_covers_the_walk_and_the_reclaim() {
+        let stack = fs_test_stack();
+        for name in ["apps/one", "apps/two"] {
+            let namespace = Namespace::new(name).unwrap();
+            let manifest = json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": Digest::sha256_of_bytes(b"config").to_string(),
+                    "size": 1,
+                },
+                "layers": [{
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": Digest::sha256_of_bytes(name.as_bytes()).to_string(),
+                    "size": 1,
+                }],
+            });
+            let image = put_blob_direct(&stack.blob_store, manifest.to_string().as_bytes()).await;
+            seed_links(
+                &stack.metadata_store,
+                &namespace,
+                &[(LinkKind::Digest(image.clone()), image)],
+            )
+            .await
+            .unwrap();
+            stack.metadata_store.index_namespace(&namespace).await;
+            let stray = Digest::sha256_of_bytes(format!("{name} stray").as_bytes());
+            stack
+                .metadata_store
+                .object_store()
+                .put(&stray.layer_listing_path(), Bytes::from_static(b"{}"))
+                .await
+                .unwrap();
+        }
+        let mut repository = repository_with_replication("apps", Vec::new());
+        repository.index = Some(ImagePolicy::new(&PolicyConfig {
+            default: Some(IndexAction::Index),
+            rules: Vec::new(),
+        }));
+        let checker = IndexChecker {
+            blob_store: stack.blob_store.clone(),
+            metadata_store: stack.metadata_store.clone(),
+            resolver: single_repo_resolver("apps", repository),
+            force: false,
+            enqueue: true,
+            hasher: RandomState::new(),
+            seen: Mutex::new(HashSet::new()),
+        };
+
+        let sink = PairSink {
+            pair: Barrier::new(2),
+            applied: Mutex::new(Vec::new()),
+        };
+        timeout(
+            Duration::from_secs(10),
+            check_and_reclaim(checker, &stack.metadata_store, &sink, 2),
+        )
+        .await
+        .expect("a second action must start before the first ends")
+        .unwrap();
+        assert_eq!(enqueued(&sink.applied).len(), 2);
+        assert_eq!(
+            sink.applied.lock().unwrap().len(),
+            4,
+            "two index jobs, then two reclaims"
         );
     }
 }

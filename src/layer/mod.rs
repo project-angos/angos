@@ -49,6 +49,11 @@ const CHECKPOINT_EVERY: u64 = 4 * 1024 * 1024;
 /// What the tar reader may take to reach the next entry: its header and any
 /// long name or PAX header ahead of it, which it loads whole.
 const ADVANCE_LIMIT: u64 = 1024 * 1024;
+/// Bytes a path or link name may run to, Linux's `PATH_MAX`: the listing
+/// holds every name in memory.
+const NAME_LIMIT: usize = 4096;
+/// Credentials recorded per file.
+const SECRET_LIMIT: usize = 100;
 /// Checkpoints stored per object, 1 MiB of windows: what indexing holds in
 /// memory whatever the layer's size, and what opening a file reads.
 const CHUNK_CHECKPOINTS: usize = 32;
@@ -59,7 +64,7 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 /// What indexing records; bump it when that changes, so older listings are
 /// walked again.
-const LISTING_VERSION: u32 = 4;
+const LISTING_VERSION: u32 = 5;
 /// A file's first bytes, where a NUL makes it binary, as the web UI judges.
 const SNIFF_LEN: usize = 8192;
 /// What is scanned of a line for secrets; the rest of a longer one is not.
@@ -384,7 +389,7 @@ impl SecretScanner {
         self.line = line;
     }
 
-    /// The credentials found, in line order.
+    /// The first [`SECRET_LIMIT`] credentials found, in line order.
     fn finish(mut self) -> Vec<Secret> {
         if self.binary {
             return Vec::new();
@@ -445,6 +450,7 @@ impl SecretScanner {
         let number = self.number;
         self.found
             .extend(kinds.into_iter().map(|kind| Secret { kind, line: number }));
+        self.found.truncate(SECRET_LIMIT);
     }
 }
 
@@ -879,6 +885,11 @@ pub fn index_stream<R: Read>(
             budget.ceiling.set(limits.max_size);
             let mut entry = entry?;
             let capabilities = entry_capabilities(&mut entry)?;
+            let link_len = entry.link_name_bytes().map_or(0, |link| link.len());
+            if entry.path_bytes().len().max(link_len) > NAME_LIMIT {
+                let message = format!("a path or link name runs past {NAME_LIMIT} bytes");
+                return Err(io::Error::new(io::ErrorKind::FileTooLarge, message));
+            }
             let header = entry.header();
             let raw = entry.path()?.to_string_lossy().into_owned();
             let Some((path, kind)) = classify(&raw, header.entry_type()) else {

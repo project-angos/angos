@@ -1,9 +1,9 @@
 use std::fmt;
+use std::time::Duration;
 
-use redis::aio::ConnectionManager;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncCommands, Client};
 use serde::Deserialize;
-use tokio::sync::OnceCell;
 use tracing::info;
 use zeroize::Zeroize;
 
@@ -33,10 +33,14 @@ impl TryFrom<String> for RedisUrl {
     }
 }
 
+/// Bounds each connection attempt and each command, so a cache call against an
+/// unreachable Redis gives up within about a second.
+const TIMEOUT: Duration = Duration::from_millis(500);
+
 pub struct Backend {
-    client: Client,
-    /// Reconnects on its own, so a Redis restart does not disable the cache.
-    connection: OnceCell<ConnectionManager>,
+    /// Reconnects on its own, so a Redis restart does not disable the cache;
+    /// concurrent calls share one connection attempt.
+    connection: ConnectionManager,
     key_prefix: String,
 }
 
@@ -52,33 +56,26 @@ impl Backend {
     pub fn new(config: &BackendConfig) -> Result<Self, Error> {
         info!("Using Redis cache store");
         let client = Client::open(config.url.expose().0.as_str())?;
+        let connection = client.get_connection_manager_lazy(
+            ConnectionManagerConfig::new()
+                .set_number_of_retries(1)
+                .set_connection_timeout(Some(TIMEOUT))
+                .set_response_timeout(Some(TIMEOUT)),
+        )?;
         Ok(Backend {
-            client,
-            connection: OnceCell::new(),
+            connection,
             key_prefix: config.key_prefix.clone(),
         })
     }
 
-    async fn connection(&self) -> Result<ConnectionManager, Error> {
-        self.connection
-            .get_or_try_init(|| async {
-                self.client
-                    .get_connection_manager()
-                    .await
-                    .map_err(Error::from)
-            })
-            .await
-            .cloned()
-    }
-
     pub async fn store_value(&self, key: &str, value: &str, ttl: u64) -> Result<(), Error> {
-        let mut conn = self.connection().await?;
+        let mut conn = self.connection.clone();
         let key = format!("{}{key}", self.key_prefix);
         Ok(conn.set_ex(key, value, ttl).await?)
     }
 
     pub async fn retrieve_value(&self, key: &str) -> Result<Option<String>, Error> {
-        let mut conn = self.connection().await?;
+        let mut conn = self.connection.clone();
         let key = format!("{}{key}", self.key_prefix);
         Ok(conn.get(key).await?)
     }
@@ -87,7 +84,7 @@ impl Backend {
 /// Most tests here need Redis at `redis://localhost:6379`.
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::time;
     use uuid::Uuid;
@@ -111,6 +108,23 @@ mod tests {
 
         time::sleep(Duration::from_millis(1050)).await;
         assert_eq!(cache.retrieve_value(&key).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_call_against_an_unreachable_redis_fails_within_a_second() {
+        let cache = Backend::new(&BackendConfig {
+            url: Secret::new(RedisUrl::try_from("redis://127.0.0.1:1".to_string()).unwrap()),
+            key_prefix: String::new(),
+        })
+        .unwrap();
+
+        let started = Instant::now();
+        assert!(cache.retrieve_value("key").await.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

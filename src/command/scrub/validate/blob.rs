@@ -1,6 +1,7 @@
 //! Blob-data and upload-artifact validation. Runs last, once the index has
 //! been healed, so an empty index really means no references.
 
+use std::hash::BuildHasher;
 use std::sync::PoisonError;
 
 use tracing::warn;
@@ -42,7 +43,7 @@ impl Validator {
             .seen_refs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(digest)
+            .contains(&self.hasher.hash_one(digest))
         {
             warn!(
                 "scrub: blob '{digest}' reads as unreferenced but the reference walk found references \
@@ -76,7 +77,7 @@ impl Validator {
         artifact: UploadArtifact,
     ) -> Result<(), Error> {
         if Namespace::new(namespace_raw).is_err() {
-            if !self.claim(format!("invalid-upload-ns:{namespace_raw}")) {
+            if !self.claim(&format!("invalid-upload-ns:{namespace_raw}")) {
                 return Ok(());
             }
             warn!("scrub: reclaiming invalid upload namespace directory '{namespace_raw}'");
@@ -88,7 +89,7 @@ impl Validator {
         }
         match artifact {
             UploadArtifact::SessionJson => self.validate_session_json(key).await,
-            UploadArtifact::Data | UploadArtifact::Staged => Ok(()),
+            UploadArtifact::Data | UploadArtifact::Staged | UploadArtifact::ChunkClaim => Ok(()),
         }
     }
 

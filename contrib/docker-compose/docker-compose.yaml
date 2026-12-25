@@ -1,8 +1,4 @@
 services:
-  valkey:
-    image: valkey/valkey:9.1.2
-    ports:
-      - "6379:6379"
   angos:
     image: ghcr.io/project-angos/angos:main
     ports:

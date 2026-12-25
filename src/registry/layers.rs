@@ -3,16 +3,21 @@
 //! a file holds once decoded. All read under the blob's ownership check, since
 //! a listing tells what the bytes hold.
 
-use std::io::{self, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::io::{AsyncRead, AsyncReadExt, empty};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
+use tokio::time::timeout;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tracing::instrument;
 
@@ -30,37 +35,56 @@ use crate::registry::{Error, Registry};
 /// `!Unpin`, so this is a pinned box rather than the storage `BoxedReader`.
 pub type LayerFileReader = Pin<Box<dyn AsyncRead + Send>>;
 
+/// Gzipped-layer reads decoding at once: well below tokio's 512 blocking
+/// threads, so storage calls and indexing keep theirs.
+pub const CONCURRENT_DECODES: usize = 64;
+/// How long a decode waits on a client that reads nothing before it gives up.
+pub const DECODE_STALL: Duration = Duration::from_secs(30);
+/// Output decoded past the nearest checkpoint to reach a read, at most: zlib
+/// and Go end a deflate block within a few MiB, and checkpoints sit between
+/// blocks.
+pub const MAX_DECODE_SKIP: u64 = 64 * 1024 * 1024;
+
 impl Registry {
-    /// The listing, or 202 while the index job it enqueues runs; 422 for a
-    /// layer that job could not walk, and 404 for a layer the namespace does
-    /// not own, like the blob itself.
+    /// The listing, or 202 while the index job it enqueues runs; 304 when
+    /// `If-None-Match` names its entity tag, 422 for a layer that job could not
+    /// walk, and 404 for a layer the namespace does not own, like the blob
+    /// itself, or one without a listing in a pull-through repository that has
+    /// no index policy.
     #[instrument(skip(self))]
     pub async fn handle_list_layer_entries(
         &self,
         request: LayerEntriesRequest,
-    ) -> Result<LayerEntries, Error> {
+    ) -> Result<LayerEntries<LayerFileReader>, Error> {
         let LayerEntriesRequest {
             namespace,
             digest,
             gzip,
+            if_none_match,
         } = request;
         let upstream = self
             .resolver
             .resolve(&namespace)
             .filter(|repository| repository.is_pull_through());
-        if !self.metadata_store.can_read(&namespace, &digest).await? {
-            // A pull-through namespace can have lost the grant its manifest
-            // pull made; the upstream decides, as it does for a blob GET.
-            let upstream = upstream.ok_or(Error::BlobUnknown)?;
+        // Any reader can name any layer the upstream has, so without an index
+        // policy a request starts neither a fetch nor a job.
+        let indexes = upstream.is_none_or(|repository| repository.index.is_some());
+        if !self.can_read_local(&namespace, &digest).await? {
+            // A pull-through namespace reads only what it fetched; the upstream
+            // decides the rest, as it does for a blob GET.
+            let upstream = upstream.filter(|_| indexes).ok_or(Error::BlobUnknown)?;
             upstream.head_blob(&[], &namespace, &digest).await?;
             self.dispatch_cache_fill(&namespace, &digest).await;
             return Ok(LayerEntries::Indexing);
         }
         let Some(listing) = self.metadata_store.read_listing(&digest).await? else {
+            if !indexes {
+                return Err(Error::BlobUnknown);
+            }
             match self.blob_store.size(&digest).await {
                 Ok(_) => {}
-                // A pull-through manifest pull links its layers before their
-                // bytes are fetched; fetch them, and a later poll indexes them.
+                // Owned but the bytes are gone: fetch them again, and a later
+                // poll indexes them.
                 Err(Error::BlobUnknown) if upstream.is_some() => {
                     self.dispatch_cache_fill(&namespace, &digest).await;
                     return Ok(LayerEntries::Indexing);
@@ -85,26 +109,59 @@ impl Registry {
         };
         // An older version's listing serves as it is while a job walks the layer
         // again, unless another did first.
-        if listing.is_outdated() {
+        if listing.is_outdated() && indexes {
             self.dispatch_index(&namespace, &digest).await;
         }
-        // Every chunk: the web UI merges whole layers.
-        let entries: Vec<LayerEntry> = stream::iter(0..listing.chunks.len())
-            .map(|chunk| self.metadata_store.read_entries(&digest, chunk))
-            .buffered(self.config.listing_read_concurrency.get())
-            .try_concat()
-            .await?;
-        let listing = LayerListing {
-            refreshing: listing.is_outdated(),
-            compressed: listing.compressed,
-            uncompressed_size: listing.uncompressed_size,
-            entries,
-        };
-        // Megabytes to serialize and compress: off the async threads.
-        let body = spawn_blocking(move || encode(&listing, gzip))
+        // A digest's listing changes only with the version that indexed it.
+        let tag = format!("\"{digest}-{}\"", listing.version);
+        let etag = format!("W/{tag}");
+        if if_none_match.iter().any(|seen| *seen == tag || seen == "*") {
+            return Ok(LayerEntries::NotModified { etag });
+        }
+        // Megabytes to serialize, compress or inflate: off the async threads.
+        let body = if listing.is_outdated() {
+            // Every chunk: the web UI merges whole layers.
+            let entries: Vec<LayerEntry> = stream::iter(0..listing.chunks.len())
+                .map(|chunk| self.metadata_store.read_entries(&digest, chunk))
+                .buffered(self.config.listing_read_concurrency.get())
+                .try_concat()
+                .await?;
+            let listing = LayerListing {
+                refreshing: indexes,
+                compressed: listing.compressed,
+                uncompressed_size: listing.uncompressed_size,
+                entries,
+            };
+            spawn_blocking(move || encode(&listing, gzip))
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))??
+        } else if gzip {
+            let (reader, size) = self.metadata_store.read_listing_body(&digest).await?;
+            return Ok(LayerEntries::Ready {
+                body: Box::pin(reader),
+                size,
+                gzip,
+                etag,
+            });
+        } else {
+            // Inflates the JSON whole in memory, for a client refusing gzip,
+            // which no browser is.
+            let (reader, _) = self.metadata_store.read_listing_body(&digest).await?;
+            spawn_blocking(move || {
+                let mut json = Vec::new();
+                GzDecoder::new(SyncIoBridge::new(reader))
+                    .read_to_end(&mut json)
+                    .map(|_| json)
+            })
             .await
-            .map_err(|e| Error::Internal(e.to_string()))??;
-        Ok(LayerEntries::Ready { body, gzip })
+            .map_err(|e| Error::Internal(e.to_string()))??
+        };
+        Ok(LayerEntries::Ready {
+            size: body.len() as u64,
+            body: Box::pin(Cursor::new(body)),
+            gzip,
+            etag,
+        })
     }
 
     /// One file's bytes out of the layer, decoded from the nearest checkpoint.
@@ -139,6 +196,13 @@ impl Registry {
             },
             |content| content.mime_type.clone(),
         );
+        // The UI's `script-src 'self'` admits this origin, so no file may load as a script.
+        let content_type =
+            if content_type.ends_with("javascript") || content_type.ends_with("ecmascript") {
+                "text/plain".to_string()
+            } else {
+                content_type
+            };
 
         let reader = self.stream_reader(&digest, &listing, offset, size).await?;
         Ok(LayerFile {
@@ -207,7 +271,7 @@ impl Registry {
         digest: &Digest,
         path: &str,
     ) -> Result<(Listing, LayerEntry), Error> {
-        if !self.metadata_store.can_read(namespace, digest).await? {
+        if !self.can_read_local(namespace, digest).await? {
             return Err(Error::BlobUnknown);
         }
         let Some(Indexed::Listing(listing)) = self.metadata_store.read_listing(digest).await?
@@ -278,27 +342,43 @@ impl Registry {
                 .before(offset),
             None => None,
         };
-        let start = checkpoint
-            .as_ref()
-            .map_or(0, |checkpoint| checkpoint.in_offset);
+        let (start, skip) = checkpoint.as_ref().map_or((0, offset), |checkpoint| {
+            (checkpoint.in_offset, offset - checkpoint.out_offset)
+        });
+        if skip > MAX_DECODE_SKIP {
+            return Err(Error::Unindexable(format!(
+                "{skip} bytes to decode past the nearest checkpoint, more than {MAX_DECODE_SKIP}"
+            )));
+        }
+        let permit = Arc::clone(&self.decodes)
+            .acquire_owned()
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let (reader, _) = self.blob_store.reader(digest, Some(start)).await?;
         // The inflater is blocking; its output crosses to the response
         // through a bounded channel, so a slow client holds the decode back
-        // rather than filling memory, and a gone client ends it.
+        // rather than filling memory, and a gone or stalled client ends it.
         let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(4);
+        let runtime = Handle::current();
         spawn_blocking(move || {
+            // Held here so a dropped request keeps its permit until the decode ends.
+            let _permit = permit;
+            let send = |chunk| match runtime.block_on(timeout(DECODE_STALL, tx.send(chunk))) {
+                Ok(sent) => sent.map_err(|_| io::Error::other("the client went away")),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the client stopped reading",
+                )),
+            };
             let result = layer::extract_gzip(
                 SyncIoBridge::new(reader),
                 checkpoint.as_ref(),
                 offset,
                 size,
-                |chunk| {
-                    tx.blocking_send(Ok(Bytes::copy_from_slice(chunk)))
-                        .map_err(|_| io::Error::other("the client went away"))
-                },
+                |chunk| send(Ok(Bytes::copy_from_slice(chunk))),
             );
             if let Err(e) = result {
-                let _ = tx.blocking_send(Err(e));
+                let _ = send(Err(e));
             }
         });
         let chunks = stream::unfold(rx, |mut rx| async move {
@@ -325,8 +405,8 @@ impl Registry {
     }
 }
 
-/// The listing as JSON, gzipped when `gzip`.
-fn encode(listing: &LayerListing, gzip: bool) -> Result<Vec<u8>, Error> {
+/// The listing as the entries endpoint serves it: JSON, gzipped when `gzip`.
+pub fn encode(listing: &LayerListing, gzip: bool) -> Result<Vec<u8>, Error> {
     let json = serde_json::to_vec(listing)?;
     if !gzip {
         return Ok(json);

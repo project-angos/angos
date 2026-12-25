@@ -1,6 +1,7 @@
 //! Orphan-namespace clearing: every namespace not owned by any configured
-//! repository loses its content. Grants of unresolved namespaces are revoked
-//! by the grant sweep in `checker`.
+//! repository loses its content. The session sweep in `uploads` deletes the
+//! uploads of unresolved namespaces, and the grant sweep in `checker` revokes
+//! their grants.
 
 use std::pin::pin;
 use std::sync::Arc;
@@ -14,16 +15,13 @@ use crate::command::maintenance::Error;
 use crate::command::maintenance::action::Action;
 use crate::command::maintenance::executor::ActionSink;
 use crate::configuration::global::OrphanNamespaces;
-use crate::registry::blob_store::BlobStore;
 use crate::registry::metadata_store::{LIST_PAGE, MetadataStore};
 use crate::registry::repository_resolver::RepositoryResolver;
 
-/// Clear the manifest content and in-flight uploads of every namespace that
-/// no longer resolves to a configured repository. Deletes go through the
-/// registry path so child links cascade; byte reclaim follows via the grant
-/// sweep and scrub's blob GC.
+/// Clear the manifest content of every namespace that no longer resolves to a
+/// configured repository. Deletes go through the registry path so child links
+/// cascade; byte reclaim follows via the grant sweep and scrub's blob GC.
 pub async fn sweep_orphan_namespaces(
-    blob_store: &Arc<BlobStore>,
     metadata_store: &Arc<MetadataStore>,
     resolver: &Arc<RepositoryResolver>,
     orphans: OrphanNamespaces,
@@ -49,18 +47,6 @@ pub async fn sweep_orphan_namespaces(
             error!("prune: failed to clear orphan namespace '{namespace}': {e}");
         }
     }
-
-    // Upload-only namespaces are absent from the catalog, so sweep them off
-    // the blob store's upload tree.
-    for namespace in blob_store.collect_upload_namespaces(None).await? {
-        if resolver.resolve(&namespace).is_some() {
-            continue;
-        }
-        if let Err(e) = clear_uploads(blob_store, &namespace, sink).await {
-            error!("prune: failed to clear orphan uploads of '{namespace}': {e}");
-        }
-    }
-
     Ok(())
 }
 
@@ -94,27 +80,9 @@ async fn clear_namespace(
     Ok(())
 }
 
-async fn clear_uploads(
-    blob_store: &Arc<BlobStore>,
-    namespace: &Namespace,
-    sink: &dyn ActionSink,
-) -> Result<(), Error> {
-    let mut uploads = pin!(blob_store.stream_uploads(namespace));
-    while let Some(session_id) = uploads.next().await {
-        sink.apply(Action::DeleteExpiredUpload {
-            namespace: namespace.clone(),
-            session_id: session_id?,
-        })
-        .await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-
-    use angos_oci::UploadSessionId;
 
     use super::*;
     use crate::command::maintenance::test_helper::test_executor;
@@ -137,15 +105,9 @@ mod tests {
             let owned = Namespace::new("test-repo/app").unwrap();
             seed_manifest(&blob_store, &metadata_store, &ghost).await;
             seed_manifest(&blob_store, &metadata_store, &owned).await;
-            let ghost_upload = UploadSessionId::generate();
-            blob_store
-                .create_upload(&ghost, &ghost_upload, None)
-                .await
-                .unwrap();
 
             let executor = test_executor(blob_store.clone(), metadata_store.clone());
             sweep_orphan_namespaces(
-                &blob_store,
                 &metadata_store,
                 &resolver(),
                 OrphanNamespaces::Cleared,
@@ -162,13 +124,6 @@ mod tests {
             assert!(
                 ghost_tags.is_empty(),
                 "the orphan namespace's tags must be gone"
-            );
-            assert!(
-                blob_store
-                    .upload_summary(&ghost, &ghost_upload)
-                    .await
-                    .is_err(),
-                "the orphan namespace's uploads must be gone"
             );
             let owned_tags = metadata_store
                 .list_tags(&owned, 10, None)
@@ -193,7 +148,6 @@ mod tests {
             );
             let executor = test_executor(blob_store.clone(), metadata_store.clone());
             sweep_orphan_namespaces(
-                &blob_store,
                 &metadata_store,
                 &empty,
                 OrphanNamespaces::Cleared,
@@ -226,7 +180,6 @@ mod tests {
 
             let executor = test_executor(blob_store.clone(), metadata_store.clone());
             sweep_orphan_namespaces(
-                &blob_store,
                 &metadata_store,
                 &resolver(),
                 OrphanNamespaces::Kept,

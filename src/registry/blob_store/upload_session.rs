@@ -3,7 +3,8 @@
 //! Everything an upload must survive a crash with lives under the container
 //! `v2/repositories/<namespace>/_uploads/<session_id>/`: the `session.json`
 //! record (last activity, committed offset, hasher checkpoint), the assembled
-//! `data` bytes, and the S3-only `staged/<offset>` remainder.
+//! `data` bytes, the S3-only `staged/<offset>` remainder, and one empty
+//! `chunk/<offset>` claim per chunk written.
 //!
 //! The backend owns the upload mechanics behind its keyed `ObjectStore`
 //! methods, so nothing about them is persisted here.
@@ -43,6 +44,10 @@ pub struct SessionFile {
     /// Base64 of the hasher checkpoint at `committed_offset`, so a crash does
     /// not force re-reading those bytes.
     pub hash_state: String,
+    /// Whether the last chunk was below [`BlobStore::min_chunk_size`], which
+    /// only an upload's last may be.
+    #[serde(default)]
+    pub short_chunk: bool,
 }
 
 impl SessionFile {
@@ -195,9 +200,16 @@ impl BlobStore {
             last_activity: Utc::now(),
             committed_offset: 0,
             hash_state: BASE64_STANDARD.encode(hasher.checkpoint()?),
+            short_chunk: false,
         };
         self.write_session(namespace, session_id, &record).await?;
         Ok(record)
+    }
+
+    /// The smallest chunk a session takes before its last, if the store has one.
+    #[must_use]
+    pub fn min_chunk_size(&self) -> Option<u64> {
+        self.object.min_chunk_size()
     }
 
     /// Append the final chunk to the session `record` holds and return its
@@ -291,45 +303,65 @@ impl BlobStore {
             stream
         };
 
-        let hashing_reader = HashingReader::new(stream, hasher);
-        let (body_stream, finish) = hashing_stream(hashing_reader, content_length);
-
-        let upload_path = namespace.upload_path(session_id);
-        let write_result = self
-            .object
-            .write_upload(&upload_path, body_stream, content_length)
-            .await;
-        let hash_result = finish.await.map_err(|e| Error::Internal(e.to_string()))?;
-        // A hash-task error wins over the storage error it triggered.
-        let (backend_total, hasher, written) = match (write_result, hash_result) {
-            (Ok(size), Ok((hasher, written))) => (size, hasher, written),
-            (_, Err(e)) => return Err(e),
-            (Err(e), Ok(_)) => return Err(e.into()),
-        };
-
-        // The staged object must be exactly what this session hashed: the
-        // checkpoint's bytes plus this call's. A surplus is an orphaned tail a
-        // write left behind after durably storing bytes it never checkpointed,
-        // so the digest would vouch for content the stored object does not
-        // hold. Fail the session closed here rather than promote it at the PUT.
-        let hashed_total = record
-            .committed_offset
-            .checked_add(written)
-            .ok_or_else(|| Error::Internal("upload size overflow".to_string()))?;
-        if backend_total != hashed_total {
-            warn!(
-                "Upload session staged {backend_total} bytes but hashed {hashed_total}, failing closed"
-            );
-            let _ = self.delete_upload(namespace, session_id).await;
-            return Err(Error::DigestInvalid);
+        // Two appends resuming one offset would store one's bytes under the
+        // other's checkpoint, so only the first to claim the offset writes.
+        let claim = format!(
+            "{}/chunk/{}",
+            namespace.upload_container_path(session_id),
+            record.committed_offset
+        );
+        if !self.object.create_if_absent(&claim, Bytes::new()).await? {
+            return Err(Error::RangeNotSatisfiable);
         }
 
-        record.hash_state = BASE64_STANDARD.encode(hasher.checkpoint()?);
-        record.committed_offset = hashed_total;
-        record.last_activity = Utc::now();
-        self.write_session(namespace, session_id, &record).await?;
+        let appended = async {
+            let hashing_reader = HashingReader::new(stream, hasher);
+            let (body_stream, finish) = hashing_stream(hashing_reader, content_length);
 
-        Ok((hasher, hashed_total))
+            let upload_path = namespace.upload_path(session_id);
+            let write_result = self
+                .object
+                .write_upload(&upload_path, body_stream, content_length)
+                .await;
+            let hash_result = finish.await.map_err(|e| Error::Internal(e.to_string()))?;
+            // A hash-task error wins over the storage error it triggered.
+            let (backend_total, hasher, written) = match (write_result, hash_result) {
+                (Ok(size), Ok((hasher, written))) => (size, hasher, written),
+                (_, Err(e)) => return Err(e),
+                (Err(e), Ok(_)) => return Err(e.into()),
+            };
+
+            // The staged object must be exactly what this session hashed: the
+            // checkpoint's bytes plus this call's. A surplus is an orphaned tail a
+            // write left behind after durably storing bytes it never checkpointed,
+            // so the digest would vouch for content the stored object does not
+            // hold. Fail the session closed here rather than promote it at the PUT.
+            let hashed_total = record
+                .committed_offset
+                .checked_add(written)
+                .ok_or_else(|| Error::Internal("upload size overflow".to_string()))?;
+            if backend_total != hashed_total {
+                warn!(
+                    "Upload session staged {backend_total} bytes but hashed {hashed_total}, failing closed"
+                );
+                let _ = self.delete_upload(namespace, session_id).await;
+                return Err(Error::DigestInvalid);
+            }
+
+            record.hash_state = BASE64_STANDARD.encode(hasher.checkpoint()?);
+            record.committed_offset = hashed_total;
+            record.last_activity = Utc::now();
+            record.short_chunk = self.min_chunk_size().is_some_and(|min| written < min);
+            self.write_session(namespace, session_id, &record).await?;
+
+            Ok((hasher, hashed_total))
+        }
+        .await;
+        // Best-effort, so a failed chunk can be retried at the same offset.
+        if appended.is_err() {
+            let _ = self.object.delete(&claim).await;
+        }
+        appended
     }
 
     #[instrument(skip(self))]

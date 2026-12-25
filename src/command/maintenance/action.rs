@@ -32,8 +32,13 @@ impl fmt::Display for WalkedStore {
     }
 }
 
+/// Access-entry reads and retires in flight at once within one target. Fixed
+/// rather than derived from `--concurrency`, which already bounds the walk.
+pub const ATIME_CONCURRENCY: usize = 16;
+
 /// One step of a target's access-entry compaction: the chunks to write, in
 /// order, and the entry and chunk keys to retire once they land.
+#[derive(Debug)]
 pub struct AtimeCompaction {
     pub chunks: Vec<(String, Bytes)>,
     pub retired: Vec<String>,
@@ -41,6 +46,7 @@ pub struct AtimeCompaction {
 
 /// A single mutation a maintenance check decided to perform, produced through
 /// an `ActionSink` and applied (or skipped, in dry-run) by the `Executor`.
+#[derive(Debug)]
 pub enum Action {
     DeleteOrphanBlob(Digest),
     RemoveBlobIndexLink {
@@ -139,6 +145,7 @@ pub enum Action {
 }
 
 /// A maintenance action that enqueues or deletes a job.
+#[derive(Debug)]
 pub enum JobAction {
     /// Enqueue a replication push for a tag diverging from or absent on a
     /// downstream, rather than pushing inline, so it gets the event path's

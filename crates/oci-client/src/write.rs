@@ -17,7 +17,10 @@ use angos_oci::response::{
 };
 use angos_oci::{Digest, MediaType};
 
-use crate::{Error, RegistryClient, denied_if_forbidden, parse_header, without_query};
+use crate::{
+    Error, RegistryClient, SMALL_BODY_LIMIT, denied_if_forbidden, parse_header, read_capped,
+    without_query,
+};
 
 /// A downstream upload session and the auth header that opened it, which the
 /// streamed `PUT` reuses since the session URL never challenges and a consumed
@@ -77,7 +80,7 @@ impl RegistryClient {
 
     /// Reads the `Location` response header, resolving a relative value (which
     /// OCI registries may return) against the response's final URL.
-    fn parse_location(response: &Response) -> Result<String, Error> {
+    fn parse_location(&self, response: &Response) -> Result<String, Error> {
         let location = response
             .headers()
             .get(LOCATION)
@@ -86,15 +89,16 @@ impl RegistryClient {
                 Error::Internal("upstream response is missing Location header".into())
             })?;
 
-        let base = response.url();
-        let joined = base
+        let joined = response
+            .url()
             .join(location)
             .map_err(|e| Error::Internal(format!("invalid Location header '{location}': {e}")))?;
-        // Following a cross-origin Location would carry the session's auth to
-        // a host the registry named, so a hostile upstream could harvest it.
-        if joined.origin() != base.origin() {
+        // Following a Location off the registry would carry the session's auth
+        // to a host the upstream named, so a hostile upstream could harvest it.
+        if !self.on_registry_origin(&joined) {
             return Err(Error::Denied(format!(
-                "upstream Location '{joined}' points to a different origin than {base}"
+                "upstream Location '{joined}' is off the registry's origin {}",
+                self.url
             )));
         }
         Ok(joined.to_string())
@@ -120,7 +124,7 @@ impl RegistryClient {
         }
 
         Ok(UploadSession {
-            url: Self::parse_location(&response)?,
+            url: self.parse_location(&response)?,
             auth,
         })
     }
@@ -173,7 +177,7 @@ impl RegistryClient {
         }
 
         Ok(Some(UploadSession {
-            url: Self::parse_location(&response)?,
+            url: self.parse_location(&response)?,
             auth,
         }))
     }
@@ -260,7 +264,7 @@ impl RegistryClient {
     /// rejection ([`REPLICATION_SUPERSEDED_CODE`], convergence), [`Error`] for
     /// any other 409 so the job retries or dead-letters.
     async fn classify_conflict(response: Response, op: &str) -> Result<(), Error> {
-        let body = response.bytes().await.ok();
+        let body = read_capped(response, SMALL_BODY_LIMIT).await.ok().flatten();
         let parsed: Option<ErrorResponse> =
             body.and_then(|body| serde_json::from_slice(&body).ok());
         match parsed.as_ref().and_then(ErrorResponse::first_code) {

@@ -71,6 +71,8 @@ username = "scanner"
 password = "..."                   # the scanner identity's password
 ```
 
+Both ends require the token, so the service answers no request without it.
+
 Then, with `grype` or `trivy` on `PATH`:
 
 ```bash
@@ -205,10 +207,11 @@ A new report supersedes the older ones, and retention reclaims them: `angos prun
 
 - **The scanner's database.** The service pulls Grype's database when it starts, refusing to start without one, and refreshes it once a day; a scan never updates it. Trivy refreshes its own during scans. Keep the scanner itself current: an old release is tied to a retired database feed and never finds a newer one.
 - **Trivy scans one image at a time.** It locks its cache directory, so the service ignores `max_concurrent_scans` for Trivy; run several services on several hosts to scan in parallel. Grype scans concurrently.
+- **Trivy's credentials name the registry alone.** The service writes the pull identity to a Docker configuration in its temporary directory and points Trivy there, so the identity never reaches the registry Trivy fetches its database from.
 - **The scanner service is stateless.** `POST /scan` with `{"namespace": ..., "digest": ...}` answers the SARIF report; the service holds only its pull identity and can be scaled or replaced independently of the registry.
 - **The report is a plain OCI artifact.** An empty config, one SARIF layer, `artifactType: application/sarif+json`, and the image as `subject`. Nothing is written under cosign's fallback tags, so nothing counts against `top_pushed` and `top_pulled` rankings.
 - **Only the registry's own scan job marks a report.** Angos keeps a referrer's `io.angos.scan.*` annotations in its referrer listing only when its scan job pushed it, so a client cannot forge a clean report. A report that arrives by replication or a pull-through fill lists without its severity counts, and the scan policy and retention of the registry that received it treat it like any other referrer.
-- **A scan is bounded by `timeout_secs`** (default 600) on the registry side; a scanner that overruns fails the job, which retries.
+- **Both sides bound a scan.** The service kills a scanner that runs past its own `timeout_secs` (default 540) and answers with the failure; the registry drops a request after `[global.scan]` `timeout_secs` (default 600), which kills that scan too. Either way the job fails and retries. Keep the service's bound below the registry's.
 
 ---
 

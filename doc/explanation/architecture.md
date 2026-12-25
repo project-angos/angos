@@ -195,7 +195,7 @@ v2/
 
 The two stores split this tree by content: the blob store holds the blob `data` files and the `_uploads/` session directories (the only current content under `v2/repositories/`), while the metadata store holds the blob-index reference keys under `v2/ref/` and the tag state under `v2/ns/`. Each reference key is an empty write-once object recording one link through which a namespace references the blob: `{namespace}!own` marks ownership (upload or mount), and each key under `{namespace}!r/` marks one referencing link.
 
-A tag is an ordered set of write-once entries: `{ord}` inverts the author's unix-millisecond timestamp so a listing yields newest first, `set` entries record a push and `del` entries a deletion (still naming the digest the tag held), and the newest entry group decides the tag's current state. Writers only append, so concurrent pushes and replicas never contend; last-writer-wins is a property of the key names. Scrub demotes superseded entries to a per-namespace `!hist/` prefix, keeping the hot listing at one entry per tag. The `!` terminator sorts below every character the name grammars admit, which keeps flat listings in true lexical order. `v2/gc/` holds the run markers that fence blob reclamation (see Write Coordination below).
+A tag is an ordered set of write-once entries: `{ord}` inverts the author's unix-millisecond timestamp so a listing yields newest first, `set` entries record a push and `del` entries a deletion (still naming the digest the tag held), and the newest entry group decides the tag's current state. Writers only append, so concurrent pushes and replicas never contend; last-writer-wins is a property of the key names. Scrub demotes superseded entries to a per-namespace `!hist/` prefix, and a deleted tag's lone `del` entry once it is older than `gc_grace_secs`, keeping the hot listing at one entry per live tag. The `!` terminator sorts below every character the name grammars admit, which keeps flat listings in true lexical order. `v2/gc/` holds the run markers that fence blob reclamation and orphan-revision deletes (see Write Coordination below).
 
 A stored manifest revision is one immutable record under `{namespace}!rev/`: its existence makes the digest resolvable and its body carries the media type and creation time. A referrer is one record per (subject, referrer) under `{namespace}!sub/`, whose body is the referring manifest's descriptor. Access times are append-only entries under `{namespace}!atime/`, named like tag entries (`{ord}` inverts the stamp's millisecond timestamp, `{suffix}` hashes the client identity) with a body recording who pulled and when, so none of the write-once shapes ever mutate, which is what makes them cacheable without staleness. `v2/cat/` holds one empty key per namespace, written by whoever creates content in it, so the catalog serves ordered pages straight off its listing alone. The `!` terminator lets nested repositories such as `a` and `a/b` coexist on FS.
 
@@ -322,7 +322,7 @@ Embedded policy engine for:
 Notify external systems on registry operations:
 - Three delivery policies: `required` (blocks response), `optional` (best-effort), `async` (fire-and-forget)
 - Scoped to specific repositories with regex filters
-- HMAC-signed payloads when a token is configured
+- HMAC-signed, timestamped payloads when a `signing_secret` is configured
 
 ### Multiple OIDC Providers
 

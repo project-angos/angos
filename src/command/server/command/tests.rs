@@ -9,13 +9,13 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::server::command::ServiceListener;
 use crate::command::server::listeners::tls::tests::{build_config, init_crypto_provider};
-use crate::command::server::server_context::tests::create_test_event;
 use crate::command::server::{Command, ServerContext};
 use crate::configuration::Configuration;
 use crate::jobs::Queue;
 use crate::jobs::store::{ClaimMode, JobEnvelope, JobStore};
 use crate::metrics_provider::initialize_metrics;
 use crate::test_fixtures::configuration::parse_config;
+use crate::test_fixtures::events::create_test_event;
 
 // These tests build real filesystem stores, so the returned `TempDir` values
 // must be kept alive for as long as the config is used. `extra` is appended

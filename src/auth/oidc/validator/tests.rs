@@ -526,6 +526,7 @@ fn a_bearer_token_never_leaves_the_issuer_origin() {
         "https://keys.example.com/openid/v1/jwks",
         "https://kubernetes.default.svc:8443/openid/v1/jwks",
         "http://kubernetes.default.svc/openid/v1/jwks",
+        "blob:https://kubernetes.default.svc/openid/v1/jwks",
     ] {
         assert_eq!(
             issuer_bearer_token(&provider, url).unwrap(),

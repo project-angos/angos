@@ -18,9 +18,11 @@ use crate::configuration::Configuration;
 use crate::identity::{AuthMethod, ClientIdentity};
 use crate::metrics_provider::metrics_provider;
 use angos_cache::Cache;
+use angos_cache::memory::Backend as MemoryCacheBackend;
 use angos_mtls_client::build_client;
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     #[serde(default)]
     pub identity: HashMap<String, basic_auth::Config>,
@@ -48,7 +50,7 @@ fn record_attempt(method: &str, outcome: &str) {
 }
 
 impl Authenticator {
-    pub fn new(config: &Configuration, cache: &Arc<Cache>) -> Result<Self, Error> {
+    pub fn new(config: &Configuration) -> Result<Self, Error> {
         let auth_config = &config.auth;
         reject_provider_name_collision(auth_config)?;
 
@@ -58,22 +60,22 @@ impl Authenticator {
                 .as_ref()
                 .map(|config| TokenValidator::new(config, auth_config))
                 .transpose()?,
-            oidc_validators: Self::build_oidc_validators(auth_config, cache)?,
+            oidc_validators: Self::build_oidc_validators(auth_config)?,
             basic_auth_validator: BasicAuthValidator::new(&auth_config.identity)?,
         })
     }
 
-    fn build_oidc_validators(
-        auth_config: &AuthConfig,
-        cache: &Arc<Cache>,
-    ) -> Result<Vec<OidcValidator>, Error> {
+    /// The validators trust what their cache holds, so it stays in-process:
+    /// whoever can write to a shared one could plant a signing key.
+    fn build_oidc_validators(auth_config: &AuthConfig) -> Result<Vec<OidcValidator>, Error> {
+        let cache = Arc::new(Cache::Memory(MemoryCacheBackend::new()));
         let mut validators = Vec::with_capacity(auth_config.oidc.len());
         for (name, oidc_config) in &auth_config.oidc {
             validators.push(OidcValidator::new(
                 name.clone(),
                 oidc_config,
                 build_oidc_client(name, oidc_config)?,
-                Arc::clone(cache),
+                Arc::clone(&cache),
             ));
         }
         validators.sort_by(|a, b| a.provider_name.cmp(&b.provider_name));
@@ -292,15 +294,7 @@ mod tests {
         empty_parts, parts_with_authorization, parts_with_basic_auth,
     };
     use crate::test_fixtures::webhook::{ca_bundle_pem, client_cert_pem, client_key_pem};
-    use angos_cache::Config as CacheConfig;
     use angos_secret::Secret;
-
-    fn build_validators(config: &Configuration) -> Result<Vec<OidcValidator>, Error> {
-        Authenticator::build_oidc_validators(
-            &config.auth,
-            &CacheConfig::Memory.to_backend().unwrap(),
-        )
-    }
 
     /// The Basic username field selects the provider, so the two names cannot
     /// both be honoured and the collision is a configuration mistake.
@@ -317,8 +311,7 @@ mod tests {
         "#,
         );
 
-        let cache = CacheConfig::Memory.to_backend().unwrap();
-        let Err(error) = Authenticator::new(&config, &cache) else {
+        let Err(error) = Authenticator::new(&config) else {
             panic!("a colliding name must be refused at startup");
         };
         assert!(
@@ -353,7 +346,10 @@ mod tests {
             let config = load_config(&format!(
                 "[auth.oidc.kube]\nissuer = \"https://kubernetes.default.svc\"\n{settings}"
             ));
-            assert!(build_validators(&config).is_ok(), "{settings}");
+            assert!(
+                Authenticator::build_oidc_validators(&config.auth).is_ok(),
+                "{settings}"
+            );
         }
     }
 
@@ -387,7 +383,7 @@ mod tests {
             let config = load_config(&format!(
                 "[auth.oidc.kube]\nissuer = \"https://kubernetes.default.svc\"\n{setting}"
             ));
-            let Err(error) = build_validators(&config) else {
+            let Err(error) = Authenticator::build_oidc_validators(&config.auth) else {
                 panic!("{setting} must be refused");
             };
             assert!(
@@ -409,7 +405,7 @@ mod tests {
         "#,
         );
 
-        let names: Vec<String> = build_validators(&config)
+        let names: Vec<String> = Authenticator::build_oidc_validators(&config.auth)
             .unwrap()
             .into_iter()
             .map(|validator| validator.provider_name)
@@ -420,8 +416,7 @@ mod tests {
     #[tokio::test]
     async fn test_authenticate_request_preserves_client_ip() {
         metrics_provider::initialize_metrics();
-        let cache = CacheConfig::Memory.to_backend().unwrap();
-        let authenticator = Authenticator::new(&minimal_config(), &cache).unwrap();
+        let authenticator = Authenticator::new(&minimal_config()).unwrap();
 
         let identity = authenticator
             .authenticate_request(&empty_parts(), Some("192.168.1.100:8080".parse().unwrap()))
@@ -468,7 +463,8 @@ mod tests {
     fn authenticator_with(providers: &str) -> Authenticator {
         Authenticator {
             token_validator: None,
-            oidc_validators: build_validators(&load_config(providers)).unwrap(),
+            oidc_validators: Authenticator::build_oidc_validators(&load_config(providers).auth)
+                .unwrap(),
             basic_auth_validator: BasicAuthValidator::new(&HashMap::new()).unwrap(),
         }
     }

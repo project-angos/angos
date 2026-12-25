@@ -119,6 +119,7 @@ impl Command {
             &self.metadata_store,
             self.repositories.clone(),
             self.sink.as_ref(),
+            self.concurrency,
         )
         .await?;
         orphan_jobs::sweep_orphan_jobs(
@@ -131,8 +132,7 @@ impl Command {
 
         if let Some(registry) = &self.registry {
             registry.shutdown().await;
-            // Reap the run markers blob reclamation released and that have
-            // since expired: a writer only reaps those covering its digests.
+            // Reap the run markers whose process stopped before deleting them.
             self.metadata_store.gc_reap_expired().await?;
         }
         info!(
@@ -226,8 +226,7 @@ mod tests {
             .unwrap();
         let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
         let parsed: Digest = digest.parse().unwrap();
-        // An older version's bare name, and a name spelling a range no writer
-        // asks about, so no writer would ever reap it.
+        // An older version's bare name, and a name spelling its range.
         let expired_markers = [
             format!("{GC_ROOT}/expired-run"),
             format!(
@@ -256,7 +255,7 @@ mod tests {
         }
 
         // Real run: the junk is quarantined with its bytes preserved, and the
-        // expired run markers reaped rather than left to the next writer.
+        // expired run markers reaped.
         let mut real = Command::new(&options(false, 4), &config).await.unwrap();
         real.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_err());

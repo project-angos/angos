@@ -561,9 +561,10 @@ inline, one entry per stamped pull.
 ### A New Transient Response
 
 A write racing an active reclamation answers `503 RECLAMATION_IN_PROGRESS`
-with `Retry-After`, where previous versions blocked on a lock. Clients that
-honour `Retry-After` (docker, containerd, oras) retry without intervention;
-custom clients should treat it as retryable rather than fatal.
+with `Retry-After`, where previous versions blocked on a lock. oras and crane
+back off and retry. docker and containerd retry once without waiting, and
+podman does not retry, so a push that fails this way needs running again.
+Custom clients should treat it as retryable rather than fatal.
 
 ### Backend Requirements
 
@@ -1059,3 +1060,134 @@ answers a `5xx` or `429`; a `404`, `401` or `403` still answers `404`. See
 
 **Who is affected:** scripts and alerts that read a pull-through `404` as an
 upstream outage, or treat a `5xx` from Angos as its own failure.
+
+---
+
+## 1.14.x → 1.15.0
+
+### Unknown Configuration Keys Are Refused (Breaking Change)
+
+A key Angos does not know fails the load at the top level, among the keys of
+`[global]` and `[repository.<name>]`, in `[auth.*]`, `[event_webhook.<name>]`
+and `[global.scan]`, and in every `access_policy`, `scan` and `index` table.
+Earlier releases ignored it, so a misspelled key dropped the setting it named
+while `angos validate` reported the file valid: a misspelled `rules` under an
+`access_policy` with `default = "allow"` admitted every request. See
+[Configuration Sources](../reference/configuration.md#configuration-sources).
+
+**Who is affected:** configurations carrying a misspelled key, or a retired one
+such as `[global] enable_redirect` or `atime_audit_window_secs`,
+`access_policy.default_allow`, `[auth.oidc.<name>] provider` or
+`[auth.webhook.<name>] cache_ttl`, in those sections. The registry refuses to
+start on one, and a reload carrying one keeps the previous configuration.
+
+#### Migration
+
+Before rolling out, run the new release's `angos validate` against your
+configuration; it names the first unknown key it meets. Correct or remove each
+one. `[metadata_store]` keeps accepting its retired keys, and the registry skips
+a `[scanner]` section.
+
+### Scanner Tokens Are Required (Breaking Change)
+
+The scanner service refuses to start without `[scanner] token`, and the
+registry refuses a `[global.scan]` table without `token`. Both used to be
+optional, and a scanner service without one answered every scan request.
+
+**Who is affected:** scanner deployments that set no token on either side.
+
+#### Migration
+
+Set the same secret as `[scanner] token` on the scanner host and as
+`[global.scan] token` on the registry before rolling out. See
+[Scan Images](scan-images.md).
+
+### Replication Jobs Get 24 Runs (Breaking Change)
+
+A replication job dead-letters after 24 runs, whatever `[global.job_queue]
+max_attempts` says, and the default `retry_backoff_max_ms` rises from 10
+seconds to 5 minutes. Together they keep a replicated push or delete retrying
+through a downstream outage of about an hour, where the defaults used to
+dead-letter it after about 3 seconds.
+
+**Who is affected:** deployments that lowered or raised `max_attempts` to tune
+replication, and those relying on the 10-second backoff ceiling for cache-fill
+or scan retries.
+
+#### Migration
+
+None for replication. Set `retry_backoff_max_ms = 10000` under
+`[global.job_queue]` to keep the old ceiling for the other queues.
+
+### Event Webhook Signatures Need a `signing_secret` (Breaking Change)
+
+An event delivery carries `X-Registry-Signature-256` only when its
+`[event_webhook.<name>]` sets `signing_secret`. The registry used to sign with
+`token`, which the same request carries, so whoever saw one delivery could forge
+others. The signature now covers `"{timestamp}.{body}"` instead of the body
+alone, with the timestamp in the new `X-Registry-Timestamp` header.
+
+**Who is affected:** receivers verifying `X-Registry-Signature-256`, which refuse
+every delivery until you update them. Under the `required` policy a refused
+delivery fails the client operation. Receivers checking only the bearer token
+need no change.
+
+#### Migration
+
+1. Update each verifying receiver to check the new signature with a new secret,
+   as in [Verify Signatures](configure-event-webhooks.md#verify-signatures).
+   Until you upgrade the registry, let it accept the old signature too.
+2. Upgrade Angos with that secret as `signing_secret` on the webhook. It must
+   differ from `token`, which stays the bearer token.
+3. Stop accepting the old signature.
+
+### An Authorization Webhook Outage Is a `503`, Not a `401`
+
+A request whose authorization webhook times out, cannot be reached, or answers
+anything but `2xx`, `401` or `403` fails with `503 PROVIDER_UNAVAILABLE`. It used
+to answer `401`, with the webhook's URL in the message and a challenge that sent the
+client to sign in again. Angos still refuses the request.
+
+**Who is affected:** scripts and alerts that read a `401` as a webhook outage.
+
+### Mirrored Images Need an Index Policy to Be Browsed (Breaking Change)
+
+In a pull-through repository, opening an image's filesystem fetches and
+indexes its layers only when the repository has an `index` table, its own or
+`[global.index]`. Without one, the layer entries endpoint answers
+`404 BLOB_UNKNOWN` for a layer that has no listing. It used to accept every
+request, so any reader could have the registry fetch and index every layer the
+upstream holds. The endpoint still serves a stored listing until `angos scrub`
+or `angos reconcile index` reclaims it. Hosted repositories keep indexing on
+first open.
+
+**Who is affected:** deployments browsing the images of a pull-through
+repository in the web UI without an index policy.
+
+#### Migration
+
+Give each such repository an `index` table. `default = "skip"` keeps the
+earlier behaviour, indexing an image only when someone opens it:
+
+```toml
+[repository."hub".index]
+default = "skip"
+```
+
+### Small Upload Chunks Are Refused on S3 (Breaking Change)
+
+An S3 blob store announces `multipart_part_size` as `OCI-Chunk-Min-Length`, and
+answers `400 BLOB_UPLOAD_INVALID` to a `PATCH` shorter than that when the one
+before it was short too. Each such chunk made Angos download and upload again
+the bytes S3 held for the upload. See
+[Minimum Chunk Size](../explanation/storage-backends.md#minimum-chunk-size).
+
+**Who is affected:** clients that ignore the header and push a blob in several
+chunks smaller than `multipart_part_size`, 50 MiB by default. `docker push` and
+other clients that send a blob in one request are not, nor are filesystem blob
+stores.
+
+#### Migration
+
+Raise the client's chunk size to `multipart_part_size`, or lower
+`multipart_part_size` to the client's chunk size, 5 MiB at the least.

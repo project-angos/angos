@@ -76,6 +76,10 @@ Start a new blob upload. Returns `202 Accepted` with a `Location` header pointin
 session, or `201 Created` when the blob is already available or was uploaded by this request
 (see `digest` / `mount` below).
 
+On an S3 blob store every upload-session response carries `OCI-Chunk-Min-Length`, set to
+`multipart_part_size`: the smallest chunk Angos takes in a `PATCH` that is not the upload's last. A
+filesystem store has no minimum and sends no header.
+
 Query parameters:
 - `digest` - Return the existing blob (returns `201 Created`) when the requested namespace already
   owns it. Otherwise, a request declaring a `Content-Length` carries the blob as its body and
@@ -122,7 +126,9 @@ Get upload status.
 PATCH /v2/{namespace}/blobs/uploads/{uuid}
 ```
 
-Upload a chunk. Use `Content-Range` for the chunk range, spelled `<start>-<end>` as the specification defines it, and `Content-Length` for the exact chunk size. The `bytes=` unit belongs to the `Range` header and is rejected here. A `Content-Range` must resume at the committed offset and, when it names a last byte, must agree with the `Content-Length` sent with it; either mismatch returns `416 Range Not Satisfiable` before a byte is committed. A missing `Content-Length` is accepted as a chunked upload streamed to EOF, and a chunked body that does not fill the window it announced returns `416` and cancels the session; an invalid `Content-Length` returns `400 Bad Request`. A body shorter than the `Content-Length` it declared commits what arrived and answers `202` with the bytes actually committed in `Range`, leaving the closing `PUT` to refuse the digest. An upload whose cumulative size exceeds `global.max_blob_size` is rejected with `BLOB_UPLOAD_INVALID` (HTTP 413).
+Upload a chunk. Use `Content-Range` for the chunk range, spelled `<start>-<end>` as the specification defines it, and `Content-Length` for the exact chunk size. The `bytes=` unit belongs to the `Range` header and is rejected here. A `Content-Range` must resume at the committed offset and, when it names a last byte, must agree with the `Content-Length` sent with it; either mismatch returns `416 Range Not Satisfiable` before a byte is committed. Of two `PATCH` requests racing at one offset, only the first writes; the other returns `416` without writing a byte. A missing `Content-Length` is accepted as a chunked upload streamed to EOF, and a chunked body that does not fill the window it announced returns `416` and cancels the session; an invalid `Content-Length` returns `400 Bad Request`. A body shorter than the `Content-Length` it declared commits what arrived and answers `202` with the bytes actually committed in `Range`, leaving the closing `PUT` to refuse the digest. An upload whose cumulative size exceeds `global.max_blob_size` is rejected with `BLOB_UPLOAD_INVALID` (HTTP 413).
+
+On an S3 blob store, once a `PATCH` was shorter than `OCI-Chunk-Min-Length`, a further non-empty `PATCH` that does not declare at least that length returns `400 Bad Request` with `BLOB_UPLOAD_INVALID`. The session stays open, so the client can still send the rest of the blob in the closing `PUT`, whose body may have any size.
 
 ```
 PUT /v2/{namespace}/blobs/uploads/{uuid}?digest={digest}
@@ -257,7 +263,7 @@ List manifests that reference a subject digest.
 
 Query parameters:
 - `artifactType` - Filter by artifact type
-- `last` - Pagination marker. The specification paginates this endpoint through the `Link` header alone, so this is the cursor Angos puts in the `Link` it advertises rather than one a client composes; it takes no page-size parameter, and Angos sizes the page at 150
+- `last` - Pagination marker. The specification paginates this endpoint through the `Link` header alone, so this is the cursor Angos puts in the `Link` it advertises rather than one a client composes; it takes no page-size parameter, and Angos sizes the page at 150 entries or fewer
 
 A malformed request is rejected with `DIGEST_INVALID` (HTTP 400): a digest that is not valid syntax, or an `artifactType` that is not a media type. A registry serving this endpoint must never answer `404` to it, so an unreadable request is a bad one rather than an unserved path, unlike the other listings.
 
@@ -265,7 +271,7 @@ Referrers a client recorded under the fallback tag (`<algorithm>-<hex>`, an inde
 
 On a pull-through repository the listing merges the upstream's referrers with the cached ones, since nothing fills a referrer index on its own and an uncached subject would otherwise report none. An upstream that cannot be reached is left out rather than failing the request, so the cached referrers are still served. The `artifactType` filter is applied to both.
 
-A subject with more referrers than the page size is served one page at a time, with the next page advertised in a `Link` header carrying `rel="next"`; the link repeats the `artifactType` filter so following it keeps the listing filtered, percent-encoding it so a `+json` suffix survives the round trip. A page holds 150 entries whenever that many matches remain: the candidates resolve until it is filled, so a filter that drops a long stretch makes a page cost more reads rather than answer short.
+A subject with more referrers than the page size is served one page at a time, with the next page advertised in a `Link` header carrying `rel="next"`; the link repeats the `artifactType` filter so following it keeps the listing filtered, percent-encoding it so a `+json` suffix survives the round trip. A page holds 150 entries whenever that many matches remain: the candidates resolve until it is filled, so a filter that drops a long stretch makes a page cost more reads rather than answer short. A page also ends before the entry whose annotations would carry their total past `max_manifest_size`, so it fits in one manifest, though it always holds its first entry, annotations whole.
 
 Merging a pull-through listing needs both sides whole, so each page re-reads the upstream's referrers in full: paginating a widely referenced subject on a mirror costs one upstream enumeration per page.
 
@@ -410,7 +416,6 @@ times are read for the served revisions alone, with the fan-out set by `listing_
       "parents": [
         {
           "digest": "sha256:def456...",
-          "tags": ["latest"],
           "platform": {"os": "linux", "architecture": "amd64"}
         }
       ],
@@ -424,11 +429,14 @@ times are read for the served revisions alone, with the fan-out set by `listing_
       "last_pulled_at": "2026-01-02T08:30:00Z"
     }
   ],
+  "parent_tags": {
+    "sha256:def456...": ["latest"]
+  },
   "total": 1
 }
 ```
 
-`tags` is in ascending order. `parents` and `referrers` are omitted when empty; `pushed_at` and `last_pulled_at` are omitted when not recorded.
+`tags` is in ascending order. `parents` names each parent once, however many times the parent lists the revision, and `parent_tags` holds the tags of every tagged parent the served revisions name, once each. The response omits `parents`, `referrers` and `parent_tags` when empty, and `pushed_at` and `last_pulled_at` when not recorded.
 
 ### List Pulls
 
@@ -486,15 +494,27 @@ the Linux `capabilities` its `security.capability` extended attribute permits, s
 holds credentials, its `secrets`.
 The first request for a layer that was never indexed enqueues the index job and answers
 `202 Accepted` with `{"status": "indexing"}`; ask again once it ran. A layer the job cannot
-walk, one that is not a tar stream, holds a malformed archive or runs past `max_index_size` or
-`max_index_entries`, answers `422 Unprocessable Entity` with an `UNSUPPORTED` error that says
+walk, one that is not a tar stream, holds a malformed archive, names a path or link target
+longer than 4096 bytes, or runs past `max_index_size` or `max_index_entries`, answers
+`422 Unprocessable Entity` with an `UNSUPPORTED` error that says
 why, and keeps that answer until `angos reconcile index --force` walks it again or a reclaim
-drops its listing. On a pull-through
-namespace, a layer the upstream has and the cache does not is fetched first, behind the
-same `202`. A listing an older version wrote, its `content` missing or judged by older
+drops its listing. A layer the namespace does not own is `404`, like the blob itself.
+
+On a pull-through namespace, the request starts work only when the repository has an
+[index policy](configuration.md#index-repositorynamespaceindex), its own or `[global.index]`,
+whatever that policy's `default` and `rules` say: a layer the upstream has and the cache does
+not is then fetched first, behind the same `202`. Without a policy, a layer that has no listing
+is `404 BLOB_UNKNOWN`, whether the cache holds it or not, and the request neither reaches the
+upstream nor enqueues a job.
+
+A listing an older version wrote, its `content` missing or judged by older
 rules, is served as it is, with `refreshing` set, while an index job walks the layer again;
-ask again until it is not. A layer the namespace does not own is `404`, like the blob
-itself. The listing is gzipped for a client whose `Accept-Encoding` takes it.
+ask again until it is not. On a pull-through namespace without an index policy no job runs, so
+`refreshing` stays unset.
+
+The listing is gzipped for a client whose `Accept-Encoding` takes it. It carries a weak
+`ETag` that changes when a newer version indexes the layer again, and a request whose
+`If-None-Match` names it gets `304 Not Modified` with no body.
 
 **Response:**
 ```json
@@ -521,9 +541,9 @@ A file's `mime_type` is `application/x-executable` for an ELF binary and
 `application/x-pem-file` for one opening with a PEM block, otherwise follows the extension, then the interpreter of a `#!` line, and falls back to `text/plain`, or
 `application/octet-stream` when its first 8 KiB hold a NUL byte.
 
-`secrets` lists, in line order, each credential anywhere in a text file, one whose first
-8 KiB hold no NUL byte, as its `kind` and the `line` it is on from 1; a line is read up to
-its first 64 KiB:
+`secrets` lists, in line order, the first 100 credentials anywhere in a text file, one whose
+first 8 KiB hold no NUL byte, each as its `kind` and the `line` it is on from 1; a line is
+read up to its first 64 KiB:
 
 - `private-key`: a PEM, OpenSSH or PGP private key block opening a line or set as a JSON
   `private_key`, with base64 key material after its `BEGIN` line.
@@ -553,10 +573,14 @@ target. The content type is the listing's media type, guessed from the name for 
 without one, and `download` adds a `Content-Disposition: attachment` header. A
 `Range: bytes=…` header gets `206 Partial Content` with that part of the file only. The
 response carries `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so
-an HTML or SVG file opened from a link runs no script on the registry's origin. A gzipped
-layer is decoded from the nearest of the checkpoints the index job recorded, every 4 MiB of
-output, rather than from its start. A path that is not a file, or a layer not yet indexed,
-is `404`.
+an HTML or SVG file opened from a link runs no script on the registry's origin. JavaScript
+goes out as `text/plain`, so no page there can load it as a script either. A gzipped
+layer is decoded from the nearest of the checkpoints the index job recorded, at the first
+deflate block boundary past every 4 MiB of output, rather than from its start. A read that
+starts more than 64 MiB of output past that checkpoint, which only a layer compressed into
+blocks that long has, is `422`. At most 64 such decodes run at once, the next requests
+waiting their turn, and the registry cuts short the body of a client that reads nothing for
+30 s. A path that is not a file, or a layer not yet indexed, is `404`.
 
 ### Layer File Details
 
@@ -573,7 +597,7 @@ the libraries are read, each capped at 1 MiB, so any binary costs a few small re
 `-----BEGIN CERTIFICATE-----` line gets `certificates`: every PEM block of its first 4 MiB in
 order, a certificate with its subject, issuer, validity and DNS and IPv4 names, anything else
 by its label. Any other file answers `{}`. A path that is not a file, or a layer not yet
-indexed, is `404`.
+indexed, is `404`, and a read too far past a checkpoint `422`, as for the file endpoint.
 
 **Response:**
 ```json
@@ -688,10 +712,10 @@ rejection rules as `GET /v2/_angos/jobs/list`.
       "id": "123e4567-e89b-12d3-a456-426614174000",
       "kind": "replication.push_manifest",
       "lock_key": "replication.push.backup:library/nginx:latest",
-      "attempts": 5,
-      "max_attempts": 5,
+      "attempts": 23,
+      "max_attempts": 24,
       "created_at": "2026-01-01T12:00:00Z",
-      "failed_at": "2026-01-01T12:30:00Z",
+      "failed_at": "2026-01-01T13:07:00Z",
       "last_error": "..."
     }
   ],

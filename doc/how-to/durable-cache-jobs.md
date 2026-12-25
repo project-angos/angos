@@ -94,7 +94,7 @@ finish on the components they started with.
 | Flag                         | Default   | Description                                            |
 |------------------------------|-----------|--------------------------------------------------------|
 | `--queue <name>`             | `cache` and `replication` | Queue to drain. With no `--queue` the worker drains both the `cache` (pull-through cache-fill) and `replication` queues, each on its own pool. Repeatable (`--queue cache --queue replication`) to scale or isolate queues independently. |
-| `--poll-interval <duration>` | `1s`      | Minimum wait between claim attempts when no ready job is found. If the queue contains only backed-off envelopes, the worker extends the wait up to the soonest `not_before` (capped at 1 minute, or `--poll-interval` if it is larger) to avoid polling-storm cost. |
+| `--poll-interval <duration>` | `1s`      | Minimum wait between claim attempts when no ready job is found. While the queue stays empty, the wait doubles up to 15 seconds (or `--poll-interval` if it is larger), plus jitter, so a new job can wait that long. If the queue contains only backed-off envelopes, the worker extends the wait up to the soonest `not_before` (capped at 1 minute, or `--poll-interval` if it is larger) to avoid polling-storm cost. |
 
 ### Example: server + worker pods
 
@@ -170,10 +170,12 @@ of queue depth. `pending_refresh_interval_secs` is enforced to be ≥ 5 at
 config load (sub-5s ticks induce LIST storms on S3).
 
 **Backoff schedule:** Failed jobs are retried with exponential backoff:
-`min(100 ms × 2^attempts, 10 s)`, where `attempts` counts the failures so
-far. With the default 5-attempt budget a job retries 4 times with delays of
+`min(100 ms × 2^attempts, 5 min)`, where `attempts` counts the failures so
+far, including runs whose worker died before they finished.
+With the default 5-attempt budget a job retries 4 times with delays of
 200 ms, 400 ms, 800 ms and 1.6 s (3 seconds total) before being moved to the
-dead-letter queue.
+dead-letter queue. Replication jobs get 24 runs instead, so their retries
+span a downstream outage of about an hour.
 
 **Write path:** Enqueue, complete, retry, and dead-letter are ordered
 idempotent writes with no transaction, on any metadata-store backend. Workers

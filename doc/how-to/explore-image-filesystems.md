@@ -25,7 +25,7 @@ A listing an older version wrote may lack the files' digests, media types or sec
 
 ## Step 1: Open an Image
 
-Open any image manifest in the web UI. Its page ends with a Filesystem panel. An image nobody indexed yet shows "Indexing" while the registry, or a worker, walks its layers; a few seconds for a small image, longer for a large one.
+Open any image manifest in the web UI. Its page ends with a Filesystem panel. An image nobody indexed yet shows "Indexing" while the registry, or a worker, walks its layers; a few seconds for a small image, longer for a large one. In a pull-through repository, this takes an [index policy](#step-5-index-on-push); without one the panel says the image has no listing.
 
 ## Step 2: Browse
 
@@ -101,6 +101,8 @@ default = "index"
 
 An `index` table is a policy shaped like an access policy, the same as a `scan` table: `default` is `index` or `skip`, `skip` when absent, and `rules` over the [retention variables](../reference/cel-expressions.md#retention-policy-variables) give a matching image the opposite, judged as the image lands under its pushed tags and again by `reconcile index`. `rules = ["image.tag == 'latest' || top_pulled(20)"]` with no `default` indexes the tags people open and leaves the rest to their first open.
 
+A pull-through repository indexes nothing without an `index` table, its own or the global one, not even on first open, so that a reader cannot have the registry fetch and index every layer of the upstream. `default = "skip"` is enough to index its images on first open.
+
 Each image manifest pushed there, or stored by a cache miss in a pull-through repository, enqueues one `index` job per layer. `angos worker` drains the queue, sized by `max_concurrent_index_jobs` (default 4, a job inflating one layer on one core), and the server drains it in-process without a durable queue. The jobs list under the `index` queue of the Jobs page.
 
 ## Step 6: Index What Was Already There
@@ -113,7 +115,7 @@ angos -c config.toml reconcile index
 
 It enqueues one job per tar layer without a listing, a shared layer once, and reclaims the listings of the layers no image an index policy applies to uses; `--dry-run` lists both, and `--force` walks every layer again. The server or a worker drains the jobs as usual.
 
-To stop indexing a repository, drop its `index` table, or give it `default = "skip"` under a global policy, and run the same command: the listings its images accumulated go, while any image still indexes itself the first time someone opens its filesystem.
+To stop indexing a repository, drop its `index` table, or give it `default = "skip"` under a global policy, and run the same command: the listings its images accumulated go, while any image still indexes itself the first time someone opens its filesystem, except in a pull-through repository left without an index policy.
 
 ---
 

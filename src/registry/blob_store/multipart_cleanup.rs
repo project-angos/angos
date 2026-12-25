@@ -17,6 +17,7 @@ use crate::registry::keys::{NamespaceExt, REPOS_ROOT};
 const ORPHAN_PROBE_CONCURRENCY: usize = 16;
 
 /// A multipart upload with no live session, eligible to be aborted.
+#[derive(Debug)]
 pub struct OrphanMultipartUpload {
     pub key: String,
     pub upload_id: String,

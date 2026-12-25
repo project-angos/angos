@@ -3,7 +3,7 @@ target
 .git
 
 # The UI's dependencies and build output are produced inside the image. A host
-# copy is the wrong architecture and makes build.rs skip `npm install`.
+# copy is the wrong architecture and makes build.rs skip `npm ci`.
 ui/node_modules
 ui/build
 ui/.svelte-kit

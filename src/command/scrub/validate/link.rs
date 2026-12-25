@@ -4,17 +4,20 @@
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::TryStreamExt;
-use futures_util::stream::TryChunksError;
+use futures_util::stream::{self, StreamExt, TryChunksError, TryStreamExt};
 use tracing::{debug, warn};
 
 use angos_oci::{Digest, Manifest, Namespace, Tag};
 
 use crate::command::maintenance::Error;
-use crate::command::maintenance::action::{Action, AtimeCompaction, WalkedStore};
+use crate::command::maintenance::action::{
+    ATIME_CONCURRENCY, Action, AtimeCompaction, WalkedStore,
+};
 use crate::command::scrub::validate::Validator;
 use crate::registry::Error as RegistryError;
-use crate::registry::keys::{NamespaceExt, TagEntry, atime_entry_name, parse_atime_entry};
+use crate::registry::keys::{
+    DigestExt, NamespaceExt, TagEntry, atime_entry_name, parse_atime_entry,
+};
 use crate::registry::manifest::referenced_digests;
 use crate::registry::metadata_store::access_time::ATIME_CHUNK_CAP;
 use crate::registry::metadata_store::{AccessEntry, LIST_PAGE, LinkKind, PullHistoryConfig};
@@ -27,7 +30,7 @@ impl Validator {
         namespace: &Namespace,
         tag: &Tag,
     ) -> Result<(), Error> {
-        if !self.claim(format!("tag-entries:{namespace}:{tag}")) {
+        if !self.claim(&format!("tag-entries:{namespace}:{tag}")) {
             return Ok(());
         }
         self.demote_superseded_entries(namespace, tag).await?;
@@ -48,7 +51,8 @@ impl Validator {
     /// Demote entries superseded by the tag's winner group to the `!hist/`
     /// prefix. The whole lowest-ordinal group stays, so a same-millisecond tie
     /// is never split, and each strictly older candidate is age-gated so a
-    /// racing push's entry is out of scope.
+    /// racing push's entry is out of scope. A lone tombstone past the grace
+    /// goes last, once no entry it supersedes is left to win in its place.
     async fn demote_superseded_entries(
         &self,
         namespace: &Namespace,
@@ -57,6 +61,8 @@ impl Validator {
         let dir = namespace.tag_entry_dir(tag);
         let mut names = self.metadata_store.object_store().list_in_order(&dir);
         let mut winner_ord = None;
+        let mut group = Vec::new();
+        let mut superseded_kept = false;
         while let Some(name) = names.try_next().await.map_err(RegistryError::from)? {
             let Ok(entry) = name.parse::<TagEntry>() else {
                 continue;
@@ -65,15 +71,28 @@ impl Validator {
             // is the winner group's.
             let winner = *winner_ord.get_or_insert(entry.ord());
             if entry.ord() <= winner {
+                group.push((entry, name));
                 continue;
             }
             if self.younger_than_grace(&format!("{dir}/{name}")).await? {
+                superseded_kept = true;
                 continue;
             }
             self.emit(Action::DemoteTagEntry {
                 namespace: namespace.clone(),
                 tag: tag.clone(),
                 entry_name: name,
+            })
+            .await?;
+        }
+        if let [(TagEntry::Deletion { .. }, name)] = group.as_slice()
+            && !superseded_kept
+            && !self.younger_than_grace(&format!("{dir}/{name}")).await?
+        {
+            self.emit(Action::DemoteTagEntry {
+                namespace: namespace.clone(),
+                tag: tag.clone(),
+                entry_name: name.clone(),
             })
             .await?;
         }
@@ -97,7 +116,7 @@ impl Validator {
         ) else {
             return Ok(());
         };
-        if !self.claim(format!("atime-entries:{dir}")) {
+        if !self.claim(&format!("atime-entries:{dir}")) {
             return Ok(());
         }
         let history = self.metadata_store.settings.pull_history;
@@ -131,14 +150,25 @@ impl Validator {
             .await
             .map_err(|TryChunksError(_, e)| RegistryError::from(e))?
         {
+            // `buffered` keeps the newest-first order the gates below count in.
+            let reads: Vec<_> = stream::iter(page.into_iter().filter_map(|name| {
+                let at = parse_atime_entry(&name)?;
+                Some((name, at))
+            }))
+            .map(|(name, at)| {
+                let key = format!("{dir}/{name}");
+                async move {
+                    let raw = self.read_metadata_object(&key).await?;
+                    Ok::<_, Error>((name, at, key, raw))
+                }
+            })
+            .buffered(ATIME_CONCURRENCY)
+            .try_collect()
+            .await?;
             // Nothing the new chunk holds, so these go at once.
             let mut dropped = Vec::new();
-            for name in &page {
-                let Some(at) = parse_atime_entry(name) else {
-                    continue;
-                };
-                let key = format!("{dir}/{name}");
-                let Some(raw) = self.read_metadata_object(&key).await? else {
+            for (name, at, key, raw) in reads {
+                let Some(raw) = raw else {
                     continue;
                 };
                 let Ok(entry) = serde_json::from_slice::<AccessEntry>(&raw) else {
@@ -148,7 +178,7 @@ impl Validator {
                 };
                 let leftover = packed_through
                     .as_ref()
-                    .is_some_and(|through| name >= through);
+                    .is_some_and(|through| &name >= through);
                 let ranked_out = history
                     .compact_after_pulls
                     .is_some_and(|max| kept >= usize::try_from(max.get()).unwrap_or(usize::MAX));
@@ -421,7 +451,7 @@ impl Validator {
     /// Emit the namespace's catalog index key when it is missing, once per
     /// namespace per run.
     async fn ensure_catalog(&self, namespace: &Namespace) -> Result<(), Error> {
-        if !self.claim(format!("catalog:{namespace}")) {
+        if !self.claim(&format!("catalog:{namespace}")) {
             return Ok(());
         }
         if self
@@ -542,14 +572,9 @@ impl Validator {
         blob: &Digest,
         link: &LinkKind,
     ) -> Result<(), Error> {
-        match self
-            .metadata_store
-            .read_blob_index_namespace(namespace, blob)
-            .await
-        {
-            Ok(links) if links.contains(link) => return Ok(()),
-            Ok(_) | Err(RegistryError::NotFound) => {}
-            Err(e) => return Err(e.into()),
+        let key = blob.blob_ref_path(namespace, link);
+        if self.metadata_exists(&key).await? {
+            return Ok(());
         }
         match self.blob_store.size(blob).await {
             Ok(_) => {}
@@ -560,17 +585,8 @@ impl Validator {
             }
             Err(e) => return Err(e.into()),
         }
-        let recorded = match self
-            .metadata_store
-            .read_blob_index_namespace(namespace, blob)
-            .await
-        {
-            Ok(links) => links.contains(link),
-            Err(RegistryError::NotFound) => false,
-            Err(e) => return Err(e.into()),
-        };
         // A concurrent write took the decision; this run leaves it alone.
-        if recorded {
+        if self.metadata_exists(&key).await? {
             return Ok(());
         }
         self.emit(Action::GrantBlobIndexLink {

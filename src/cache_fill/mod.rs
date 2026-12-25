@@ -18,7 +18,6 @@ use crate::jobs::Queue;
 use crate::jobs::store::{Error, JobEnvelope, JobHandler};
 use crate::registry::Error as RegistryError;
 use crate::registry::blob::cache_blob;
-use crate::registry::blob_ownership::{self, GrantOutcome};
 use crate::registry::blob_store::BlobStore;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
@@ -60,6 +59,8 @@ pub struct CacheFillJobHandler {
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
     event_dispatcher: Option<Arc<EventDispatcher>>,
+    /// A fill the upstream declares longer is refused unread.
+    max_blob_size: u64,
 }
 
 impl CacheFillJobHandler {
@@ -69,17 +70,19 @@ impl CacheFillJobHandler {
         blob_store: Arc<BlobStore>,
         metadata_store: Arc<MetadataStore>,
         event_dispatcher: Option<Arc<EventDispatcher>>,
+        max_blob_size: u64,
     ) -> Self {
         Self {
             resolver,
             blob_store,
             metadata_store,
             event_dispatcher,
+            max_blob_size,
         }
     }
 
-    /// Cache-fill a blob for a pull-through namespace: grants a reference when
-    /// the bytes are already local, otherwise fetches and stores them. The
+    /// Cache-fill a blob for a pull-through namespace: fetches it from the
+    /// upstream, verifies it and grants the namespace a reference. The
     /// `blob.push` emission is best effort, since a delivery failure must not
     /// re-run an idempotent fill.
     async fn fill(&self, namespace: &Namespace, digest: &Digest) -> Result<(), RegistryError> {
@@ -99,47 +102,30 @@ impl CacheFillJobHandler {
             warn!("Cache-fill event delivery failed: {error}");
         }
 
-        // Gate on byte presence, not on a `can_read` ownership link: a manifest
-        // pull records a layer's ownership link before its bytes are fetched, so
-        // a link-only short-circuit would skip the fetch and never cache the blob.
-        // The guarded grant catches a reclaim mid-flight; anything but a clean
-        // grant falls through to the fetch, whose fresh bytes are grace-protected.
-        let granted = match self.blob_store.size(digest).await {
-            Ok(_) => {
-                blob_ownership::grant_existing(
-                    &self.blob_store,
-                    &self.metadata_store,
-                    namespace,
-                    digest,
-                )
-                .await?
-                    == GrantOutcome::Granted
-            }
-            Err(RegistryError::BlobUnknown | RegistryError::NotFound) => false,
-            Err(error) => return Err(error),
-        };
-
-        if !granted {
-            let repository = repository.ok_or(RegistryError::NameUnknown)?;
-            if !repository.is_pull_through() {
-                return Err(RegistryError::Internal(
-                    "repository is not a pull-through proxy".to_string(),
-                ));
-            }
-
-            let fetched = repository.get_blob(&[], namespace, digest, None).await?;
-            cache_blob(
-                &self.blob_store,
-                &self.metadata_store,
-                namespace,
-                digest,
-                fetched.reader,
-                fetched.length,
-            )
-            .await?;
+        let repository = repository.ok_or(RegistryError::NameUnknown)?;
+        if !repository.is_pull_through() {
+            return Err(RegistryError::Internal(
+                "repository is not a pull-through proxy".to_string(),
+            ));
         }
 
-        Ok(())
+        // Even when the bytes are already stored, only the upstream's own copy
+        // proves the namespace may read them; `cache_blob` drops the duplicate.
+        let fetched = repository.get_blob(&[], namespace, digest, None).await?;
+        if fetched.length > self.max_blob_size {
+            return Err(RegistryError::BlobBodyTooLarge {
+                limit: usize::try_from(self.max_blob_size).unwrap_or(usize::MAX),
+            });
+        }
+        cache_blob(
+            &self.blob_store,
+            &self.metadata_store,
+            namespace,
+            digest,
+            fetched.reader,
+            fetched.length,
+        )
+        .await
     }
 }
 

@@ -33,7 +33,7 @@ pub struct ScanJobHandler {
     metadata_store: Arc<MetadataStore>,
     client: Client,
     url: String,
-    token: Option<Secret<String>>,
+    token: Secret<String>,
 }
 
 impl ScanJobHandler {
@@ -100,14 +100,11 @@ impl ScanJobHandler {
         namespace: &Namespace,
         digest: &Digest,
     ) -> Result<Vec<u8>, Error> {
-        let mut request = self
+        let response = self
             .client
             .post(format!("{}/scan", self.url))
-            .json(&serde_json::json!({ "namespace": namespace, "digest": digest }));
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token.expose());
-        }
-        let response = request
+            .bearer_auth(self.token.expose())
+            .json(&serde_json::json!({ "namespace": namespace, "digest": digest }))
             .send()
             .await
             .map_err(|e| Error::Execution(format!("scanner service: {e}")))?;

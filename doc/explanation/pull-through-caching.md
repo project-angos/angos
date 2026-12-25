@@ -56,9 +56,13 @@ When content isn't cached:
 
 1. Registry checks first upstream
 2. If unavailable, tries next upstream (fallback)
-3. For manifests: fetches, stores, then returns
+3. For manifests: fetches, stores, then returns. Concurrent pulls of the same manifest share one
+   fetch: each waits up to 10 seconds for the pull ahead of it before fetching on its own
 4. For blobs: streams to client while caching in background
 5. Subsequent requests serve from cache
+
+Angos asks the upstream for every manifest type it serves, whatever the client's `Accept` header
+lists. It therefore caches a multi-platform tag as its index, and every client gets that index.
 
 ### Cache Hit
 
@@ -73,14 +77,15 @@ When content is cached:
 - Registry checks upstream for updates
 - If same digest, serves from cache
 - If different, refreshes cache
-- If no upstream can answer, serves from cache
+- If no upstream can answer, or none answers within 10 seconds, serves from cache
 
 ### Upstream Unavailable
 
 An upstream is unavailable when it cannot be reached, answers a server error (`5xx`) or
 `429 Too Many Requests` (the registry or its token service), or sends a response Angos cannot
-read. With several upstreams, a request is unavailable unless one of them serves it or every one
-of them answers.
+read. The check of a cached mutable tag also treats the upstreams as unavailable when none
+answers within 10 seconds. With several upstreams, a request is unavailable unless one of them
+serves it or every one of them answers.
 
 - **Cached content keeps being served.** A mutable tag no upstream can check is served as
   cached. A tag the upstream reports as moved but then fails to serve, such as a throttled `GET`
@@ -164,6 +169,12 @@ sequenceDiagram
 > **Note:** On a blob cache miss, Angos fetches the blob twice from the upstream registry: once to stream directly to the client, and once to store in the cache.
 > This doubles upstream bandwidth usage for uncached blobs.
 > For rate-limited upstreams (e.g., Docker Hub), consider pre-warming your cache during off-peak hours.
+
+A namespace serves a blob from the cache only once its own cache fill has fetched that blob from the
+upstream and checked its digest. Angos still downloads a layer another namespace already stores, once
+per namespace, and keeps the stored copy: an upstream cannot claim a blob it does not serve. A fill
+refuses a blob the upstream declares larger than `global.max_blob_size`; the client still receives
+it from the upstream, and the cache stays without it.
 
 ---
 
@@ -379,7 +390,7 @@ connect_timeout_secs = 30  # TCP + TLS handshake (default: 30)
 read_timeout_secs = 300    # Inactivity between reads (default: 300)
 ```
 
-`read_timeout_secs` bounds the stall between two reads, not the whole transfer: a slow but progressing blob download is never cut off by a total deadline.
+`read_timeout_secs` bounds the stall between two reads, not the whole transfer: a slow but progressing blob download is never cut off by a total deadline. A token request is the exception: it fails after 30 seconds, and a stalled token service delays only the requests that wait for the same token. The check of a cached mutable tag is another: after 10 seconds without an answer, Angos serves the cached copy.
 
 ### Redirects
 
@@ -390,6 +401,15 @@ read_timeout_secs = 300    # Inactivity between reads (default: 300)
 url = "https://registry-1.docker.io"
 max_redirect = 5
 ```
+
+Angos refuses a redirect from `https` to `http`, and a redirect to `localhost` or to a loopback,
+link-local or unspecified IP address unless the upstream URL is itself on such a host. Private
+ranges stay reachable, since internal registries redirect to internal object stores. Angos checks
+the URL only, so it still follows a host name that resolves to a refused address.
+
+Credentials and upload sessions stay on the upstream URL's origin. Angos answers no `401`
+challenge from a host the upstream redirected to, and follows no upload `Location` or pagination
+`Link` to another origin. Replication downstreams follow the same rules.
 
 ---
 

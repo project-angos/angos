@@ -103,6 +103,8 @@ pub enum UploadArtifact {
     SessionJson,
     /// `staged/{offset}`: an S3 multipart sub-part remainder.
     Staged,
+    /// `chunk/{offset}`: the claim of the chunk written at that offset.
+    ChunkClaim,
 }
 
 /// Prefix of the startup CAS-probe objects at the store root.
@@ -211,7 +213,7 @@ fn categorize_layer(rest: &str) -> KeyCategory {
         })
     };
     match *tail {
-        ["listing"] => KeyCategory::LayerListing,
+        ["listing" | "listing.json.gz"] => KeyCategory::LayerListing,
         [name] if chunk(name) => KeyCategory::LayerListing,
         _ => KeyCategory::Unknown,
     }
@@ -383,13 +385,17 @@ fn categorize_repository(rest: &str) -> KeyCategory {
     categorize_upload(segments[..marker_at].join("/"), &segments[marker_at + 1..])
 }
 
-/// `{uuid}/data`, `{uuid}/session.json`, or `{uuid}/staged/{offset}`.
+/// `{uuid}/data`, `{uuid}/session.json`, `{uuid}/staged/{offset}`, or
+/// `{uuid}/chunk/{offset}`.
 fn categorize_upload(namespace: String, tail: &[&str]) -> KeyCategory {
     let (session_id, artifact) = match tail {
         [session_id, "data"] => (session_id, UploadArtifact::Data),
         [session_id, "session.json"] => (session_id, UploadArtifact::SessionJson),
         [session_id, "staged", offset] if offset.parse::<u64>().is_ok() => {
             (session_id, UploadArtifact::Staged)
+        }
+        [session_id, "chunk", offset] if offset.parse::<u64>().is_ok() => {
+            (session_id, UploadArtifact::ChunkClaim)
         }
         _ => return KeyCategory::Unknown,
     };
@@ -670,6 +676,10 @@ mod tests {
                 format!("v2/repositories/org/app/_uploads/{SESSION}/staged/7"),
                 UploadArtifact::Staged,
             ),
+            (
+                format!("v2/repositories/org/app/_uploads/{SESSION}/chunk/7"),
+                UploadArtifact::ChunkClaim,
+            ),
         ];
         for (key, expected) in cases {
             assert_eq!(
@@ -776,6 +786,7 @@ mod tests {
         let digest = Digest::sha256_of_bytes(b"layer");
         for key in [
             digest.layer_listing_path(),
+            digest.layer_listing_body_path(),
             digest.layer_entries_chunk_path(0),
             digest.layer_checkpoints_path(0),
             digest.layer_checkpoints_path(12),

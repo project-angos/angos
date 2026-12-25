@@ -10,7 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::PublicKey;
 use p256::elliptic_curve::pkcs8::DecodePublicKey;
 use p256::elliptic_curve::sec1::ToSec1Point;
-use rcgen::KeyPair;
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 
 struct OidcKey {
     pem: String,
@@ -19,7 +19,7 @@ struct OidcKey {
 }
 
 fn generate_key() -> OidcKey {
-    let kp = KeyPair::generate().expect("rcgen ECDSA key generation");
+    let kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("rcgen ECDSA key generation");
     let pem = kp.serialize_pem();
 
     // Parse the SPKI public key with p256 to obtain the uncompressed EC point, then split into

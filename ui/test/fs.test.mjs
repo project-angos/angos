@@ -11,9 +11,8 @@ register(
 				: next(specifier, context);`
 		)
 );
-const { mergeLayers, fsDuplicates, fsRisks, fsRows, formatMode, imageReference, parseSarif } = await import(
-	'../src/lib/utils.ts'
-);
+const { buildTreeRows, mergeLayers, fsDuplicates, fsRisks, fsRows, formatMode, imageReference, parseSarif } =
+	await import('../src/lib/utils.ts');
 
 const entry = (path, kind, size = 0, sha256) => ({
 	path,
@@ -135,4 +134,79 @@ test('a severity stated after an unrelated marked word is still read', () => {
 		runs: [{ results: [{ ruleId: 'CVE-1', message: { text: 'A fix is available. Severity: HIGH' } }] }]
 	});
 	assert.equal(report.findings[0].severity, 'high');
+});
+
+test('a report links a finding to a web page only', () => {
+	const helpUris = ['https://example.com/CVE-1', 'javascript:alert(1)', 42];
+	const report = parseSarif({
+		runs: [
+			{
+				tool: { driver: { rules: helpUris.map((helpUri) => ({ helpUri })) } },
+				results: helpUris.map((_, ruleIndex) => ({ ruleId: 'CVE-1', ruleIndex }))
+			}
+		]
+	});
+	assert.deepEqual(
+		report.findings.map((finding) => finding.url),
+		['https://example.com/CVE-1', undefined, undefined]
+	);
+});
+
+test('the listing nests children by platform, then referrers, and keeps a self-referencing manifest', () => {
+	const amd64 = { os: 'linux', architecture: 'amd64' };
+	const arm64 = { os: 'linux', architecture: 'arm64' };
+	const row = ({ digest, kind, platform, attestationType, hasNext, canExpand, children }) => [
+		digest,
+		kind,
+		platform?.architecture ?? attestationType,
+		hasNext,
+		canExpand,
+		children.map(row)
+	];
+	const rows = buildTreeRows([
+		{ digest: 'arm', tags: [], parents: [{ digest: 'index', platform: arm64 }] },
+		{
+			digest: 'index',
+			tags: ['v1'],
+			referrers: [{ digest: 'provenance', artifactType: 'application/vnd.in-toto+json' }]
+		},
+		{
+			digest: 'amd',
+			tags: [],
+			parents: [{ digest: 'index', platform: amd64 }],
+			referrers: [
+				{ digest: 'sbom', artifactType: 'text/spdx' },
+				{ digest: 'signature', artifactType: 'application/vnd.cncf.notary.signature' }
+			]
+		},
+		{ digest: 'provenance', tags: [] },
+		{ digest: 'sbom', tags: [] },
+		{ digest: 'signature', tags: [] },
+		{ digest: 'self', tags: [], parents: [{ digest: 'self' }], referrers: [{ digest: 'self' }] }
+	]);
+	assert.deepEqual(rows.map(row), [
+		[
+			'index',
+			'root',
+			undefined,
+			false,
+			true,
+			[
+				[
+					'amd',
+					'child',
+					'amd64',
+					true,
+					true,
+					[
+						['sbom', 'referrer', 'sbom', true, false, []],
+						['signature', 'referrer', 'signature', false, false, []]
+					]
+				],
+				['arm', 'child', 'arm64', true, false, []],
+				['provenance', 'attestation', 'slsa', false, false, []]
+			]
+		],
+		['self', 'root', undefined, false, false, []]
+	]);
 });

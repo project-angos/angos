@@ -11,17 +11,19 @@ use angos_s3_client::{
 use bytes::Bytes;
 use bytesize::ByteSize;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use tokio::time::timeout;
 use uuid::Uuid;
-use wiremock::matchers::{body_bytes, header_exists, method, path, query_param};
+use wiremock::matchers::{method, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{
-    MAX_PART_SIZE, MIN_PART_SIZE, PartPlan, next_part_number, plan_known_length_parts, staged_key,
+    MAX_PART_SIZE, MIN_PART_SIZE, PART_BUFFERS, PartPlan, next_part_number,
+    plan_known_length_parts, staged_key,
 };
 use crate::s3::Backend;
 use crate::test_util::frame;
 use crate::tests::object_store_conformance;
-use crate::{ObjectStore, PresignedStore};
+use crate::{ByteStream, ObjectStore, PresignedStore};
 
 fn backend() -> Backend {
     backend_with(false, ByteSize::mib(5).as_u64())
@@ -216,6 +218,54 @@ async fn upload_unknown_length_emits_part_size_parts() {
     );
     store.complete_upload(&key).await.unwrap();
     assert_eq!(store.get(&key).await.unwrap(), data);
+}
+
+/// A write reads its body only while it holds a part buffer, whether it drains
+/// a chunked body or restages a known-length one.
+#[tokio::test]
+async fn upload_reads_its_body_under_a_part_buffer() {
+    let store = backend();
+    for len in [None, Some(4)] {
+        let key = format!("up/part-buffer/{}/data", Uuid::new_v4());
+        let buffers = store.part_buffers.clone();
+        let body: ByteStream = Box::pin(stream::once(async move {
+            assert_eq!(
+                buffers.available_permits(),
+                PART_BUFFERS - 1,
+                "a {len:?} write must hold one part buffer while it reads"
+            );
+            Ok(Bytes::from_static(b"body"))
+        }));
+        store.write_upload(&key, body, len).await.unwrap();
+    }
+}
+
+/// The closing `PUT` copies or streams the staged remainder rather than
+/// loading it, so it needs no part buffer, with or without a multipart.
+#[tokio::test]
+async fn complete_upload_takes_no_part_buffer() {
+    let store = backend_with(true, MIN_PART_SIZE);
+    for size in [3, MIN_PART_SIZE + 3] {
+        let key = format!("up/complete-buffer/{}/data", Uuid::new_v4());
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        store
+            .write_upload(&key, frame(&data), Some(size))
+            .await
+            .unwrap();
+
+        let all_buffers = store
+            .part_buffers
+            .clone()
+            .acquire_many_owned(u32::try_from(PART_BUFFERS).unwrap())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(30), store.complete_upload(&key))
+            .await
+            .expect("completing must not wait for a part buffer")
+            .unwrap();
+        drop(all_buffers);
+        assert_eq!(store.get(&key).await.unwrap(), data);
+    }
 }
 
 #[tokio::test]
@@ -591,54 +641,4 @@ async fn list_children_bounds_on_the_bare_name_and_drops_the_named_child() {
         "the directory named by start_after must not be re-emitted"
     );
     assert_eq!(page.objects, vec!["v2".to_string()]);
-}
-
-#[tokio::test]
-async fn complete_upload_puts_a_small_upload_without_a_copy() {
-    let server = MockServer::start().await;
-    let config = S3Config {
-        key_prefix: "pu".to_string(),
-        ..mock_config(server.uri())
-    };
-
-    Mock::given(header_exists("x-amz-copy-source"))
-        .respond_with(ResponseTemplate::new(500))
-        .with_priority(1)
-        .expect(0)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/test-bucket"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-            <ListMultipartUploadsResult>
-              <IsTruncated>false</IsTruncated>
-            </ListMultipartUploadsResult>"#,
-        ))
-        .mount(&server)
-        .await;
-    Mock::given(method("HEAD"))
-        .and(path("/test-bucket/pu/blob/staged/0"))
-        .respond_with(ResponseTemplate::new(200).insert_header("content-length", "5"))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/test-bucket/pu/blob/staged/0"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
-        .mount(&server)
-        .await;
-    Mock::given(method("PUT"))
-        .and(path("/test-bucket/pu/blob/data"))
-        .and(body_bytes(b"hello".to_vec()))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let client = Arc::new(S3Backend::new(&config).expect("s3 client"));
-    Backend::builder(client)
-        .build()
-        .complete_upload("blob/data")
-        .await
-        .expect("a small upload must complete");
 }

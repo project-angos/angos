@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
+use tokio::spawn;
+use tokio::time::{sleep, timeout};
 use tracing::Level;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
@@ -26,7 +28,7 @@ use angos_mtls_client::{BasicAuth, ClientTls, Pem};
 use angos_secret::Secret;
 
 use crate::auth::{token_cache_key, token_index_cache_key};
-use crate::{Error, RegistryClient, RegistryClientConfig, without_query};
+use crate::{Error, RegistryClient, RegistryClientConfig, redirect_allowed, without_query};
 
 /// The registry's default; inlined so the client crate's tests do not reach
 /// into the server-side manifest module.
@@ -691,6 +693,92 @@ async fn a_failed_token_refresh_is_classified_by_who_failed() {
 }
 
 #[tokio::test]
+async fn an_oversized_token_response_is_refused() {
+    let mock_server = MockServer::start().await;
+    let registry_url = mock_server.uri();
+
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(token_response(&"t".repeat(64 * 1024)))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/manifests/latest"))
+        .and(|request: &Request| request.headers.contains_key("authorization"))
+        .respond_with(manifest_response())
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/manifests/latest"))
+        .respond_with(bearer_challenge(&format!(
+            r#"realm="{registry_url}/token",service="registry""#
+        )))
+        .mount(&mock_server)
+        .await;
+
+    let result = client_for(&mock_server)
+        .get_manifest(get_manifest_request())
+        .await;
+
+    assert!(matches!(result, Err(Error::Internal(_))), "got {result:?}");
+}
+
+/// A stalled token exchange holds only its own scope's lock, so a request for
+/// another scope gets its token meanwhile.
+#[tokio::test]
+async fn a_stalled_token_exchange_does_not_block_other_scopes() {
+    let mock_server = MockServer::start().await;
+    let auth_server = MockServer::start().await;
+    for (name, delay) in [("alpha", Duration::from_mins(1)), ("beta", Duration::ZERO)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{name}/manifests/latest")))
+            .and(header("Authorization", format!("Bearer token-{name}")))
+            .respond_with(manifest_response())
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{name}/manifests/latest")))
+            .respond_with(bearer_challenge(&format!(
+                r#"realm="{}",service="registry",scope="repository:{name}:pull""#,
+                auth_server.uri()
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("scope", format!("repository:{name}:pull")))
+            .respond_with(token_response(&format!("token-{name}")).set_delay(delay))
+            .mount(&auth_server)
+            .await;
+    }
+    let request = |name| GetManifestRequest {
+        namespace: Namespace::new(name).unwrap(),
+        reference: latest(),
+        accepted_types: Vec::new(),
+    };
+
+    let client = Arc::new(client_for(&mock_server));
+    let stalled = spawn({
+        let client = Arc::clone(&client);
+        async move { client.get_manifest(request("alpha")).await }
+    });
+    while auth_server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty()
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let other_scope = timeout(Duration::from_secs(5), client.get_manifest(request("beta"))).await;
+    stalled.abort();
+
+    assert!(
+        matches!(other_scope, Ok(Ok(_))),
+        "the beta scope must not wait on alpha's exchange: {other_scope:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_forbidden_access() {
     let mock_server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -805,19 +893,83 @@ async fn test_blob_upload_sequence() {
 
 #[tokio::test]
 async fn start_upload_refuses_a_cross_origin_location() {
-    // A Location on another host would carry the upload's auth off-registry.
+    // A Location on another host would carry the upload's auth off-registry;
+    // a `blob:` URL shares the registry's origin but is no upload URL.
     let mock_server = MockServer::start().await;
+    for location in [
+        "https://evil.example/v2/test/blobs/uploads/session-1".to_string(),
+        format!("blob:{}/v2/test/blobs/uploads/session-1", mock_server.uri()),
+    ] {
+        let _mock = Mock::given(method("POST"))
+            .and(path("/v2/test/blobs/uploads/"))
+            .respond_with(ResponseTemplate::new(202).insert_header("Location", location.as_str()))
+            .expect(1)
+            .mount_as_scoped(&mock_server)
+            .await;
+
+        let outcome = client_for(&mock_server)
+            .start_upload(StartUploadRequest {
+                namespace: test_namespace(),
+                digest_algorithm: None,
+                target: None,
+            })
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(outcome, Err(Error::Denied(_))),
+            "upload Location {location} must be refused: {outcome:?}"
+        );
+    }
+}
+
+/// A host the registry redirects to is not the registry: its challenge gets
+/// none of the registry's credentials, and its upload `Location` is refused.
+#[tokio::test]
+async fn a_host_the_registry_redirects_to_gets_no_credentials() {
+    let registry = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    let elsewhere_url = elsewhere.uri();
+    for (verb, route) in [
+        ("GET", "/v2/test/manifests/latest"),
+        ("POST", "/v2/test/blobs/uploads/"),
+    ] {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{elsewhere_url}{route}")),
+            )
+            .mount(&registry)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/v2/test/manifests/latest"))
+        .respond_with(bearer_challenge(&format!(
+            r#"realm="{elsewhere_url}/token",service="registry""#
+        )))
+        .mount(&elsewhere)
+        .await;
     Mock::given(method("POST"))
         .and(path("/v2/test/blobs/uploads/"))
-        .respond_with(ResponseTemplate::new(202).insert_header(
-            "Location",
-            "https://evil.example/v2/test/blobs/uploads/session-1",
-        ))
-        .expect(1)
-        .mount(&mock_server)
+        .respond_with(
+            ResponseTemplate::new(202).insert_header("Location", "/v2/test/blobs/uploads/s1"),
+        )
+        .mount(&elsewhere)
         .await;
+    Mock::given(path("/token"))
+        .respond_with(token_response("harvested"))
+        .expect(0)
+        .mount(&elsewhere)
+        .await;
+    let client = client_with(&basic_auth_config(registry.uri(), "pass"));
 
-    let outcome = client_for(&mock_server)
+    let fetch = client
+        .get_manifest(get_manifest_request())
+        .await
+        .map(|_| ());
+    assert!(matches!(fetch, Err(Error::Unauthorized(_))), "{fetch:?}");
+
+    let upload = client
         .start_upload(StartUploadRequest {
             namespace: test_namespace(),
             digest_algorithm: None,
@@ -825,10 +977,31 @@ async fn start_upload_refuses_a_cross_origin_location() {
         })
         .await
         .map(|_| ());
-    assert!(
-        matches!(outcome, Err(Error::Denied(_))),
-        "a cross-origin upload Location must be refused: {outcome:?}"
-    );
+    assert!(matches!(upload, Err(Error::Denied(_))), "{upload:?}");
+}
+
+/// A redirect neither drops https nor reaches a local address, unless the
+/// registry itself is local; private ranges stay reachable for object stores.
+#[test]
+fn redirects_keep_https_and_stay_off_local_addresses() {
+    let url = |raw: &str| Url::parse(raw).unwrap();
+    let remote = [url("https://registry.example.com/v2/")];
+    for (next, allowed) in [
+        ("https://cdn.example.net/blob", true),
+        ("https://10.0.0.5/blob", true),
+        ("http://cdn.example.net/blob", false),
+        ("https://127.0.0.1/blob", false),
+        ("https://localhost:9000/blob", false),
+        ("https://169.254.169.254/latest/meta-data/", false),
+        ("https://0.0.0.0/blob", false),
+        ("https://[::ffff:127.0.0.1]/blob", false),
+        ("https://[fe80::1]/blob", false),
+    ] {
+        assert_eq!(redirect_allowed(&url(next), &remote), allowed, "{next}");
+    }
+
+    let local = [url("http://127.0.0.1:5000/v2/")];
+    assert!(redirect_allowed(&url("http://localhost:9000/blob"), &local));
 }
 
 #[tokio::test]
@@ -1137,12 +1310,19 @@ async fn put_manifest_warns_on_an_unparseable_advertised_digest() {
 /// retries or dead-letters.
 #[tokio::test]
 async fn test_put_manifest_409_converges_only_when_superseded() {
-    for (code, superseded) in [(REPLICATION_SUPERSEDED_CODE, true), ("DENIED", false)] {
+    let oversized = "x".repeat(64 * 1024);
+    for (code, detail, superseded) in [
+        (REPLICATION_SUPERSEDED_CODE, "", true),
+        ("DENIED", "", false),
+        // A body too large to read is no proof of a superseded write.
+        (REPLICATION_SUPERSEDED_CODE, oversized.as_str(), false),
+    ] {
         let mock_server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/v2/test/manifests/v1"))
             .respond_with(
-                ResponseTemplate::new(409).set_body_json(json!({ "errors": [{ "code": code }] })),
+                ResponseTemplate::new(409)
+                    .set_body_json(json!({ "errors": [{ "code": code, "detail": detail }] })),
             )
             .mount(&mock_server)
             .await;
@@ -1304,28 +1484,62 @@ async fn list_tags_breaks_on_cyclic_next_link() {
 #[tokio::test]
 async fn list_tags_stops_at_a_cross_origin_next_link() {
     // A next link pointing off-host would send the paging request and its auth
-    // elsewhere; pagination must stop with the page in hand.
+    // elsewhere, and a `blob:` URL shares the registry's origin but is no page;
+    // pagination must stop with the page in hand.
+    let mock_server = MockServer::start().await;
+    for next in [
+        "https://evil.example/v2/test/tags/list?last=z".to_string(),
+        format!("blob:{}/v2/test/tags/list?last=z", mock_server.uri()),
+    ] {
+        let _mock = Mock::given(method("GET"))
+            .and(path("/v2/test/tags/list"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "tags": ["a", "b"] }))
+                    .insert_header("Link", format!("<{next}>; rel=\"next\"")),
+            )
+            .expect(1)
+            .mount_as_scoped(&mock_server)
+            .await;
+
+        let tags = client_for(&mock_server)
+            .list_tags(list_tags_request("test"))
+            .await
+            .unwrap_or_else(|e| panic!("next link {next} stops paging, it does not error: {e}"));
+
+        assert_eq!(tags, vec![Tag::new("a").unwrap(), Tag::new("b").unwrap()]);
+    }
+}
+
+/// The byte budget covers the whole walk, so pages that each fit cannot add
+/// up past it.
+#[tokio::test]
+async fn list_tags_fails_past_the_listing_byte_budget() {
     let mock_server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v2/test/tags/list"))
+        .and(query_param("last", "a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tags": ["b"] })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/tags/list"))
+        .and(query_param_is_missing("last"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({ "tags": ["a", "b"] }))
-                .insert_header(
-                    "Link",
-                    "<https://evil.example/v2/test/tags/list?last=z>; rel=\"next\"",
-                ),
+                .insert_header("Link", "</v2/test/tags/list?last=a>; rel=\"next\"")
+                .set_body_json(json!({ "tags": ["a"] })),
         )
-        .expect(1)
         .mount(&mock_server)
         .await;
 
-    let tags = client_for(&mock_server)
-        .list_tags(list_tags_request("test"))
-        .await
-        .expect("a cross-origin next link stops paging, it does not error");
+    // Each page body is 14 bytes: one fits a 20-byte budget, two do not.
+    let cache = Config::Memory.to_backend().unwrap();
+    let client =
+        RegistryClient::from_config(&test_client_config(mock_server.uri()), cache, 20).unwrap();
+    let result = client.list_tags(list_tags_request("test")).await;
 
-    assert_eq!(tags, vec![Tag::new("a").unwrap(), Tag::new("b").unwrap()]);
+    assert!(matches!(result, Err(Error::Internal(_))), "got {result:?}");
 }
 
 /// A server-assigned upload-session URL carries signed state in its query, so

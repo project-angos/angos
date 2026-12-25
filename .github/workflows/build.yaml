@@ -7,9 +7,7 @@ on:
   pull_request:
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,6 +23,14 @@ jobs:
       run: cargo fmt -- --check
     - name: Check clippy
       run: cargo clippy --workspace --all-targets -- -D warnings
+  rust-audit:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Check advisories
+      run: |
+        cargo install cargo-audit --locked --version 0.23.0
+        cargo audit
   ui-test:
     runs-on: ubuntu-latest
     steps:
@@ -40,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       redis:
-        image: redis
+        image: redis:7-alpine
         ports:
           - 6379:6379
         options: >-
@@ -59,7 +65,7 @@ jobs:
         done
         
         rustup component add llvm-tools
-        cargo install grcov
+        cargo install grcov --locked --version 0.10.9
               
         CARGO_INCREMENTAL=0 RUSTFLAGS='-Cinstrument-coverage' LLVM_PROFILE_FILE='cargo-test-%p-%m.profraw' cargo build
         
@@ -103,7 +109,9 @@ jobs:
 
       - name: Build conformance tool
         run: |
-          git clone --depth 1 https://github.com/opencontainers/distribution-spec.git distribution-spec
+          git init -q distribution-spec
+          git -C distribution-spec fetch -q --depth 1 https://github.com/opencontainers/distribution-spec.git 97274622c11112caa21efb8c52acca3c6b8fa7f1
+          git -C distribution-spec checkout -q FETCH_HEAD
           cd distribution-spec/conformance && \
             go build -o oci-conformance . && \
             mv oci-conformance ../.. && \
@@ -112,6 +120,7 @@ jobs:
       - name: Download zot benchmark
         run: |
           curl -L -o zb https://github.com/project-zot/zot/releases/download/v2.1.22/zb-linux-amd64
+          echo "ea83f1bb2fae51ce30ecb66755f77a019f932968b5821094fceba715979e6889  zb" | sha256sum -c -
           chmod +x zb
 
       - name: Build scrub gates
@@ -732,6 +741,9 @@ jobs:
 
   build-container:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -789,18 +801,29 @@ jobs:
 
   merge:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     needs:
       - build-container
+      - rust-checks
+      - rust-audit
+      - rust-test
+      - ui-test
+      - conformance
+      - kubernetes-e2e
     steps:
       - uses: actions/checkout@v7
         if: startsWith(github.ref, 'refs/tags/v')
 
-      - name: Check tag matches Cargo.toml and CHANGELOG
+      - name: Check tag matches Cargo.toml, CHANGELOG and contrib/kubernetes
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           v=${GITHUB_REF_NAME#v}
           grep -A1 '^name = "angos"$' Cargo.toml | grep -qx "version = \"$v\"" || { echo "Cargo.toml is not $v"; exit 1; }
           grep -qx "## $v" CHANGELOG.md || { echo "CHANGELOG.md has no released '## $v' heading"; exit 1; }
+          ! grep -rhoE 'ghcr\.io/project-angos/angos:[^[:space:]]+' contrib/kubernetes | grep -vxF "ghcr.io/project-angos/angos:$v" || { echo "contrib/kubernetes pins the image above, not $v"; exit 1; }
 
       - name: Download digests
         uses: actions/download-artifact@v8
@@ -859,10 +882,14 @@ jobs:
 
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     needs:
       - merge
       - build-binary
       - rust-checks
+      - rust-audit
       - rust-test
       - conformance
       - kubernetes-e2e

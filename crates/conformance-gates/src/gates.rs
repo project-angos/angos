@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
+use futures_util::stream::{self, TryStreamExt};
 use reqwest::StatusCode;
 use tokio::time::sleep;
 
@@ -28,6 +29,18 @@ const DIFF_REPORT_LIMIT: usize = 20;
 /// Pause before the aggressive `prune -u 1s` run, pushing the freshly seeded
 /// age-gated fodder past the 1 second window.
 const SWEEP_AGE_PAUSE: Duration = Duration::from_secs(2);
+/// Mid-walk kills the chaos gate requires.
+const CHAOS_ROUNDS: u16 = 3;
+/// Round N is killed once N steps of its backlog are quarantined, so the walk
+/// dies at a different point every time.
+const CHAOS_KILL_STEP: u16 = 50;
+/// Unknown keys a chaos round seeds for the scrub to be quarantining when it
+/// is killed, more than the last round's share. Doubled, up to the maximum,
+/// each time a scrub outruns its kill, as one does over a fast store.
+const CHAOS_BACKLOG: usize = 250;
+const CHAOS_MAX_BACKLOG: usize = 32_000;
+const CHAOS_SEED_CONCURRENCY: usize = 32;
+const CHAOS_POLL: Duration = Duration::from_millis(5);
 /// Images the populate helper pushes; enough to clear every gate floor.
 pub const DEFAULT_POPULATE_IMAGES: usize = 60;
 
@@ -449,21 +462,56 @@ async fn pin_prune_window(ctx: &GateContext, probes: &Probes) -> GateResult<()> 
 /// SIGKILL mid-scrub three times, then require convergence and full content
 /// integrity.
 pub async fn chaos(ctx: &GateContext) -> GateResult<()> {
-    for round in 1..=3 {
-        ctx.runner.kill_mid_scrub(round).await?;
+    let mut backlog = CHAOS_BACKLOG;
+    for round in 1..=CHAOS_ROUNDS {
+        while !kill_mid_scrub(ctx, round, backlog).await? {
+            println!("round {round}: the scrub outran its kill over {backlog} keys");
+            backlog *= 2;
+            ensure(backlog <= CHAOS_MAX_BACKLOG, || {
+                format!("round {round} never killed a scrub mid-walk")
+            })?;
+        }
     }
 
     // After repeated mid-run kills the store must still converge and every
     // image must still verify.
-    ctx.scrub_logged("scrub-post-chaos.log").await?;
-    let second = ctx.scrub_logged("scrub-post-chaos-2.log").await?;
-    println!("{second}");
-    ensure(second.is_all_zero(), || {
-        "store did not converge after chaos kills".to_string()
-    })?;
+    let runs = ctx.scrub_to_fixpoint("scrub-post-chaos.log", 0).await?;
+    ctx.store
+        .objects
+        .delete_prefix("_lost_and_found/0-chaos")
+        .await?;
     ctx.registry.audit_digests(AUDIT_FLOOR).await?;
-    println!("GATE chaos: PASS (3 mid-run kills, converged, content verified)");
+    println!(
+        "GATE chaos: PASS ({CHAOS_ROUNDS} mid-walk kills, converged after {runs} runs, content verified)"
+    );
     Ok(())
+}
+
+/// Seeds `backlog` unknown keys, then kills a scrub once it has quarantined
+/// the round's share of them; `false` when it got through them all first. The
+/// keys sort ahead of the store's own, so an ordered walk starts on them.
+async fn kill_mid_scrub(ctx: &GateContext, round: u16, backlog: usize) -> GateResult<bool> {
+    let objects = &ctx.store.objects;
+    let prefix = format!("0-chaos/{round}-{backlog}");
+    stream::iter((0..backlog).map(Ok))
+        .try_for_each_concurrent(CHAOS_SEED_CONCURRENCY, |index| {
+            let key = format!("{prefix}/{index}");
+            async move { objects.put(&key, Bytes::from_static(b"alien-chaos")).await }
+        })
+        .await?;
+
+    let quarantine = format!("_lost_and_found/{prefix}");
+    let share = round * CHAOS_KILL_STEP;
+    let killed = ctx
+        .runner
+        .kill_scrub_when(&format!("gate-chaos-{round}-{backlog}"), async {
+            while objects.list(&quarantine, share, None).await?.items.len() < usize::from(share) {
+                sleep(CHAOS_POLL).await;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(killed && !objects.list(&prefix, 1, None).await?.items.is_empty())
 }
 
 /// Push enough synthetic images through the API to clear the gate walk and

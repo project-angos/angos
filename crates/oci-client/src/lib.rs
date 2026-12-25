@@ -5,11 +5,12 @@ mod auth;
 mod error;
 mod write;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io;
+use std::net::IpAddr;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
@@ -24,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 use tokio_util::io::StreamReader;
 use tracing::{debug, instrument, warn};
-use url::Url;
+use url::{Host, Url};
 
 use angos_oci::client;
 use angos_oci::header::DOCKER_CONTENT_DIGEST;
@@ -62,6 +63,58 @@ fn require_success(response: Response, op: &str, not_found: Error) -> Result<Res
 /// carries signed state that must not reach the logs.
 fn without_query(location: &str) -> &str {
     location.split_once('?').map_or(location, |(base, _)| base)
+}
+
+/// Whether a redirect may go to `next` from the chain `previous`, which starts
+/// at the request URL: never from https down to http, and to a loopback,
+/// link-local or unspecified address only from a request that started on one.
+fn redirect_allowed(next: &Url, previous: &[Url]) -> bool {
+    let downgrade =
+        next.scheme() == "http" && previous.last().is_some_and(|url| url.scheme() == "https");
+    let into_local = is_local(next) && !previous.first().is_some_and(is_local);
+    !downgrade && !into_local
+}
+
+/// A loopback, link-local or unspecified IP literal, or a `localhost` name.
+/// Names that resolve to such an address are not caught.
+fn is_local(url: &Url) -> bool {
+    let ip = match url.host() {
+        Some(Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.');
+            return domain == "localhost" || domain.ends_with(".localhost");
+        }
+        Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
+        Some(Host::Ipv6(ip)) => IpAddr::V6(ip),
+        None => return false,
+    };
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_unspecified(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified(),
+    }
+}
+
+/// Bound on a token or error body, which never needs more than a few kilobytes.
+const SMALL_BODY_LIMIT: usize = 64 * 1024;
+
+/// The body when it holds at most `limit` bytes, `None` when it holds more.
+async fn read_capped(response: Response, limit: usize) -> Result<Option<Vec<u8>>, Error> {
+    let known_size = response.content_length();
+    if known_size.is_some_and(|size| size > limit as u64) {
+        return Ok(None);
+    }
+
+    let capacity = known_size
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or_default();
+    let stream = response.bytes_stream().map_err(io::Error::other);
+    let mut body = Vec::with_capacity(capacity);
+    StreamReader::new(stream)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .await
+        .map_err(|e| Error::Internal(format!("failed to read response body: {e}")))?;
+
+    Ok((body.len() <= limit).then_some(body))
 }
 
 /// A `403` is terminal: the credential is valid but lacks the scope.
@@ -165,7 +218,9 @@ pub struct RegistryClient {
     client: Client,
     basic_auth: Option<BasicAuth>,
     cache: Arc<Cache>,
-    token_refresh: Mutex<()>,
+    /// One lock per token cache key, so an exchange only queues requests
+    /// waiting for the same token.
+    token_refresh_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     max_manifest_size_bytes: usize,
 }
 
@@ -173,6 +228,14 @@ impl RegistryClient {
     /// Scopes cached bearer tokens so clients never share across identities.
     fn auth_username(&self) -> Option<&str> {
         self.basic_auth.as_ref().map(|auth| auth.username.as_str())
+    }
+
+    /// Whether `url` is an http(s) URL on the configured registry's origin,
+    /// the only place its credentials and upload sessions may go. The scheme
+    /// goes first, as a `blob:` URL takes its inner URL's origin.
+    fn on_registry_origin(&self, url: &Url) -> bool {
+        matches!(url.scheme(), "http" | "https")
+            && Url::parse(&self.url).is_ok_and(|registry| registry.origin() == url.origin())
     }
 
     #[must_use]
@@ -188,7 +251,7 @@ impl RegistryClient {
             client,
             basic_auth,
             cache,
-            token_refresh: Mutex::new(()),
+            token_refresh_locks: Mutex::default(),
             max_manifest_size_bytes,
         }
     }
@@ -202,11 +265,25 @@ impl RegistryClient {
         cache: Arc<Cache>,
         max_manifest_size_bytes: usize,
     ) -> Result<Self, Error> {
+        let max_redirect = usize::from(config.max_redirect);
+        let redirect = Policy::custom(move |attempt| {
+            if attempt.previous().len() > max_redirect {
+                return attempt.error("too many redirects");
+            }
+            if redirect_allowed(attempt.url(), attempt.previous()) {
+                return attempt.follow();
+            }
+            let refused = format!(
+                "refusing redirect to {}",
+                without_query(attempt.url().as_str())
+            );
+            attempt.error(refused)
+        });
         // No whole-transfer deadline: a connect bound plus a per-read stall
         // bound so replicating a large blob is not capped by total time.
         let client = build_client(
             Client::builder()
-                .redirect(Policy::limited(config.max_redirect as usize))
+                .redirect(redirect)
                 .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
                 .read_timeout(Duration::from_secs(config.read_timeout_secs)),
             &config.tls,
@@ -293,8 +370,14 @@ impl RegistryClient {
         response: &Response,
         attempted_auth: Option<&str>,
     ) -> Result<String, Error> {
-        let _guard = self.token_refresh.lock().await;
-
+        // The challenge of a host the registry redirected to names a realm
+        // that host chose, so the registry's credentials never answer it.
+        if !self.on_registry_origin(response.url()) {
+            return Err(Error::Unauthorized(format!(
+                "refusing a challenge from {}, off the registry's origin",
+                without_query(response.url().as_str())
+            )));
+        }
         if let Some(auth_header) = self.cached_auth_header_for_url(response.url()).await
             && Some(auth_header.as_str()) != attempted_auth
         {
@@ -476,9 +559,11 @@ impl RegistryClient {
         F: Fn(&[u8]) -> Result<Vec<T>, Error>,
     {
         // Guards against non-terminating pagination: `visited` stops an exact
-        // page-URL cycle; `MAX_PAGES` backstops endless distinct pages.
+        // page-URL cycle; `MAX_PAGES` backstops endless distinct pages, and
+        // `budget` bounds the bytes the whole walk reads.
         const MAX_PAGES: usize = 10_000;
 
+        let mut budget = self.max_manifest_size_bytes;
         let mut items: Vec<T> = Vec::new();
         let mut next = Some(location.to_string());
         let mut visited = HashSet::new();
@@ -507,12 +592,15 @@ impl RegistryClient {
                 )));
             }
 
-            next = Self::parse_next_link(&response);
+            next = self.parse_next_link(&response);
 
-            let body = response
-                .bytes()
-                .await
-                .map_err(|e| Error::Internal(format!("failed to read {op} body: {e}")))?;
+            let body = read_capped(response, budget).await?.ok_or_else(|| {
+                Error::Internal(format!(
+                    "{op} exceeded {} bytes",
+                    self.max_manifest_size_bytes
+                ))
+            })?;
+            budget -= body.len();
             items.extend(parse(&body)?);
         }
 
@@ -520,15 +608,14 @@ impl RegistryClient {
     }
 
     /// The `Link` rel="next" URL, resolved against the response's final URL.
-    fn parse_next_link(response: &Response) -> Option<String> {
+    fn parse_next_link(&self, response: &Response) -> Option<String> {
         let header = response.headers().get(LINK)?.to_str().ok()?;
         let target = client::next_page_target(header)?;
-        let base = response.url();
-        let joined = base.join(target).ok()?;
-        // A cross-origin next link would send the paging request, and its auth,
-        // to a host the upstream chose; stop paging rather than follow it.
-        if joined.origin() != base.origin() {
-            warn!("refusing cross-origin pagination Link '{joined}' from {base}");
+        let joined = response.url().join(target).ok()?;
+        // A next link off the registry would send the paging request, and its
+        // auth, to a host the upstream chose; stop paging rather than follow it.
+        if !self.on_registry_origin(&joined) {
+            warn!("refusing pagination Link '{joined}' off {}", self.url);
             return None;
         }
         Some(joined.to_string())
@@ -637,32 +724,14 @@ impl RegistryClient {
         let digest = parse_header(&response, DOCKER_CONTENT_DIGEST).ok();
 
         let limit = self.max_manifest_size_bytes;
-        let known_size = response.content_length();
-        if known_size.is_some_and(|size| size > limit as u64) {
-            return Err(Error::ManifestBodyTooLarge { limit });
-        }
-
-        let capacity = known_size
-            .and_then(|size| usize::try_from(size).ok())
-            .map(|size| size.min(limit))
-            .unwrap_or_default();
-
-        let stream = response.bytes_stream().map_err(io::Error::other);
-        let mut content = Vec::with_capacity(capacity);
-        let mut reader = StreamReader::new(stream).take(limit as u64 + 1);
-        reader
-            .read_to_end(&mut content)
-            .await
-            .map_err(|e| Error::Internal(format!("failed to read manifest body: {e}")))?;
-
-        if content.len() > limit {
-            return Err(Error::ManifestBodyTooLarge { limit });
-        }
+        let body = read_capped(response, limit)
+            .await?
+            .ok_or(Error::ManifestBodyTooLarge { limit })?;
 
         Ok(ManifestResponse {
             media_type,
             digest,
-            body: content,
+            body,
         })
     }
 }

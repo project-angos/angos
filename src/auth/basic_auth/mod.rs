@@ -4,17 +4,20 @@ mod tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
 use argon2::{Argon2, PasswordHash as Argon2PasswordHash, PasswordVerifier};
+use hmac::{Hmac, KeyInit, Mac};
 use http::request::Parts;
 use serde::{Deserialize, Deserializer, de};
+use sha2::Sha256;
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 use tracing::{debug, instrument};
+use uuid::Uuid;
 
 use crate::auth::authorization::basic_credentials;
 use crate::auth::{AuthResult, Error};
@@ -46,6 +49,7 @@ impl<'de> Deserialize<'de> for PasswordHash {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub username: String,
     pub password: PasswordHash,
@@ -66,11 +70,25 @@ pub struct BasicAuthValidator {
     /// Caps concurrent verifications at the core count, so a flood queues here
     /// instead of piling up blocking threads.
     verifications: Arc<Semaphore>,
+    /// Keyed with random bytes per validator, so a reload forgets every login.
+    login_mac: Hmac<Sha256>,
+    /// Logins verified in the last [`VERIFIED_LOGIN_TTL`], by username. Only
+    /// successes land here, so it holds at most one entry per identity.
+    verified: Mutex<HashMap<String, VerifiedLogin>>,
+}
+
+/// When a login passed Argon2, and the MAC of its `username:password`.
+struct VerifiedLogin {
+    at: Instant,
+    mac: Vec<u8>,
 }
 
 /// Wall time every rejection takes, so an unknown username and a wrong password
-/// are indistinguishable whatever the hashes cost, and guessing is throttled.
+/// are indistinguishable whatever the hashes cost.
 const REJECTION_FLOOR: Duration = Duration::from_secs(1);
+
+/// How long a verified login skips Argon2 when a client repeats it.
+const VERIFIED_LOGIN_TTL: Duration = Duration::from_secs(60);
 
 /// Keys identities by username, rejecting duplicates: they would otherwise
 /// collapse into whichever the map iterates last, changing the identity id
@@ -102,6 +120,10 @@ impl BasicAuthValidator {
     ///
     /// Returns [`Error::Initialization`] when two identities share a username.
     pub fn new(identities: &HashMap<String, Config>) -> Result<Self, Error> {
+        let mut key = [0; 64];
+        for chunk in key.as_chunks_mut::<16>().0 {
+            *chunk = Uuid::new_v4().into_bytes();
+        }
         Ok(Self {
             users: build_users(identities)?,
             // A configured hash costs what the real verifications cost, whatever
@@ -113,11 +135,14 @@ impl BasicAuthValidator {
             verifications: Arc::new(Semaphore::new(
                 available_parallelism().map_or(1, NonZeroUsize::get),
             )),
+            login_mac: Hmac::new(&key.into()),
+            verified: Mutex::new(HashMap::new()),
         })
     }
 
     /// Runs Argon2 on the blocking pool so a flood of `Basic` headers cannot
-    /// stall the async workers.
+    /// stall the async workers. A login that passed it in the last
+    /// [`VERIFIED_LOGIN_TTL`] skips it, compared in constant time.
     #[instrument(skip(self, password))]
     async fn validate_credentials(
         &self,
@@ -125,6 +150,21 @@ impl BasicAuthValidator {
         password: String,
     ) -> Result<Option<String>, Error> {
         let user = self.users.get(username);
+        let mut mac = self.login_mac.clone();
+        mac.update(format!("{username}:{password}").as_bytes());
+        if let Some(user) = user
+            && self
+                .verified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(username)
+                .is_some_and(|login| {
+                    login.at.elapsed() < VERIFIED_LOGIN_TTL
+                        && mac.clone().verify_slice(&login.mac).is_ok()
+                })
+        {
+            return Ok(Some(user.id.clone()));
+        }
         // On a miss, burn the same Argon2 work as a real verification so
         // response timing cannot reveal whether the username exists.
         let Some(hash) = user
@@ -151,7 +191,19 @@ impl BasicAuthValidator {
             return Ok(None);
         };
         match verified {
-            Ok(()) => Ok(Some(user.id.clone())),
+            Ok(()) => {
+                self.verified
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        username.to_string(),
+                        VerifiedLogin {
+                            at: Instant::now(),
+                            mac: mac.finalize().into_bytes().to_vec(),
+                        },
+                    );
+                Ok(Some(user.id.clone()))
+            }
             Err(error) => {
                 debug!("Password verification failed: {error}");
                 Ok(None)

@@ -2,11 +2,14 @@
 //! push pipeline, kept idempotent by HEAD-before-PUT under the at-least-once
 //! queue contract.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tracing::debug;
 
 use angos_oci::{Digest, Namespace, Reference, Tag};
@@ -141,44 +144,54 @@ fn replication_lock_key(job: &ReplicationJob) -> String {
     }
 }
 
+/// Runs a replication job gets: with the default backoff, its retries span a
+/// downstream outage of about an hour.
+const MAX_ATTEMPTS: u32 = 24;
+
+fn envelope(job: &ReplicationJob, lock_key: &str) -> Result<JobEnvelope, Error> {
+    Ok(JobEnvelope {
+        max_attempts: Some(MAX_ATTEMPTS),
+        ..JobEnvelope::new(Queue::Replication, job.kind(), lock_key, job)?
+    })
+}
+
 pub fn build_envelope(job: &ReplicationJob) -> Result<JobEnvelope, Error> {
-    JobEnvelope::new(
-        Queue::Replication,
-        job.kind(),
-        &replication_lock_key(job),
-        job,
-    )
+    envelope(job, &replication_lock_key(job))
 }
 
 /// A scrub prune delete keys on the bare reference so repeated reconcile runs
 /// coalesce instead of stacking; keeping the first (older-ts) envelope is the
 /// conservative choice under receiver last-writer-wins.
 pub fn build_prune_delete_envelope(job: &ReplicationJob) -> Result<JobEnvelope, Error> {
-    JobEnvelope::new(
-        Queue::Replication,
-        job.kind(),
-        &lock_key_base("delete", job.target()),
-        job,
-    )
+    envelope(job, &lock_key_base("delete", job.target()))
 }
 
 pub struct ReplicationJobHandler {
     resolver: Arc<RepositoryResolver>,
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
+    jobs_per_downstream: NonZeroUsize,
+    /// The jobs running against each downstream, by name.
+    running: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl ReplicationJobHandler {
+    /// A job finding `jobs_per_downstream` others running against its
+    /// downstream is deferred, so a hung downstream leaves the remaining claim
+    /// loops to the others.
     #[must_use]
     pub fn new(
         resolver: Arc<RepositoryResolver>,
         blob_store: Arc<BlobStore>,
         metadata_store: Arc<MetadataStore>,
+        jobs_per_downstream: NonZeroUsize,
     ) -> Self {
         Self {
             resolver,
             blob_store,
             metadata_store,
+            jobs_per_downstream,
+            running: Mutex::default(),
         }
     }
 
@@ -292,6 +305,20 @@ impl ReplicationJobHandler {
                 "tag-less delete for '{namespace}' has no digest reference"
             ))
         })?;
+        // The push and delete jobs of one tag do not serialise, so a delete
+        // retried after a re-push must not undo it.
+        if self
+            .resolve_current_digest(namespace, target)
+            .await?
+            .is_some()
+        {
+            debug!(
+                namespace = %namespace,
+                %reference,
+                "Delete target exists locally again; treating as converged no-op"
+            );
+            return Ok(());
+        }
         let outcome = pipeline::delete_manifest(
             &downstream.registry_client,
             namespace,
@@ -354,6 +381,20 @@ impl JobHandler for ReplicationJobHandler {
             REPLICATION_PUSH_MANIFEST_KIND,
             REPLICATION_DELETE_MANIFEST_KIND,
         ])?;
+        let downstream = job.target().downstream.as_str();
+        let semaphore = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(downstream.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(self.jobs_per_downstream.get())))
+            .clone();
+        let Ok(_permit) = semaphore.try_acquire_owned() else {
+            return Err(Error::Deferred(format!(
+                "downstream '{downstream}' is already running {} job(s)",
+                self.jobs_per_downstream
+            )));
+        };
 
         // No origin filter: a mutation dispatches replication only when local
         // state changed, so mesh cycles terminate there. The boxing is
@@ -362,7 +403,7 @@ impl JobHandler for ReplicationJobHandler {
         Box::pin(self.attempt(&job)).await.inspect_err(|_| {
             metrics_provider()
                 .replication_push_total
-                .with_label_values(&[job.target().downstream.as_str(), "failed"])
+                .with_label_values(&[downstream, "failed"])
                 .inc();
         })
     }

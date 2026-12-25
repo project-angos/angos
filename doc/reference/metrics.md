@@ -175,8 +175,8 @@ Total webhook authorization requests.
 - `webhook`: Name of the webhook
 - `result`: `allow` and `deny` for a `2xx` or a `401`/`403` answer; `unavailable` when the
   webhook answered any other status and `transport_error` when it could not be reached. Both
-  of the last two deny the request. Every request is authorized by the webhook, so this counter
-  also gives the webhook's request rate.
+  of the last two fail the request with a `503`. Every request is authorized by the webhook,
+  so this counter also gives the webhook's request rate.
 
 **Example:**
 ```promql
@@ -281,6 +281,8 @@ and records nothing, so the counter covers pull-through traffic alone. See
 Each pull records exactly one outcome, `HEAD` and `GET` alike. A `hit` on a
 mutable tag still costs the upstream a `HEAD` to confirm the digest; an
 `immutable_tags` entry skips that check, which is what makes a cached tag free.
+Concurrent pulls of one manifest share its upstream fetch, and each of them
+counts the `miss` or `refresh` that fetch serves.
 
 Every outcome series of a repository with an upstream exists at zero from
 startup and from a configuration reload, so the first pull after a restart is
@@ -292,7 +294,7 @@ a step that `rate` and `increase` see.
 sum by (repository) (rate(angos_pull_through_total{outcome="hit"}[5m])) /
 sum by (repository) (rate(angos_pull_through_total[5m]))
 
-# Pulls that reached the upstream, the rate a remote registry sees
+# Pulls that needed the upstream, at most the rate a remote registry sees
 sum by (repository) (rate(angos_pull_through_total{outcome=~"miss|refresh"}[5m]))
 
 # Manifest refreshes: mutable tags moving upstream
@@ -404,7 +406,7 @@ Total replication pushes to a downstream, by outcome.
 
 **Labels:**
 - `downstream`: the configured downstream `name`
-- `outcome`: `pushed` (manifest/blobs transferred, or a delete applied), `converged` (the downstream already matched, a push whose digest was already present, or a delete whose target was already absent so nothing transferred), `superseded` (downstream already held a newer copy, last-writer-wins, counted as success), `unsupported` (the downstream rejected the delete method with `405`, e.g. it does not support tag deletion; the job completes without converging rather than dead-lettering), or `failed` (the push errored and the job will retry)
+- `outcome`: `pushed` (manifest/blobs transferred, or a delete applied), `converged` (the downstream already matched: a push whose digest was already present, which transfers no blob, or a delete whose target was already absent), `superseded` (downstream already held a newer copy, last-writer-wins, counted as success), `unsupported` (the downstream rejected the delete method with `405`, e.g. it does not support tag deletion; the job completes without converging rather than dead-lettering), or `failed` (the push errored and the job will retry)
 
 **Example:**
 ```promql

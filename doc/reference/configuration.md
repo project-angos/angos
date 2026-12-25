@@ -50,6 +50,16 @@ A syntax error names the source it came from. An error found after merging
 names the offending key path and the sources Angos merged, because a merged
 document has no single source line to quote.
 
+Angos refuses a key it does not know at the top level, among the keys of
+`[global]` and `[repository.<name>]`, in `[auth.*]`, `[event_webhook.<name>]`
+and `[global.scan]`, and in every `access_policy`, `scan` and `index` table.
+There a misspelled key fails the load and `angos validate` with an error naming
+it, since ignoring it could drop a control: a misspelled `rules` under an
+`access_policy` whose `default` is `"allow"` would admit every request. Other
+sections ignore unknown keys, so `[metadata_store]` keeps accepting the
+[retired keys](#unknown-keys). The registry skips `[scanner]`, which
+`angos scanner` reads, so both can share one file.
+
 ### Kubernetes Sources
 
 Angos reads ConfigMaps and Secrets through the Kubernetes API, from one
@@ -173,7 +183,7 @@ change what is trusted; a section's `server_ca_bundle` adds CAs for that client 
 |-----------------------------------|--------------|----------|----------------------------------------------------|
 | `bind_address`                    | string       | required | Address to bind (e.g., `"0.0.0.0"`, `"127.0.0.1"`) |
 | `port`                            | u16          | `8000`   | Port number                                        |
-| `query_timeout`                   | non-zero u64 | `3600`   | Query timeout in seconds                           |
+| `query_timeout`                   | non-zero u64 | `3600`   | Seconds a request may run before the grace period  |
 | `query_timeout_grace_period`      | non-zero u64 | `60`     | Grace period for queries in seconds                |
 | `handshake_timeout`               | non-zero u64 | `10`     | Seconds a client may take to finish its handshake  |
 
@@ -200,13 +210,13 @@ listener.
 |-----------------------------|----------|----------|---------------------------------------------|
 | `max_concurrent_requests`   | non-zero usize | `64` | Tokio worker threads (minimum `1`, see Performance Tuning) |
 | `max_concurrent_cache_jobs` | usize    | `4`      | Maximum concurrent cache jobs (minimum `1`). With `[global.job_queue]` enabled, also bounds the number of jobs each `angos worker` processes in parallel. |
-| `max_concurrent_replication_jobs` | non-zero usize | `4` | Concurrency for replication jobs (minimum `1`). Bounds how many replication pushes are handled in parallel by each `angos worker`, the server's in-process drain, and the `angos reconcile replication` end-of-run drain. |
+| `max_concurrent_replication_jobs` | non-zero usize | `4` | Concurrency for replication jobs (minimum `1`). Bounds how many replication pushes are handled in parallel by each `angos worker`, the server's in-process drain, and the `angos reconcile replication` end-of-run drain. A worker or the server runs at most half of them, rounded up, against one downstream, so a hung downstream leaves the rest to the others. |
 | `max_concurrent_scan_jobs` | usize | `2` | Worker concurrency for the scan queue |
 | `max_concurrent_index_jobs` | usize | `4` | Worker concurrency for the layer index queue; a job inflates one layer on one core |
 | `max_index_size`            | string   | `"50GiB"` | Uncompressed bytes an index job reads of one layer, which bounds how long it runs; a larger layer is not indexed |
 | `max_index_entries`         | usize    | `500000` | Entries one layer listing may hold, about 1 KiB of memory each while indexing; a layer with more is not indexed |
-| `max_manifest_size`         | string   | `"5MiB"` | Maximum manifest body size accepted from clients or upstream registries, and read back from storage; lowering it makes larger stored manifests unreadable |
-| `max_blob_size`             | string   | `"100GiB"` | Maximum total size of a single blob upload; a larger upload is rejected with `BLOB_UPLOAD_INVALID` (HTTP 413) |
+| `max_manifest_size`         | string   | `"5MiB"` | Maximum manifest body size accepted from clients or upstream registries, and read back from storage; it also caps the total size of a tag or referrers listing read from an upstream or downstream registry, and the annotations one referrers page carries. Lowering it makes larger stored manifests unreadable |
+| `max_blob_size`             | string   | `"100GiB"` | Maximum total size of a single blob upload; a larger upload is rejected with `BLOB_UPLOAD_INVALID` (HTTP 413), and a pull-through cache fill refuses a larger blob |
 | `blob_stream_frame_size`    | string   | `"128KiB"` | Read buffer each frame of a streamed blob response is filled from; larger frames cost fewer allocations and body writes per blob served, at one buffer per in-flight response |
 | `update_pull_time`          | bool     | `false`  | Track pull times for retention policies     |
 | `enable_blob_redirect`      | bool     | `true`   | Allow HTTP 307 redirects for blob downloads. |
@@ -220,7 +230,7 @@ listener.
 | `namespace_walk_concurrency`| usize > 0| `128`    | Concurrent directory scans a catalog / upload-namespace walk keeps in flight, hiding per-request backend latency on S3. Zero is refused. |
 | `listing_read_concurrency`  | usize > 0| `16`     | Concurrent reads an admin listing behind the web UI keeps in flight per request: revision records, referrer descriptors, job records. Raise it on a high-latency store to shorten the manifest view's load; zero is refused. |
 | `reference_write_concurrency` | usize > 0 | `64` | Reference keys a manifest push or pull-through fill writes at once, one per digest the manifest names. A manifest naming more takes one more round trip per batch; zero is refused. |
-| `revision_cache_entries`    | usize > 0| `100000` | Manifests whose index children each replica keeps in memory, about 200 bytes each and more for an index, so paging the revision listing reads each manifest body once. A namespace with more revisions than this reads them all on every page; zero is refused. |
+| `revision_cache_entries`    | usize > 0| `100000` | Manifests whose index children each replica keeps in memory, about 200 bytes each and more for an index, so paging the revision listing reads each manifest body once. Each replica also empties its cache whole once the manifest bodies its analyses came from pass 256 MiB. A namespace past either bound reads every body on every page; zero is refused. |
 | `namespace_counts`          | bool     | `true`   | Count each listed namespace's tags, manifests and uploads, three full enumerations per namespace the namespace listing returns. Set to `false` on a large store to make that listing, and the web UI's namespace pages, fast; the counts are then left out of the response and the UI hides those columns. |
 | `prune_orphan_namespaces`   | bool     | `true`   | Let `angos prune` clear the namespaces no configured repository owns. Set to `false` to keep them; their content then falls to the global retention policy. See [Clearing Orphan Namespaces](../how-to/run-storage-maintenance.md#clearing-orphan-namespaces). |
 | `gc_grace_secs`             | u64      | `300`    | Reclamation grace period, used by the serving process and scrub alike: young keys read as live, the push path re-checks the collector after this long, and gc run markers derive their TTL from it. Lower it only in a maintenance config for offline runs against a store with no live traffic; the serving processes must keep a value that exceeds clock skew plus the longest write stall. |
@@ -267,12 +277,12 @@ only the tunables below.
 |---|---|---|---|
 | `pending_refresh_interval_secs` | u64 | `15` | How often the server refreshes the `angos_job_queue_pending` gauge. Must be at least `5` (sub-5s ticks induce LIST storms on S3). |
 | `pending_ready_horizon_secs` | u64 | `600` | Readiness horizon for the `angos_job_queue_pending` gauge. Only envelopes whose `not_before` falls within `[..., now + horizon]` are counted. Set comfortably larger than your worker pod startup time so KEDA has lead time to scale up before the work becomes claimable. |
-| `max_attempts` | u32 | `5` | Times a failing job is retried before it is dead-lettered. |
+| `max_attempts` | u32 | `5` | Runs a job gets before the queue dead-letters it: each failure counts, and so does a run whose worker stopped before it finished. Replication jobs ignore it and get 24 runs, which with the default backoff span a downstream outage of about an hour. |
 | `retry_backoff_min_ms` | u64 | `100` | First retry backoff delay; the exponential schedule grows from here. |
-| `retry_backoff_max_ms` | u64 | `10000` | Ceiling on the exponential retry backoff. |
+| `retry_backoff_max_ms` | u64 | `300000` | Ceiling on the exponential retry backoff. |
 | `claim_ttl_secs` | u64 | `60` | Lease on a job claim, in seconds. A crashed worker's jobs are taken over after this long; the holder refreshes the lease at a third of it. Minimum `3`. |
 
-> **Crash takeover is bounded by `claim_ttl_secs`.** A worker that claims a job leases the job's claim key for `claim_ttl_secs` and refreshes the lease at a third of it. If the holder dies mid-job, another worker takes the claim over once the lease lapses and re-runs the job; handlers are idempotent, so the re-run duplicates work at worst. Transient refresh errors are tolerated while the last verified lease still covers the holder.
+> **Crash takeover is bounded by `claim_ttl_secs`.** A worker that claims a job leases the job's claim key for `claim_ttl_secs` and refreshes the lease at a third of it. If the holder dies mid-job, another worker takes the claim over once the lease lapses and re-runs the job after a retry backoff; handlers are idempotent, so the re-run duplicates work at worst. The run that died counts against `max_attempts`, so the queue dead-letters a job that keeps crashing its worker instead of running it forever. A shutdown that outlasts its grace period likewise costs each job it cuts short one attempt. Transient refresh errors are tolerated while the last verified lease still covers the holder.
 
 See [Enable Durable Cache Jobs](../how-to/durable-cache-jobs.md) for a full
 setup guide including `angos worker` invocation and KEDA autoscaling.
@@ -307,7 +317,7 @@ Compaction changes only how pulls are stored: each uncompacted pull is one key u
 
 ### Index (`global.index`)
 
-The index policy of every repository without an [`index`](#index-repositorynamespaceindex) table of its own: which images have their filesystem indexed as they land, and whose listings `angos reconcile index` keeps. An image outside the policy is indexed the first time someone opens its filesystem.
+The index policy of every repository without an [`index`](#index-repositorynamespaceindex) table of its own: which images have their filesystem indexed as they land, and whose listings `angos reconcile index` keeps. An image outside the policy is indexed the first time someone opens its filesystem; in a pull-through repository, only when the repository has an index policy, this one or its own.
 
 | Option    | Type     | Default | Description                                                  |
 |-----------|----------|---------|--------------------------------------------------------------|
@@ -320,12 +330,12 @@ The table sets at least one of the two keys.
 
 ## Cache (`cache`)
 
-What the registry caches: the JWKS and discovery documents of each OIDC provider,
-and the bearer tokens it holds against pull-through upstreams. All of it is derived and bounded by a TTL, so the
-default in-memory cache is safe across any number of replicas: nothing in it
-decides what a replica serves. Redis is optional, and shares those entries so a
-new replica starts warm and every replica refetches a JWKS once rather than
-once each.
+What the registry caches: the bearer tokens it holds against pull-through
+upstreams. Each expires after a TTL and Angos can fetch it again, so the default
+in-memory cache is safe across any number of replicas: nothing in it decides
+what a replica serves. Redis is optional, and shares those tokens so a new replica starts warm.
+Each process keeps the JWKS and discovery documents of its OIDC providers in its
+own memory whatever this setting, so a write to Redis cannot plant a signing key.
 
 ### Redis Cache (`cache.redis`)
 
@@ -333,6 +343,9 @@ once each.
 |--------------|--------|----------|----------------------------------------------|
 | `url`        | string | required | Redis URL (e.g., `"redis://localhost:6379"`) |
 | `key_prefix` | string | required | Prefix for cache keys                        |
+
+While Redis is unreachable, a cache call gives up after two connection attempts
+of at most 500 ms each, and Angos requests the upstream token as on a miss.
 
 ---
 
@@ -360,7 +373,7 @@ directory.
 | `bucket`                         | string | required  | S3 bucket name                     |
 | `region`                         | string | required  | AWS region                         |
 | `key_prefix`                     | string | -         | Prefix for S3 keys                 |
-| `multipart_part_size`            | string | `"50MiB"` | Minimum multipart part size (5 MiB to 5 GiB) |
+| `multipart_part_size`            | string | `"50MiB"` | Minimum multipart part size (5 MiB to 5 GiB), and the `OCI-Chunk-Min-Length` announced to clients |
 | `multipart_copy_threshold`       | string | `"5GB"`   | Blob size above which S3 upload completion uses multipart copy |
 | `multipart_copy_chunk_size`      | string | `"100MB"` | Server-side part size for multipart copy |
 | `multipart_copy_jobs`            | usize  | `4`       | Max concurrent multipart copy jobs |
@@ -383,13 +396,13 @@ Each OCI `PATCH` request streams into a long-lived S3 multipart upload, with no 
 
 A `PATCH` that carries a `Content-Length` is uploaded directly as an `UploadPart` with that known length, split into equal parts only where it would breach S3's 5 GiB per-part ceiling. A chunked `PATCH` (no `Content-Length`, as `docker push` sends) is drained to EOF, flushing an `UploadPart` each time `multipart_part_size` bytes accumulate and restaging the trailing remainder.
 
-Memory usage per upload: for a known-length `PATCH`, up to one ~1 MiB streaming read frame, with no data buffered beyond the current frame. For a chunked `PATCH`, one `multipart_part_size` part while it fills; the remainder the previous `PATCH` staged streams back into it, so the bound stays one part size per in-flight request.
+Memory usage per upload: for a known-length `PATCH`, up to one ~1 MiB streaming read frame for full parts, plus the sub-part remainder until Angos stages it. For a chunked `PATCH`, one `multipart_part_size` part while it fills; the remainder the previous `PATCH` staged streams back into it, so the bound stays one part size per in-flight request. Across all uploads a replica holds at most 8 part buffers, so upload memory stays under 8 × `multipart_part_size`, and a request waits while all 8 are in use.
 
 **Uniform mode (`multipart_uniform_parts = true`)**
 
 A long-lived S3 multipart upload is maintained across all `PATCH` requests. Both a known-length `PATCH` and a chunked `PATCH` (no `Content-Length`, as `docker push` sends) commit non-final parts of exactly `multipart_part_size` bytes; the final part may be smaller. The S3 protocol only requires non-final parts to be ≥ 5 MiB; uniform sizing is an additional constraint imposed by some S3 storage providers. Use this mode only if your provider rejects uploads with variable part sizes.
 
-Memory usage per upload: streaming read frames for full parts, plus at most one trailing staged chunk smaller than `multipart_part_size`. A chunked `PATCH` buffers up to one `multipart_part_size` part, the same as the known-length remainder.
+Memory usage per upload: streaming read frames for full parts, plus at most one trailing staged chunk smaller than `multipart_part_size`. A chunked `PATCH` buffers up to one `multipart_part_size` part, the same as the known-length remainder. Both draw on the same 8 part buffers per replica.
 
 ```toml
 # Most S3 providers (AWS S3, Exoscale, etc.)
@@ -409,9 +422,9 @@ Optional. Defaults to the blob store's backend and settings.
 
 ### Unknown Keys
 
-Unknown keys under any section are ignored, so configs carrying knobs of
-removed subsystems (`lock_strategy`, `conditional_operations`,
-`access_time_debounce_secs`, `link_cache_ttl`, `cache_ttl`) keep loading. Remove them at
+`[metadata_store]` ignores unknown keys, so configs carrying knobs of removed
+subsystems (`lock_strategy`, `conditional_operations`,
+`access_time_debounce_secs`, `link_cache_ttl`) keep loading. Remove them at
 your convenience.
 
 ### Filesystem (`metadata_store.fs`)
@@ -433,8 +446,8 @@ and presign options have no effect there.
 
 There is no lock backend: reads and writes are lock-free, blob reclamation is
 fenced by the `v2/gc/` marker protocol, and the durable job queue serialises
-workers with atomically created claim keys. `lock_strategy` tables are
-ignored like any unknown key (see [Unknown Keys](#unknown-keys)).
+workers with atomically created claim keys. `[metadata_store]` ignores
+its retired `lock_strategy` tables (see [Unknown Keys](#unknown-keys)).
 
 ---
 
@@ -647,6 +660,8 @@ The scan policy of this repository's images, in place of the one in [`global.sca
 
 The index policy of this repository's images, in place of [`global.index`](#index-globalindex): the same `default`, `index` or `skip`, and `rules`. Sets at least one of the two keys.
 
+A pull-through repository needs an index policy, this one or `global.index`, to index anything: without one, [opening an image](api-endpoints.md#layer-entries) neither fetches nor indexes its layers, since any reader could otherwise have the registry fetch and index every layer the upstream holds. `default = "skip"` indexes such a repository's images on first open and none as they land.
+
 ---
 
 ## Event Webhooks (`event_webhook.<name>`)
@@ -658,7 +673,8 @@ HTTP POST notifications for registry operations. See [Event Webhooks Reference](
 | `url`               | string   | required | HTTP/HTTPS endpoint URL                          |
 | `policy`            | string   | required | Delivery policy: `required`, `optional`, `async` |
 | `events`            | [string] | required | Event types to deliver (at least one)            |
-| `token`             | string   | -        | Bearer token and HMAC signing secret             |
+| `token`             | string   | -        | Bearer token sent with each delivery             |
+| `signing_secret`    | string   | -        | HMAC key signing each delivery, never sent       |
 | `timeout_ms`        | u64      | `5000`   | HTTP request timeout in milliseconds             |
 | `max_retries`       | u32      | policy   | Maximum retry attempts after initial failure (max 16); defaults to `3` for `required`, `0` otherwise |
 | `repository_filter` | [string] | -        | Regex patterns to match repository names         |
@@ -666,8 +682,9 @@ HTTP POST notifications for registry operations. See [Event Webhooks Reference](
 | `client_certificate_bundle` | string | - | Client certificate for mTLS                      |
 | `client_private_key` | string  | -        | Client key for mTLS                              |
 
-`url`, `events`, `token`, and `repository_filter` are validated when the
-configuration is loaded. If `token` is set, it must not be empty.
+`url`, `events`, `token`, `signing_secret`, and `repository_filter` are
+validated when the configuration is loaded. `token` and `signing_secret` must
+not be empty when set, and must differ from each other.
 
 Webhooks are enabled by referencing their names:
 
@@ -685,7 +702,7 @@ The scanner service scanning repositories send their image pushes to, and the sc
 | Option         | Type     | Default  | Description                                                  |
 |----------------|----------|----------|--------------------------------------------------------------|
 | `url`          | string   | required | Base URL of the scanner service; the job posts to its `/scan` |
-| `token`        | string   | -        | Bearer token the service expects, when it checks one         |
+| `token`        | string   | required | Bearer token the service expects, its `[scanner]` `token`    |
 | `timeout_secs` | u64      | `600`    | Bound on one scan request, pull and analysis included        |
 | `server_ca_bundle` | string | -      | CA bundle trusted for the scanner service, beside the system roots |
 | `client_certificate_bundle` | string | - | Client certificate for mTLS                             |
@@ -705,8 +722,9 @@ Read by `angos scanner` alone, so a scanner host's configuration can hold this s
 |------------------------|--------|-----------|--------------------------------------------------------------|
 | `bind_address`         | string | `0.0.0.0` | Address the service listens on                               |
 | `port`                 | u16    | `8766`    | Port the service listens on                                  |
-| `token`                | string | -         | Bearer token a scan request must carry; unset accepts any    |
+| `token`                | string | required  | Bearer token a scan request must carry                       |
 | `max_concurrent_scans` | usize  | `2`       | Scanner processes run at once; further requests wait. Trivy locks its cache and runs one at a time whatever the value |
+| `timeout_secs`         | u64    | `540`     | Bound on one scan: the service kills a scanner that runs longer. Keep it below the registry's `[global.scan]` `timeout_secs` |
 | `registry.url`         | string | required  | Registry the scanner pulls images from                       |
 | `registry.username`    | string | -         | Identity the scanner pulls with; set with `registry.password` or not at all |
 | `registry.password`    | string | -         | Its password                                                 |

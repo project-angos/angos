@@ -62,7 +62,9 @@
 		if (result.error) {
 			error = `Could not load more repositories (${result.error}).`;
 		} else if (result.data) {
-			repositories = [...repositories, ...result.data.repositories];
+			// A listing that changed since the last page repeats rows already shown.
+			const loaded = new Set(repositories.map((repo) => repo.name));
+			repositories = [...repositories, ...result.data.repositories.filter((repo) => !loaded.has(repo.name))];
 			next = result.data.next;
 		}
 	}

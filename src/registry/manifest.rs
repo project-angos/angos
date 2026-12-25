@@ -1,21 +1,23 @@
 use std::iter::once;
 use std::pin::pin;
 use std::slice;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::future::{join_all, try_join_all};
+use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::join;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
 use tracing::{debug, error, instrument, warn};
 
 use angos_oci::request::{
     DeleteManifestRequest, GetManifestRequest, HeadManifestRequest, PutManifestRequest,
 };
-use angos_oci::{
-    Content, Descriptor, Digest, Manifest, MediaRange, MediaType, Namespace, Reference, Tag,
-};
+use angos_oci::{Content, Descriptor, Digest, Manifest, MediaType, Namespace, Reference, Tag};
 use angos_oci_service::{Accepted, ManifestDescriptor, ManifestGet, ManifestWritten};
 
 use crate::cache_fill::CACHE_ACTOR;
@@ -33,8 +35,16 @@ use crate::scan::{self, SCAN_ACTOR, SCAN_ANNOTATION_PREFIX, ScanImagePayload};
 
 pub const DEFAULT_MAX_MANIFEST_SIZE_BYTES: usize = 5 * 1024 * 1024;
 
-/// Referenced digests a push checks the ownership of at once.
+/// Referenced digests a push checks at once, for ownership and for bytes.
 const REFERENCE_CHECK_CONCURRENCY: usize = 16;
+
+/// How long a pull of a cached mutable tag waits for the upstream to say
+/// whether the tag moved, before serving the copy unchecked.
+const UPSTREAM_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a pull waits for another pull's fetch of the same manifest before
+/// fetching it too, so a hung upstream delays the pulls behind it only once.
+const SHARED_FETCH_WAIT: Duration = Duration::from_secs(10);
 
 /// How a manifest push treats newly-referenced digests the target namespace
 /// does not already own, enforced by
@@ -255,20 +265,20 @@ async fn serveable_cached<T>(
     }
 }
 
-/// Answers a cached pull from `serveable`, calling `fetch` when the copy is
-/// missing or re-pointed, and records the one outcome the pull ends on. A
-/// refetch the upstream is unavailable for serves the copy it would have
-/// replaced: an outdated image beats none.
+/// Answers a cached pull from `serveable`, calling `fetch` with the copy it
+/// replaces, if any, when the copy is missing or re-pointed, and records the
+/// one outcome the pull ends on. A refetch the upstream is unavailable for
+/// serves the copy it would have replaced: an outdated image beats none.
 async fn serve_cached<T>(
     upstream: &Repository,
     serveable: ServeLocal<T>,
-    fetch: impl AsyncFnOnce() -> Result<T, Error>,
+    fetch: impl AsyncFnOnce(Option<&T>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let (outcome, served) = match serveable {
         ServeLocal::Hit(value) => ("hit", Ok(value)),
         ServeLocal::Stale(value) => ("stale", Ok(value)),
-        ServeLocal::Miss => ("miss", fetch().await),
-        ServeLocal::Refresh(value) => match fetch().await {
+        ServeLocal::Miss => ("miss", fetch(None).await),
+        ServeLocal::Refresh(value) => match fetch(Some(&value)).await {
             Err(error @ Error::UpstreamUnavailable(_)) => {
                 warn!("Serving the cached manifest the upstream re-pointed: {error}");
                 ("stale", Ok(value))
@@ -284,7 +294,6 @@ async fn serve_cached<T>(
 /// re-pointed it; a digest or an immutable tag never moves.
 async fn needs_upstream_pull(
     upstream: &Repository,
-    accepted_types: &[MediaRange],
     namespace: &Namespace,
     reference: &Reference,
     is_tag_immutable: bool,
@@ -296,9 +305,16 @@ async fn needs_upstream_pull(
 
     // An upstream that omits `Docker-Content-Digest` reads as re-pointed, so
     // the body is refetched rather than served unverified.
-    let head = upstream
-        .head_manifest(accepted_types, namespace, reference)
-        .await?;
+    let head = timeout(
+        UPSTREAM_CHECK_TIMEOUT,
+        upstream.head_manifest(namespace, reference),
+    )
+    .await
+    .map_err(|_| {
+        Error::UpstreamUnavailable(format!(
+            "no upstream answered within {UPSTREAM_CHECK_TIMEOUT:?}"
+        ))
+    })??;
     Ok(head.digest.as_ref() != Some(local_digest))
 }
 
@@ -349,7 +365,6 @@ impl Registry {
         let serveable = serveable_cached(local, async |meta| {
             needs_upstream_pull(
                 upstream,
-                &request.accepted_types,
                 &request.namespace,
                 &request.reference,
                 is_tag_immutable,
@@ -358,28 +373,16 @@ impl Registry {
             .await
         })
         .await?;
-        // A local copy counts as pulled, stale or not, as the GET's read of it
-        // does.
-        if !matches!(serveable, ServeLocal::Miss) {
-            self.record_manifest_pull(
-                &request.namespace,
-                &LinkKind::from(&request.reference),
-                client,
-            )
-            .await?;
-        }
 
-        // The freshness check above decided: fetch, with no second local read
-        // or upstream check.
-        serve_cached(upstream, serveable, async || {
+        // The freshness check above decided: fetch, with no second upstream
+        // check.
+        let served = serve_cached(upstream, serveable, async |replaced| {
             let body = self
                 .fetch_upstream_manifest(
                     upstream,
-                    &GetManifestRequest {
-                        namespace: request.namespace.clone(),
-                        reference: request.reference.clone(),
-                        accepted_types: request.accepted_types.clone(),
-                    },
+                    &request.namespace,
+                    &request.reference,
+                    replaced.map(|meta| &meta.digest),
                 )
                 .await?;
 
@@ -399,7 +402,14 @@ impl Registry {
                 length: bytes.len() as u64,
             })
         })
-        .await
+        .await?;
+        self.record_manifest_pull(
+            &request.namespace,
+            &LinkKind::from(&request.reference),
+            client,
+        )
+        .await?;
+        Ok(served)
     }
 
     /// Record one pull of `link` once the request has committed to serving it,
@@ -478,13 +488,12 @@ impl Registry {
         let GetManifestRequest {
             namespace,
             reference,
-            accepted_types,
+            ..
         } = request;
-        let local = self.get_local_manifest(namespace, reference, client).await;
+        let local = self.read_local_manifest(namespace, reference).await;
         let serveable = serveable_cached(local, async |body| {
             needs_upstream_pull(
                 upstream,
-                accepted_types,
                 namespace,
                 reference,
                 is_tag_immutable,
@@ -493,27 +502,52 @@ impl Registry {
             .await
         })
         .await?;
-        serve_cached(upstream, serveable, async || {
-            self.fetch_upstream_manifest(upstream, request).await
+        let served = serve_cached(upstream, serveable, async |replaced| {
+            self.fetch_upstream_manifest(
+                upstream,
+                namespace,
+                reference,
+                replaced.map(ManifestGet::digest),
+            )
+            .await
         })
-        .await
+        .await?;
+        self.record_manifest_pull(namespace, &LinkKind::from(reference), client)
+            .await?;
+        Ok(served)
     }
 
-    /// The upstream's manifest for `request`, stored in the cache on the way
-    /// out.
+    /// The upstream's manifest for `reference`, stored in the cache on the way
+    /// out. Pulls of one manifest fetch it in turn, each reading the local copy
+    /// again first, so they share one upstream GET; a copy whose digest is
+    /// `replaced` is the one a refresh supersedes, and is not served.
     async fn fetch_upstream_manifest(
         &self,
         upstream: &Repository,
-        request: &GetManifestRequest,
+        namespace: &Namespace,
+        reference: &Reference,
+        replaced: Option<&Digest>,
     ) -> Result<ManifestGet, Error> {
-        let GetManifestRequest {
-            namespace,
-            reference,
-            accepted_types,
-        } = request;
-        let fetched = upstream
-            .get_manifest(accepted_types, namespace, reference)
-            .await?;
+        let fetch_lock = {
+            let mut fetches = self.manifest_fetches.lock().await;
+            let key = (namespace.clone(), reference.clone());
+            if let Some(lock) = fetches.get(&key).and_then(Weak::upgrade) {
+                lock
+            } else {
+                fetches.retain(|_, lock| lock.strong_count() > 0);
+                let lock = Arc::new(AsyncMutex::new(()));
+                fetches.insert(key, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _turn = timeout(SHARED_FETCH_WAIT, fetch_lock.lock()).await;
+        if let Ok(local) = self.read_local_manifest(namespace, reference).await
+            && Some(local.digest()) != replaced
+        {
+            return Ok(local);
+        }
+
+        let fetched = upstream.get_manifest(namespace, reference).await?;
 
         // `Docker-Content-Digest` may be omitted, so hash the body under the
         // algorithm the reference asked for; a tag names none and takes sha256.
@@ -571,9 +605,21 @@ impl Registry {
         reference: &Reference,
         client: &EventActor,
     ) -> Result<ManifestGet, Error> {
-        let blob_link = LinkKind::from(reference);
-        let link = self.metadata_store.read_link(namespace, &blob_link).await?;
-        self.record_manifest_pull(namespace, &blob_link, client)
+        let manifest = self.read_local_manifest(namespace, reference).await?;
+        self.record_manifest_pull(namespace, &LinkKind::from(reference), client)
+            .await?;
+        Ok(manifest)
+    }
+
+    /// The stored manifest `reference` names, read without recording a pull.
+    async fn read_local_manifest(
+        &self,
+        namespace: &Namespace,
+        reference: &Reference,
+    ) -> Result<ManifestGet, Error> {
+        let link = self
+            .metadata_store
+            .read_link(namespace, &LinkKind::from(reference))
             .await?;
 
         // A tag entry can outlive its manifest, whose bytes wait for the
@@ -721,8 +767,8 @@ impl Registry {
         let changed = tag_moved || (matches!(reference, Reference::Digest(_)) && digest_moved);
 
         // A write dispatches its own follow-up work, so a cache fill and a
-        // client push behave alike; a refresh to the same digest changes
-        // nothing and so dispatches nothing.
+        // client push behave alike; a replay changes nothing and so
+        // dispatches nothing.
         if changed {
             let applies = |policy: Option<&ImagePolicy>| {
                 policy.is_some_and(|policy| policy.applies_at_push(namespace, &written_tags))
@@ -768,14 +814,15 @@ impl Registry {
     ) -> Result<(bool, bool), Error> {
         let store = &self.metadata_store;
         store.pin_references(namespace, pins).await?;
-        try_join_all(keys.stored.iter().map(
-            async |digest| match self.blob_store.size(digest).await {
-                Ok(_) => Ok(()),
-                Err(Error::BlobUnknown | Error::NotFound) => Err(Error::ManifestBlobUnknown),
-                Err(error) => Err(error),
-            },
-        ))
-        .await?;
+        stream::iter(keys.stored.iter().map(Ok))
+            .try_for_each_concurrent(REFERENCE_CHECK_CONCURRENCY, async |digest| {
+                match self.blob_store.size(digest).await {
+                    Ok(_) => Ok(()),
+                    Err(Error::BlobUnknown | Error::NotFound) => Err(Error::ManifestBlobUnknown),
+                    Err(error) => Err(error),
+                }
+            })
+            .await?;
 
         let digest_moved = store
             .put_revision(namespace, digest, keys.media_type, keys.authored_at)
@@ -1404,12 +1451,15 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration as StdDuration;
 
     use chrono::{Duration, SubsecRound};
     use futures_util::future::join_all;
     use http::StatusCode;
-    use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+    use http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
     use serde_json::{Value, json};
+    use tokio::task::yield_now;
+    use tokio::time::{Instant, pause};
     use wiremock::matchers::{any, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1417,7 +1467,7 @@ mod tests {
     use angos_oci::header::{DOCKER_CONTENT_DIGEST, OCI_TAG};
     use angos_oci::request::{DeleteBlobRequest, PutManifestRequest};
     use angos_oci::response::REPLICATION_SUPERSEDED_CODE;
-    use angos_oci::{Algorithm, MediaType, Namespace, Tag};
+    use angos_oci::{Algorithm, MediaRange, MediaType, Namespace, Tag, manifest_accept_types};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -2388,6 +2438,179 @@ mod tests {
             manifest.digest, requested,
             "the recomputed digest must use the requested algorithm, not a sha256 default"
         );
+    }
+
+    /// The upstream is asked for every manifest type whatever the client
+    /// accepts, on the fill and on the freshness check alike, since the copy it
+    /// answers with is served to every later client.
+    #[tokio::test]
+    async fn the_upstream_is_asked_for_every_manifest_type() {
+        const REPOSITORY: &str = "pull-through-accept";
+        let case = FSRegistryTestCase::new();
+        let (content, _) = create_raw_test_manifest();
+        let upstream = MockServer::start().await;
+        mount_manifest_without_digest_header(&upstream, REPOSITORY, "latest", &content).await;
+        mount_moved_latest(&upstream, REPOSITORY).await;
+        let repository = pull_through_repository(&upstream, REPOSITORY).await;
+
+        for _ in 0..2 {
+            get_manifest(
+                case.registry(),
+                Some(&repository),
+                &[MediaRange::from(MediaType::docker_manifest())],
+                &Namespace::new(REPOSITORY).unwrap(),
+                latest(),
+                false,
+                &EventActor::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let expected: Vec<String> = manifest_accept_types()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let requests = upstream.received_requests().await.unwrap();
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, ["GET", "HEAD", "GET"]);
+        for request in &requests {
+            let accepted: Vec<String> = request
+                .headers
+                .get_all(ACCEPT)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .collect();
+            assert_eq!(accepted, expected, "{} {}", request.method, request.url);
+        }
+    }
+
+    /// A freshness check the upstream never answers gives up after
+    /// `UPSTREAM_CHECK_TIMEOUT` and serves the cached tag, instead of holding
+    /// the pull for the upstream's read timeout.
+    #[tokio::test]
+    async fn a_hung_freshness_check_serves_the_cached_tag() {
+        const REPOSITORY: &str = "pull-through-hung";
+        let case = FSRegistryTestCase::new();
+        let registry = case.registry();
+        let (content, _) = create_raw_test_manifest();
+        let (upstream, repository) = cache_latest(registry, REPOSITORY, &content).await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(200).set_delay(StdDuration::from_secs(60)))
+            .mount(&upstream)
+            .await;
+
+        pause();
+        let started = Instant::now();
+        let manifest = get_manifest(
+            registry,
+            Some(&repository),
+            &[],
+            &Namespace::new(REPOSITORY).unwrap(),
+            latest(),
+            false,
+            &EventActor::default(),
+        )
+        .await
+        .expect("a cached tag must be served past a hung freshness check");
+
+        assert_eq!(expect_content(manifest).bytes, content);
+        let waited = started.elapsed();
+        assert!(waited < UPSTREAM_CHECK_TIMEOUT * 2, "waited {waited:?}");
+        assert_eq!(pull_through_count(REPOSITORY, "stale"), 1);
+    }
+
+    /// A pull-through miss records its pull, GET and HEAD alike, so retention
+    /// does not read an image pulled once as never pulled.
+    #[tokio::test]
+    async fn a_pull_through_miss_records_one_pull() {
+        const REPOSITORY: &str = "pull-through-stamps";
+        let namespace = Namespace::new(REPOSITORY).unwrap();
+        let (content, _) = create_raw_test_manifest();
+
+        for head in [false, true] {
+            let test_case = FSRegistryTestCase::new();
+            let stamps = Arc::new(AtomicUsize::new(0));
+            let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
+                test_case.metadata_store().object_store().clone(),
+                CountAtimeStamps {
+                    dir: namespace.tag_atime_entry_dir(&Tag::new("latest").unwrap()),
+                    stamps: stamps.clone(),
+                },
+            ));
+            let registry = create_test_registry_recording_pulls(
+                test_case.blob_store(),
+                metadata_store_over(hooked),
+            );
+            let upstream = MockServer::start().await;
+            mount_manifest_without_digest_header(&upstream, REPOSITORY, "latest", &content).await;
+            let repository = pull_through_repository(&upstream, REPOSITORY).await;
+
+            if head {
+                let request = HeadManifestRequest {
+                    namespace: namespace.clone(),
+                    reference: latest(),
+                    accepted_types: Vec::new(),
+                };
+                registry
+                    .head_cached_manifest(&repository, &request, false, &EventActor::default())
+                    .await
+                    .unwrap();
+            } else {
+                get_manifest(
+                    &registry,
+                    Some(&repository),
+                    &[],
+                    &namespace,
+                    latest(),
+                    false,
+                    &EventActor::default(),
+                )
+                .await
+                .unwrap();
+            }
+
+            assert_eq!(stamps.load(Ordering::SeqCst), 1, "head: {head}");
+        }
+    }
+
+    /// Concurrent misses of one manifest share one upstream GET.
+    #[tokio::test]
+    async fn concurrent_misses_share_one_upstream_fetch() {
+        const REPOSITORY: &str = "pull-through-shared";
+        let case = FSRegistryTestCase::new();
+        let namespace = Namespace::new(REPOSITORY).unwrap();
+        let (content, _) = create_raw_test_manifest();
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{REPOSITORY}/manifests/latest")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(content.clone())
+                    .insert_header(CONTENT_TYPE, IMAGE_MANIFEST_MEDIA_TYPE)
+                    .set_delay(StdDuration::from_millis(300)),
+            )
+            .mount(&upstream)
+            .await;
+        let repository = pull_through_repository(&upstream, REPOSITORY).await;
+        let client = EventActor::default();
+
+        let pulls = (0..8).map(|_| {
+            get_manifest(
+                case.registry(),
+                Some(&repository),
+                &[],
+                &namespace,
+                latest(),
+                false,
+                &client,
+            )
+        });
+        for pulled in join_all(pulls).await {
+            assert_eq!(expect_content(pulled.unwrap()).bytes, content);
+        }
+
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     }
 
     /// A delete cascades the manifest's config, layer and child links, which it can
@@ -4104,29 +4327,109 @@ mod tests {
         );
     }
 
+    /// CI re-pushing an unchanged image must refresh the tag's timestamp, or
+    /// time-based retention deletes the tag it just pushed. A replicated
+    /// re-push carries its author's time, as any replicated write does.
     #[tokio::test]
-    async fn same_digest_re_push_preserves_created_at() {
-        // An idempotent re-push (e.g. CI re-pushing an unchanged image) must not
-        // advance the tag's LWW timestamp: the binding is unchanged so dispatch is
-        // suppressed, and a bumped created_at would let an interleaved peer write
-        // lose locally yet win on peers.
+    async fn same_digest_re_push_refreshes_created_at() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
         let namespace = &Namespace::new("lww-repo").unwrap();
         let tag = "latest";
 
         let (content, media_type) = seed_tag(registry, namespace, tag).await;
-        let created_at = local_created_at(registry, namespace, tag).await;
+        let seeded = local_created_at(registry, namespace, tag).await;
 
         push_tag(registry, namespace, tag, &media_type, &content, None)
             .await
-            .expect("idempotent re-push of the same digest");
-
-        assert_eq!(
-            local_created_at(registry, namespace, tag).await,
-            created_at,
-            "a same-digest re-push must not bump the tag's created_at"
+            .expect("local re-push of the same digest");
+        let refreshed = local_created_at(registry, namespace, tag).await;
+        assert!(
+            refreshed > seeded,
+            "a local re-push must refresh the tag's created_at"
         );
+
+        let authored = refreshed + Duration::seconds(1);
+        push_tag(
+            registry,
+            namespace,
+            tag,
+            &media_type,
+            &content,
+            Some(authored),
+        )
+        .await
+        .expect("newer replicated re-push of the same digest");
+        assert_eq!(local_created_at(registry, namespace, tag).await, authored);
+    }
+
+    /// Records the most blob HEADs ever in flight at once.
+    struct PeakHeads {
+        in_flight: AtomicUsize,
+        peak: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl StoreHook for PeakHeads {
+        async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+            if matches!(op, StoreOp::Head { .. }) {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                yield_now().await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    /// A push re-checks the bytes of what it references in a bounded wave, not
+    /// one HEAD per reference at once.
+    #[tokio::test]
+    async fn a_push_rechecks_its_references_in_a_bounded_wave() {
+        let case = FSRegistryTestCase::new();
+        let namespace = Namespace::new("test-repo/wide").unwrap();
+        let mut blobs = Vec::new();
+        for i in 0..4 * REFERENCE_CHECK_CONCURRENCY {
+            let content = format!("blob {i}");
+            let digest = upload_blob(case.registry(), &namespace, content.as_bytes()).await;
+            blobs.push(json!({
+                "mediaType": LAYER_MEDIA_TYPE,
+                "digest": digest,
+                "size": content.len()
+            }));
+        }
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": IMAGE_MANIFEST_MEDIA_TYPE,
+            "config": blobs[0],
+            "layers": blobs[1..],
+        }))
+        .unwrap();
+
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
+            case.blob_store().object_store().clone(),
+            PeakHeads {
+                in_flight: AtomicUsize::new(0),
+                peak: peak.clone(),
+            },
+        ));
+        let registry = create_test_registry(
+            Arc::new(BlobStore::new(hooked, None)),
+            case.metadata_store(),
+        );
+        push_tag(
+            &registry,
+            &namespace,
+            "latest",
+            &MediaType::new(IMAGE_MANIFEST_MEDIA_TYPE).unwrap(),
+            &manifest,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(peak.load(Ordering::SeqCst), REFERENCE_CHECK_CONCURRENCY);
     }
 
     #[tokio::test]
@@ -4365,16 +4668,36 @@ mod tests {
             drain_one(&job_store).await;
             assert_eq!(pending(&job_store).await, 0, "queue drained");
 
-            // With the queue empty the gate itself, not the dedup index, must
-            // suppress the replay. This per-node drop is what terminates mesh
-            // cycles without origin tracking.
+            // A local re-push refreshes the tag's timestamp, which must replicate.
             push_tag(&registry, &namespace, tag, &media_type, &content_a, None)
                 .await
-                .expect("re-assert same tag->digest");
+                .expect("re-push same tag->digest");
+            assert_eq!(pending(&job_store).await, 1);
+            drain_one(&job_store).await;
+
+            // With the queue empty the gate itself, not the dedup index, must
+            // suppress a replay of the tag at its own time. This per-node drop is
+            // what terminates mesh cycles without origin tracking.
+            let created_at = registry
+                .metadata_store
+                .read_link(&namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+                .await
+                .unwrap()
+                .created_at;
+            push_tag(
+                &registry,
+                &namespace,
+                tag,
+                &media_type,
+                &content_a,
+                created_at,
+            )
+            .await
+            .expect("replay same tag->digest");
             assert_eq!(
                 pending(&job_store).await,
                 0,
-                "re-asserting the same tag->digest must enqueue nothing (no-op replay)"
+                "replaying the same tag->digest must enqueue nothing (no-op replay)"
             );
 
             let (content_b, media_type_b) = create_second_manifest(&registry, &namespace).await;
@@ -4448,7 +4771,7 @@ mod tests {
 
         /// A by-digest push that adds a new `?tag=` to an already-present digest must
         /// still dispatch so the new tag link replicates, even though the digest itself
-        /// did not change; re-adding the same tag is a converged no-op.
+        /// did not change; replaying the same tag is a converged no-op.
         #[tokio::test]
         async fn digest_push_with_new_tag_dispatches_when_tag_is_added() {
             let (registry, job_store, _dir) = build_registry();
@@ -4511,7 +4834,13 @@ mod tests {
             drain_one(&job_store).await;
             assert_eq!(pending(&job_store).await, 0, "queue drained");
 
-            // Both the digest and the tag are now present, so nothing changed.
+            // Replaying both at the tag's own time changes nothing.
+            let created_at = registry
+                .metadata_store
+                .read_link(&namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+                .await
+                .unwrap()
+                .created_at;
             registry
                 .handle_put_manifest(
                     None,
@@ -4520,16 +4849,16 @@ mod tests {
                         reference: Reference::Digest(digest),
                         content_type: Some(media_type),
                         tags: vec![Tag::new(tag).unwrap()],
-                        source_ts: None,
+                        source_ts: created_at,
                     },
                     Cursor::new(content),
                 )
                 .await
-                .expect("re-push present digest with the same present tag");
+                .expect("replay present digest with the same present tag");
             assert_eq!(
                 pending(&job_store).await,
                 0,
-                "re-adding an already-present tag must enqueue nothing"
+                "replaying an already-present tag must enqueue nothing"
             );
         }
 

@@ -341,8 +341,8 @@ sequenceDiagram
 **Response interpretation:**
 - 2xx → Allow
 - 401 or 403 → Explicit deny
-- 429, 5xx, or other non-2xx → Unavailable: fail closed for this request. Visible as `result="unavailable"` on `webhook_authorization_requests_total`.
-- Timeout/transport error → Unavailable (fail-closed). Distinguishable from HTTP unavailability via `result="transport_error"` on the same metric.
+- 429, 5xx, or other non-2xx → Unavailable: fail closed for this request with a `503`. Visible as `result="unavailable"` on `webhook_authorization_requests_total`.
+- Timeout/transport error → Unavailable (fail-closed, also a `503`). Distinguishable from HTTP unavailability via `result="transport_error"` on the same metric.
 
 ---
 

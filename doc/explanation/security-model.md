@@ -98,8 +98,8 @@ Angos implements fail-closed authorization for critical security decisions:
 |--------------------------------------------|-----------------------------------------|
 | No policies defined                        | Access denied (fail-closed)             |
 | No authentication provided                 | Proceeds as anonymous identity          |
-| Webhook timeout or unreachable             | Access denied (fail-closed)             |
-| Webhook 429 / 5xx                          | Access denied (fail-closed)             |
+| Webhook timeout or unreachable             | 503 Service Unavailable (fail-closed)   |
+| Webhook 429 / 5xx                          | 503 Service Unavailable (fail-closed)   |
 | Webhook not configured                     | Not evaluated, access continues         |
 | Invalid mTLS certificate                   | TLS handshake fails                     |
 | No client cert, `client_auth = "required"` | TLS handshake fails                     |
@@ -153,12 +153,16 @@ Argon2id with strong parameters:
 
 A rejected credential is held to a one-second floor whatever made it fail, and an unknown username
 is verified against a configured hash rather than discarded. Response timing therefore separates
-neither an unknown username from a wrong password nor one identity's hash cost from another's, and
-a guessing loop gets one attempt a second per connection.
+neither an unknown username from a wrong password nor one identity's hash cost from another's. The
+floor delays each answer but does not throttle guessing: only the verification rate limits a client
+that sends its guesses in parallel.
 
 Angos runs these verifications off the request threads, at most one per CPU core, so a flood of
-`Authorization: Basic` headers queues instead of stalling other requests. A registry with no
-identity configured runs none at all.
+`Authorization: Basic` headers cannot stall request handling. It still keeps those cores busy, and a
+login that needs a verification waits behind it. A login that succeeded in the last minute skips
+the verification: Angos keeps a keyed hash of it in memory, never records a failure, and forgets
+every login when the configuration reloads. To withstand a flood, rate-limit unauthenticated clients
+in front of Angos. A registry with no identity configured runs no verification at all.
 
 ### JWT Validation
 
@@ -382,7 +386,8 @@ Detect anomalies:
 
 ## Vulnerability Reporting
 
-Report security issues to:
-https://github.com/project-angos/angos/security
-
-Do not open public issues for security vulnerabilities.
+Report a vulnerability privately through
+[GitHub Security Advisories](https://github.com/project-angos/angos/security/advisories/new),
+not in a public issue.
+[SECURITY.md](https://github.com/project-angos/angos/blob/main/SECURITY.md)
+lists the supported versions.

@@ -23,6 +23,20 @@ const MAX_FROM_LESS_MOUNT_CANDIDATES: usize = 32;
 /// [`manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES`](crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES).
 pub const DEFAULT_MAX_BLOB_SIZE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
+/// Bytes of a refused chunk read before it is answered.
+const MAX_DRAINED_BODY: u64 = 64 * 1024 * 1024;
+
+/// Answers `error` to a chunk once its body is read, up to
+/// [`MAX_DRAINED_BODY`]: closing over an unread body resets the connection,
+/// which can cost the client the answer.
+async fn refuse_chunk<S, T>(stream: S, error: Error) -> Result<T, Error>
+where
+    S: AsyncRead + Unpin,
+{
+    let _ = copy(&mut stream.take(MAX_DRAINED_BODY), &mut sink()).await;
+    Err(error)
+}
+
 impl Registry {
     async fn complete_existing_upload<S>(
         &self,
@@ -92,7 +106,7 @@ impl Registry {
         source: &Namespace,
     ) -> Result<Option<Digest>, Error> {
         if self.blob_store.size(&mount.digest).await.is_err()
-            || !self.metadata_store.can_read(source, &mount.digest).await?
+            || !self.can_read_local(source, &mount.digest).await?
         {
             return Ok(None);
         }
@@ -123,7 +137,7 @@ impl Registry {
         }
 
         if let Some(from) = &mount.from {
-            let readable = self.metadata_store.can_read(from, &mount.digest).await?;
+            let readable = self.can_read_local(from, &mount.digest).await?;
             return Ok(if readable {
                 vec![from.clone()]
             } else {
@@ -152,6 +166,7 @@ impl Registry {
             namespace: namespace.clone(),
             session_id,
             received: 0,
+            min_chunk_size: self.blob_store.min_chunk_size(),
         })
     }
 
@@ -278,7 +293,7 @@ impl Registry {
             && (range.start != committed
                 || content_length.is_some_and(|length| !range.covers(length)))
         {
-            return Err(Error::RangeNotSatisfiable);
+            return refuse_chunk(stream, Error::RangeNotSatisfiable).await;
         }
         let limit = self.config.max_blob_size_bytes;
         let remaining = match content_length {
@@ -367,10 +382,19 @@ impl Registry {
                 stream,
             )
             .await?;
+        // Only an upload's last chunk may be short, so what follows a short one
+        // must declare a full chunk. An empty one rewrites nothing.
+        if let Some(min) = self.blob_store.min_chunk_size()
+            && session.short_chunk
+            && request
+                .content_length
+                .is_none_or(|length| (1..min).contains(&length))
+        {
+            return refuse_chunk(bounded, Error::ChunkTooSmall { min }).await;
+        }
         // PATCH only needs the running size, the digest being finalized at the
-        // PUT. Concurrent PATCHes on one session are unserialized: the PUT's
-        // size check rejects an interleaving, and it promotes only the bytes it
-        // verified.
+        // PUT. Of concurrent PATCHes at one offset only the first writes; the
+        // others answer 416.
         let (_, size) = self
             .blob_store
             .append_upload(
@@ -396,6 +420,7 @@ impl Registry {
             namespace: request.namespace,
             session_id: request.session_id,
             received: size,
+            min_chunk_size: self.blob_store.min_chunk_size(),
         })
     }
 
@@ -550,6 +575,7 @@ impl Registry {
             namespace: request.namespace,
             session_id: request.session_id,
             received: summary.size,
+            min_chunk_size: self.blob_store.min_chunk_size(),
         })
     }
 }
@@ -563,7 +589,10 @@ mod tests {
     use async_trait::async_trait;
     use http::StatusCode;
     use http::header::{LOCATION, RANGE};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::join;
 
+    use angos_oci::header::OCI_CHUNK_MIN_LENGTH;
     use angos_oci::http_range::ByteWindow;
     use angos_oci::request::{
         BlobMount, CompleteUploadRequest, DeleteUploadRequest, GetUploadRequest, MountBlobRequest,
@@ -583,6 +612,10 @@ mod tests {
         test_job_store,
     };
     use crate::registry::{Error, Registry, RegistryConfig};
+
+    /// The part size of the S3 test case, hence the smallest chunk it takes
+    /// before an upload's last.
+    const FULL_CHUNK: usize = 5 * 1024 * 1024;
 
     /// Which storage operation the hook turns into a hard error; everything
     /// else delegates to the inner backend untouched.
@@ -963,7 +996,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::new("test-repo").unwrap();
-            let content = b"test patch content";
+            let content = vec![b'p'; FULL_CHUNK];
             let session_id = UploadSessionId::generate();
 
             registry
@@ -972,7 +1005,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let stream = Cursor::new(content);
+            let stream = Cursor::new(content.clone());
             let response = registry
                 .handle_patch_upload(
                     PatchUploadRequest {
@@ -1025,6 +1058,158 @@ mod tests {
                 summary.size,
                 (content.len() + additional_content.len()) as u64
             );
+        })
+        .await;
+    }
+
+    /// Where the store has a minimum chunk, each short `PATCH` rewrites the
+    /// remainder of the ones before it, so a second in a row is refused whether
+    /// it declares its length or not. The closing `PUT` still takes the rest.
+    #[tokio::test]
+    async fn a_short_chunk_after_a_short_one_is_refused_where_the_store_has_a_minimum() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+            let has_minimum = test_case.name() == "s3";
+
+            let response = registry
+                .handle_start_upload(
+                    None,
+                    StartUploadRequest {
+                        namespace: namespace.clone(),
+                        digest_algorithm: None,
+                        target: None,
+                    },
+                    Cursor::new(Vec::new()),
+                )
+                .await
+                .unwrap()
+                .into_response()
+                .unwrap();
+            let announced = response.headers().get(OCI_CHUNK_MIN_LENGTH);
+            assert_eq!(
+                announced.map(|value| value.to_str().unwrap().to_string()),
+                has_minimum.then(|| FULL_CHUNK.to_string())
+            );
+            let session_id = &response_session_id(&response);
+            let patch = |content_length, body: &'static [u8]| {
+                registry.handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range: None,
+                        content_length,
+                    },
+                    Cursor::new(body),
+                )
+            };
+
+            // An empty chunk is not a short one.
+            patch(Some(0), b"").await.unwrap();
+            let mut content = b"short".to_vec();
+            patch(Some(5), b"short").await.unwrap();
+            patch(Some(0), b"").await.unwrap();
+            for content_length in [Some(5), None] {
+                let result = patch(content_length, b"again").await;
+                if has_minimum {
+                    assert!(
+                        matches!(result, Err(Error::ChunkTooSmall { .. })),
+                        "{content_length:?}: {result:?}"
+                    );
+                } else {
+                    result.unwrap();
+                    content.extend_from_slice(b"again");
+                }
+            }
+
+            content.extend_from_slice(b"last");
+            let digest = Digest::sha256_of_bytes(&content);
+            registry
+                .handle_complete_upload(
+                    None,
+                    CompleteUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        digest: digest.clone(),
+                        content_range: None,
+                        content_length: Some(4),
+                    },
+                    Cursor::new(b"last"),
+                )
+                .await
+                .expect("the closing PUT may carry a last chunk of any size");
+            assert_eq!(registry.blob_store.read(&digest).await.unwrap(), content);
+        })
+        .await;
+    }
+
+    /// Left unread, the body of a refused chunk resets the connection and can
+    /// take the answer with it.
+    #[tokio::test]
+    async fn a_refused_chunk_is_read_before_it_is_answered() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+            let session_id = &UploadSessionId::generate();
+            let content = b"sent past the committed offset";
+            let content_length = Some(content.len() as u64);
+            let content_range = Some(ByteWindow {
+                start: 7,
+                end: None,
+            });
+            registry
+                .blob_store
+                .create_upload(namespace, session_id, None)
+                .await
+                .unwrap();
+
+            let (body, mut writer) = duplex(1);
+            let (refused, sent) = join!(
+                registry.handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range,
+                        content_length,
+                    },
+                    body,
+                ),
+                async {
+                    let sent = writer.write_all(content).await;
+                    drop(writer);
+                    sent
+                }
+            );
+            assert!(
+                matches!(refused, Err(Error::RangeNotSatisfiable)),
+                "{refused:?}"
+            );
+            sent.expect("a refused PATCH must have its body read");
+
+            let (body, mut writer) = duplex(1);
+            let (refused, sent) = join!(
+                registry.handle_complete_upload(
+                    None,
+                    CompleteUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        digest: Digest::sha256_of_bytes(content),
+                        content_range,
+                        content_length,
+                    },
+                    body,
+                ),
+                async {
+                    let sent = writer.write_all(content).await;
+                    drop(writer);
+                    sent
+                }
+            );
+            assert!(
+                matches!(refused, Err(Error::RangeNotSatisfiable)),
+                "{refused:?}"
+            );
+            sent.expect("a refused PUT must have its body read");
         })
         .await;
     }
@@ -1257,8 +1442,10 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::new("test-repo").unwrap();
-            let full_content = b"sha512 upload driven through PATCH then PUT";
-            let (first_chunk, second_chunk) = full_content.split_at(20);
+            let full_content = &vec![b'h'; FULL_CHUNK + 43];
+            // Its length undeclared, S3 stages what the first chunk holds past
+            // a part, which must not pass for a short chunk.
+            let (first_chunk, second_chunk) = full_content.split_at(FULL_CHUNK + 20);
             let session_id = UploadSessionId::generate();
 
             registry
@@ -1273,7 +1460,7 @@ mod tests {
                         namespace: namespace.clone(),
                         session_id: session_id.clone(),
                         content_range: None,
-                        content_length: Some(first_chunk.len() as u64),
+                        content_length: None,
                     },
                     Cursor::new(first_chunk.to_vec()),
                 )
@@ -1315,9 +1502,16 @@ mod tests {
 
             assert_eq!(response_digest(&response), expected_digest);
             assert_eq!(expected_digest.algorithm(), Algorithm::Sha512);
-            assert_eq!(
-                registry.blob_store.read(&expected_digest).await.unwrap(),
-                full_content
+            let (mut reader, _) = registry
+                .blob_store
+                .reader(&expected_digest, None)
+                .await
+                .unwrap();
+            let mut stored = Vec::new();
+            reader.read_to_end(&mut stored).await.unwrap();
+            assert!(
+                stored == *full_content,
+                "the blob must hold the chunks in order"
             );
         })
         .await;
@@ -1429,6 +1623,66 @@ mod tests {
                 summary.size, offset,
                 "the refused chunk must not have been committed"
             );
+        })
+        .await;
+    }
+
+    /// Of two `PATCH` requests racing at one offset only the first writes, so
+    /// the blob the session completes into holds the bytes its digest names.
+    #[tokio::test]
+    async fn a_patch_racing_another_at_its_offset_is_refused() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+            let session_id = UploadSessionId::generate();
+            let winner = b"the winning body";
+            let loser = b"the losing body!";
+
+            registry
+                .blob_store
+                .create_upload(namespace, &session_id, None)
+                .await
+                .unwrap();
+            let patch = || PatchUploadRequest {
+                namespace: namespace.clone(),
+                session_id: session_id.clone(),
+                content_range: None,
+                content_length: Some(winner.len() as u64),
+            };
+
+            // Through a one-byte pipe, the second byte goes in only once the
+            // first PATCH reads its body, by which time it holds the offset.
+            let (body, mut writer) = duplex(1);
+            let (won, lost) = join!(registry.handle_patch_upload(patch(), body), async {
+                writer.write_all(&winner[..2]).await.unwrap();
+                let lost = registry
+                    .handle_patch_upload(patch(), Cursor::new(loser.to_vec()))
+                    .await;
+                writer.write_all(&winner[2..]).await.unwrap();
+                lost
+            });
+
+            assert!(
+                matches!(lost, Err(Error::RangeNotSatisfiable)),
+                "a PATCH at an offset another is writing must be refused, got {lost:?}"
+            );
+            won.unwrap();
+            let digest = Digest::sha256_of_bytes(winner);
+            registry
+                .handle_complete_upload(
+                    None,
+                    CompleteUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        digest: digest.clone(),
+                        content_range: None,
+                        content_length: Some(0),
+                    },
+                    Cursor::new(Vec::new()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(registry.blob_store.read(&digest).await.unwrap(), winner);
         })
         .await;
     }

@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::fs::create_dir_all;
 use std::io::{self, Cursor, Read, Write};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -10,6 +12,8 @@ use http::StatusCode;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tar::{Builder, EntryType, Header};
+use tokio::io::AsyncReadExt;
+use tokio::time::advance;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -33,11 +37,15 @@ use crate::layer::{
     classify, elf, extract_gzip, index_stream, mime_type, pem,
 };
 use crate::policy::{ImagePolicy, PolicyConfig};
+use crate::registry::blob_store::BlobStore;
 use crate::registry::keys::DigestExt;
+use crate::registry::layers::{DECODE_STALL, MAX_DECODE_SKIP};
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
+use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository::Config;
 use crate::registry::test_utils::{
-    FsTestStack, fs_test_stack, repository_with_replication, seed_manifest, single_repo_resolver,
+    FsTestStack, RegistryTestCase, for_each_backend, fs_test_stack, repository_with_replication,
+    seed_manifest, single_repo_resolver,
 };
 use crate::registry::{Error as RegistryError, Registry, RegistryConfig, Repository};
 use crate::test_fixtures::client::test_client_config;
@@ -311,6 +319,14 @@ fn secrets_are_found_past_the_first_bytes_however_they_arrive() {
 }
 
 #[test]
+fn a_file_records_its_first_hundred_secrets() {
+    let text = format!("aws_secret_access_key = {}\n", "A1b2".repeat(10)).repeat(150);
+    let found = scan("root/.aws/credentials", text.as_bytes(), 8192);
+    assert_eq!(found.len(), 100);
+    assert_eq!(found.last(), Some(&(AwsCredentials, 100)));
+}
+
+#[test]
 fn service_tokens_count_when_they_look_random() {
     // Assembled here, so nothing token-shaped is committed.
     let random = "q7Rk2Vx9LmP4sT8wZc3Nf6Hj1Bd5Gy0Ea2Ku";
@@ -516,7 +532,8 @@ fn a_read_finds_the_chunk_holding_it() {
 }
 
 /// A layer past its size or entry count is refused, and so is a long name the
-/// tar reader would load whole ahead of its entry, however large the limits.
+/// tar reader would load whole ahead of its entry, however large the limits,
+/// or a path or link name past `PATH_MAX`.
 #[test]
 fn indexing_refuses_a_layer_past_its_limits() {
     let refused = |tar: &[u8], limits| {
@@ -547,6 +564,28 @@ fn indexing_refuses_a_layer_past_its_limits() {
         .unwrap();
     builder
         .append_data(&mut Header::new_gnu(), "file", io::empty())
+        .unwrap();
+    assert!(refused(&builder.into_inner().unwrap(), LIMITS));
+
+    let name = "a".repeat(4097);
+    let header = |kind: EntryType| {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header
+    };
+    let mut builder = Builder::new(Vec::new());
+    builder
+        .append_data(&mut header(EntryType::Regular), &name, io::empty())
+        .unwrap();
+    assert!(refused(&builder.into_inner().unwrap(), LIMITS));
+    let mut builder = Builder::new(Vec::new());
+    builder
+        .append_link(&mut header(EntryType::Symlink), "link", &name)
         .unwrap();
     assert!(refused(&builder.into_inner().unwrap(), LIMITS));
 }
@@ -594,6 +633,7 @@ async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
             namespace: namespace.clone(),
             digest: config,
             gzip: false,
+            if_none_match: Vec::new(),
         })
         .await
     else {
@@ -657,6 +697,7 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
             namespace: namespace.clone(),
             digest: digest.clone(),
             gzip: false,
+            if_none_match: Vec::new(),
         })
     };
 
@@ -668,11 +709,19 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
         .await
         .unwrap();
 
-    let response = entries(&namespace).await.unwrap().into_response().unwrap();
+    let response = entries(&namespace)
+        .await
+        .unwrap()
+        .into_response(registry.blob_stream_frame_size())
+        .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 1);
     indexer(&stack).index(&digest, false).await.unwrap();
-    let response = entries(&namespace).await.unwrap().into_response().unwrap();
+    let response = entries(&namespace)
+        .await
+        .unwrap()
+        .into_response(registry.blob_stream_frame_size())
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let listing: Value = serde_json::from_slice(&body).unwrap();
@@ -723,6 +772,65 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
     assert!(file("nope").await.is_err());
 }
 
+/// The entries endpoint serves the body indexing stored, reading no chunk,
+/// and answers a client holding its entity tag with 304.
+#[tokio::test]
+async fn the_listing_is_served_as_indexing_stored_it() {
+    for_each_backend(async |case: &dyn RegistryTestCase| {
+        let namespace = Namespace::new("test-repo").unwrap();
+        let layer = gzip(&layer_tar(16));
+        let digest = Digest::sha256_of_bytes(&layer);
+        let metadata_store = case.metadata_store();
+        case.blob_store()
+            .put_blob(&digest, layer.into())
+            .await
+            .unwrap();
+        metadata_store.grant(&namespace, &digest).await.unwrap();
+        IndexLayerJobHandler::new(case.blob_store(), metadata_store.clone(), LIMITS)
+            .index(&digest, false)
+            .await
+            .unwrap();
+        metadata_store
+            .object_store()
+            .delete(&digest.layer_entries_chunk_path(0))
+            .await
+            .unwrap();
+
+        let registry = case.registry();
+        let entries = |if_none_match: Vec<String>| {
+            registry.handle_list_layer_entries(LayerEntriesRequest {
+                namespace: namespace.clone(),
+                digest: digest.clone(),
+                gzip: true,
+                if_none_match,
+            })
+        };
+        let response = entries(Vec::new())
+            .await
+            .unwrap()
+            .into_response(registry.blob_stream_frame_size())
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        let etag = response.headers()["etag"].to_str().unwrap().to_string();
+        let zipped = response.into_body().collect().await.unwrap().to_bytes();
+        let mut json = Vec::new();
+        GzDecoder::new(&zipped[..]).read_to_end(&mut json).unwrap();
+        let served: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(served["entries"].as_array().map(Vec::len), Some(9));
+
+        let tag = etag.strip_prefix("W/").unwrap_or(&etag).to_string();
+        let response = entries(vec![tag])
+            .await
+            .unwrap()
+            .into_response(registry.blob_stream_frame_size())
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers()["etag"], etag.as_str());
+    })
+    .await;
+}
+
 /// A listing an older version wrote, its files without contents, is served as
 /// it is while a job walks the layer again and fills them in.
 #[tokio::test]
@@ -755,10 +863,11 @@ async fn an_older_listing_is_served_and_walked_again() {
             namespace,
             digest: digest.clone(),
             gzip: true,
+            if_none_match: Vec::new(),
         })
         .await
         .unwrap()
-        .into_response()
+        .into_response(registry.blob_stream_frame_size())
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-encoding"], "gzip");
@@ -848,6 +957,101 @@ async fn the_file_endpoint_serves_a_range() {
         file("bytes=21-").await,
         Err(RegistryError::RangeNotSatisfiable)
     ));
+}
+
+/// The UI admits scripts from its own origin, so a file listed as JavaScript
+/// is served as plain text, which a browser refuses to run.
+#[tokio::test]
+async fn the_file_endpoint_serves_a_script_as_text() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
+    indexer(&stack).index(&digest, false).await.unwrap();
+    let mut entries = stack.metadata_store.read_entries(&digest, 0).await.unwrap();
+    for entry in &mut entries {
+        if let Some(content) = &mut entry.content {
+            content.mime_type = "text/javascript".to_string();
+        }
+    }
+    stack
+        .metadata_store
+        .put_entries(&digest, 0, &entries)
+        .await
+        .unwrap();
+    let (registry, _) = apps_registry(&stack);
+    let file = registry
+        .handle_get_layer_file(LayerFileRequest {
+            namespace,
+            digest,
+            path: "usr/bin/hello".to_string(),
+            download: false,
+            range: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(file.content_type, "text/plain");
+}
+
+/// A deflate block has no length limit and checkpoints sit between blocks, so
+/// a file listed far past the nearest one is refused rather than decoded to.
+#[tokio::test]
+async fn a_file_far_past_its_checkpoint_is_refused() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
+    indexer(&stack).index(&digest, false).await.unwrap();
+    // The listing of a layer whose first 64 MiB deflate as one block.
+    let mut entries = stack.metadata_store.read_entries(&digest, 0).await.unwrap();
+    for entry in &mut entries {
+        entry.offset += MAX_DECODE_SKIP;
+    }
+    stack
+        .metadata_store
+        .put_entries(&digest, 0, &entries)
+        .await
+        .unwrap();
+    let (registry, _) = apps_registry(&stack);
+    let file = registry
+        .handle_get_layer_file(LayerFileRequest {
+            namespace,
+            digest,
+            path: "usr/bin/hello".to_string(),
+            download: false,
+            range: None,
+        })
+        .await;
+    assert!(matches!(file, Err(RegistryError::Unindexable(_))));
+}
+
+/// A client that stops reading a file of a gzipped layer frees the blocking
+/// thread decoding it once the stall timeout passes, its body cut short.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_reader_gives_its_decode_up() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("apps/web").unwrap();
+    let size = 1024 * 1024;
+    let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(size))).await;
+    indexer(&stack).index(&digest, false).await.unwrap();
+    let (registry, _) = apps_registry(&stack);
+    let mut file = registry
+        .handle_get_layer_file(LayerFileRequest {
+            namespace,
+            digest,
+            path: "filler.bin".to_string(),
+            download: false,
+            range: None,
+        })
+        .await
+        .unwrap();
+    // Real time for the decode to fill its channel, then the clock past the
+    // stall, for the chunk it waits to send and for the error after it.
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(20));
+        advance(DECODE_STALL).await;
+    }
+    let mut body = Vec::new();
+    let _ = file.reader.read_to_end(&mut body).await;
+    assert!(body.len() < size, "{} of {size} bytes", body.len());
 }
 
 /// A layer of more entries than one chunk holds finds each file, and a hard
@@ -1159,28 +1363,22 @@ async fn a_push_enqueues_an_index_job_per_tar_layer_of_an_indexing_repository() 
     );
 }
 
-/// A pull-through layer the namespace holds no grant for is asked of the
-/// upstream, one the manifest pull linked before its bytes were fetched is
-/// not; both get the cache fill enqueued behind 202, and a layer the upstream
-/// does not have stays as unknown as the blob.
-#[tokio::test]
-async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
-    let stack = fs_test_stack();
-    let namespace = Namespace::new("mirror/app").unwrap();
-    let digest = Digest::sha256_of_bytes(b"never fetched");
-    let upstream = MockServer::start().await;
-    Mock::given(method("HEAD"))
-        .and(path(format!("/v2/app/blobs/{digest}")))
-        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "13"))
-        .mount(&upstream)
-        .await;
+/// A `mirror` registry pulling through `upstream` and the job store it
+/// enqueues into.
+async fn mirror_registry(
+    blob_store: Arc<BlobStore>,
+    metadata_store: Arc<MetadataStore>,
+    upstream: &MockServer,
+    index: Option<PolicyConfig<IndexAction>>,
+) -> (Arc<Registry>, Arc<JobStore>) {
     let job_store = Arc::new(JobStore::new(
-        &stack.metadata_store,
-        "fill-test",
+        &metadata_store,
+        "mirror-test",
         ClaimMode::Atomic,
     ));
     let config = Config {
         upstream: vec![test_client_config(upstream.uri())],
+        index,
         ..Default::default()
     };
     let cache_backend = CacheConfig::Memory.to_backend().unwrap();
@@ -1193,16 +1391,47 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
     .await
     .unwrap();
     let registry = Registry::new(
-        stack.blob_store.clone(),
-        stack.metadata_store.clone(),
+        blob_store,
+        metadata_store,
         single_repo_resolver("mirror", repository),
         RegistryConfig::new(job_store.clone()),
     );
+    (registry, job_store)
+}
+
+/// A pull-through layer the namespace holds no grant for is asked of the
+/// upstream, one the manifest pull linked before its bytes were fetched is
+/// not; both get the cache fill enqueued behind 202, and a layer the upstream
+/// does not have stays as unknown as the blob. An `index` table allows it
+/// whatever its default is.
+#[tokio::test]
+async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::new("mirror/app").unwrap();
+    let digest = Digest::sha256_of_bytes(b"never fetched");
+    let upstream = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/app/blobs/{digest}")))
+        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "13"))
+        .mount(&upstream)
+        .await;
+    let skip = PolicyConfig {
+        default: Some(IndexAction::Skip),
+        rules: Vec::new(),
+    };
+    let (registry, job_store) = mirror_registry(
+        stack.blob_store.clone(),
+        stack.metadata_store.clone(),
+        &upstream,
+        Some(skip),
+    )
+    .await;
     let entries = |digest: &Digest| {
         registry.handle_list_layer_entries(LayerEntriesRequest {
             namespace: namespace.clone(),
             digest: digest.clone(),
             gzip: false,
+            if_none_match: Vec::new(),
         })
     };
 
@@ -1212,7 +1441,11 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
             .is_err()
     );
 
-    let response = entries(&digest).await.unwrap().into_response().unwrap();
+    let response = entries(&digest)
+        .await
+        .unwrap()
+        .into_response(registry.blob_stream_frame_size())
+        .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(job_store.count_pending(Queue::Cache, 0).await.unwrap(), 1);
 
@@ -1221,8 +1454,71 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
         .grant(&namespace, &digest)
         .await
         .unwrap();
-    let response = entries(&digest).await.unwrap().into_response().unwrap();
+    let response = entries(&digest)
+        .await
+        .unwrap()
+        .into_response(registry.blob_stream_frame_size())
+        .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(job_store.count_pending(Queue::Cache, 0).await.unwrap(), 1);
     assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 0);
+}
+
+/// Without an index policy, no request of a pull-through namespace reaches the
+/// upstream or enqueues a job, whether the layer is cached or not; a stored
+/// listing is served, an older version's without the promise of a newer one.
+#[tokio::test]
+async fn a_pull_through_layer_is_not_indexed_on_demand_without_an_index_policy() {
+    for_each_backend(async |case: &dyn RegistryTestCase| {
+        let namespace = Namespace::new("mirror/app").unwrap();
+        let (blob_store, metadata_store) = (case.blob_store(), case.metadata_store());
+        let layer = gzip(&layer_tar(16));
+        let digest = Digest::sha256_of_bytes(&layer);
+        blob_store.put_blob(&digest, layer.into()).await.unwrap();
+        let upstream = MockServer::start().await;
+        let (registry, job_store) =
+            mirror_registry(blob_store.clone(), metadata_store.clone(), &upstream, None).await;
+        let entries = || {
+            registry.handle_list_layer_entries(LayerEntriesRequest {
+                namespace: namespace.clone(),
+                digest: digest.clone(),
+                gzip: false,
+                if_none_match: Vec::new(),
+            })
+        };
+
+        assert!(matches!(entries().await, Err(RegistryError::BlobUnknown)));
+        metadata_store.grant(&namespace, &digest).await.unwrap();
+        assert!(matches!(entries().await, Err(RegistryError::BlobUnknown)));
+
+        IndexLayerJobHandler::new(blob_store, metadata_store.clone(), LIMITS)
+            .index(&digest, false)
+            .await
+            .unwrap();
+        let Some(Indexed::Listing(mut listing)) =
+            metadata_store.read_listing(&digest).await.unwrap()
+        else {
+            panic!("the job must store a listing");
+        };
+        listing.version = 0;
+        metadata_store
+            .put_listing(&digest, &Indexed::Listing(listing))
+            .await
+            .unwrap();
+        let response = entries()
+            .await
+            .unwrap()
+            .into_response(registry.blob_stream_frame_size())
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let served: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(served["refreshing"], false);
+
+        for queue in [Queue::Cache, Queue::Index] {
+            assert_eq!(job_store.count_pending(queue, 0).await.unwrap(), 0);
+        }
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    })
+    .await;
 }

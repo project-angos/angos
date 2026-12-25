@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{instrument, warn};
 
 pub mod admin;
@@ -99,6 +100,9 @@ impl RegistryConfig {
     }
 }
 
+/// One lock per manifest a pull-through miss or refresh is fetching.
+type ManifestFetches = AsyncMutex<HashMap<(Namespace, Reference), Weak<AsyncMutex<()>>>>;
+
 pub struct Registry {
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
@@ -106,6 +110,10 @@ pub struct Registry {
     config: RegistryConfig,
     /// The revision listing's manifest analyses, keyed by digest.
     manifest_analyses: Mutex<HashMap<Digest, Arc<ManifestAnalysis>>>,
+    /// Where a flood of gzipped-layer reads queues instead of taking every
+    /// blocking thread.
+    decodes: Arc<Semaphore>,
+    manifest_fetches: ManifestFetches,
 }
 
 impl fmt::Debug for Registry {
@@ -178,6 +186,8 @@ impl Registry {
             resolver,
             config,
             manifest_analyses: Mutex::new(HashMap::new()),
+            decodes: Arc::new(Semaphore::new(layers::CONCURRENT_DECODES)),
+            manifest_fetches: AsyncMutex::default(),
         })
     }
 
@@ -187,23 +197,22 @@ impl Registry {
         self.config.event_dispatcher.clone()
     }
 
-    /// Delivers every event even when an earlier delivery fails, returning the
-    /// first error. Operations call this before performing the action, so a
-    /// performed action can never go unnotified (at-least-once) at the cost of
-    /// a false-positive notification when the action then fails.
+    /// Delivers the events in order and stops at the first that fails, since
+    /// that failure fails the action. Operations call this before performing
+    /// the action, so a performed action can never go unnotified
+    /// (at-least-once) at the cost of a false-positive notification when the
+    /// action then fails.
     pub async fn dispatch_events(&self, events: &[Event]) -> Result<(), Error> {
         let Some(dispatcher) = &self.config.event_dispatcher else {
             return Ok(());
         };
-        let mut outcome = Ok(());
         for event in events {
-            let delivered = dispatcher
+            dispatcher
                 .dispatch(event)
                 .await
-                .map_err(|error| Error::EventDelivery(error.to_string()));
-            outcome = outcome.and(delivered);
+                .map_err(|error| Error::EventDelivery(error.to_string()))?;
         }
-        outcome
+        Ok(())
     }
 
     /// Drains in-flight async webhook deliveries to completion.

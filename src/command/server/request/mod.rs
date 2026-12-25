@@ -6,7 +6,8 @@ use http_body_util::BodyExt;
 use hyper::HeaderMap;
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue, RANGE,
+    ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue,
+    IF_NONE_MATCH, RANGE,
 };
 use tokio::io::AsyncRead;
 use tokio_util::io::StreamReader;
@@ -82,6 +83,22 @@ impl<'a> RequestHeaders<'a> {
             }
         }
         false
+    }
+
+    /// The entity tags `If-None-Match` lists, weak ones without their `W/`:
+    /// the header compares them weakly.
+    pub fn if_none_match(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        for value in self.headers.get_all(IF_NONE_MATCH) {
+            let Ok(value) = value.to_str() else {
+                continue;
+            };
+            for tag in value.split(',') {
+                let tag = tag.trim();
+                tags.push(tag.strip_prefix("W/").unwrap_or(tag).to_string());
+            }
+        }
+        tags
     }
 
     pub fn content_type(&self) -> Result<Option<MediaType>, Error> {

@@ -125,6 +125,26 @@ fn event_webhook_bad_global_reference_fails_load() {
     );
 }
 
+/// The token travels with every delivery, so a signature keyed by it proves
+/// nothing.
+#[test]
+fn event_webhook_signing_secret_must_differ_from_the_token() {
+    let hook = |secrets: &str| {
+        config_toml(&format!(
+            r#"
+    [event_webhook.hook]
+    url = "https://example.com/hook"
+    policy = "optional"
+    events = ["manifest.push"]
+    {secrets}
+    "#
+        ))
+    };
+
+    parse_config(&hook("signing_secret = \"s\"\ntoken = \"t\"")).unwrap();
+    assert!(parse_config(&hook("signing_secret = \"s\"\ntoken = \"s\"")).is_err());
+}
+
 #[test]
 fn event_webhook_bad_repo_reference_fails_load() {
     let config = config_toml(
@@ -199,6 +219,7 @@ fn scan_error(extra: &str) -> String {
         r#"
     [global.scan]
     url = "http://scanner:8766"
+    token = "scan-secret"
     {extra}
     "#
     ));
@@ -214,6 +235,7 @@ fn scan_and_index_policies_parse_at_both_levels() {
         r#"
     [global.scan]
     url = "http://scanner:8766"
+    token = "scan-secret"
     rules = ["image.scanned_at < now() - days(30)"]
 
     [global.index]
@@ -298,4 +320,46 @@ fn policy_rules_reading_pull_times_require_update_pull_time() {
         msg.contains(r#"repository."apps".index.rules use last_pulled_at or top_pulled"#),
         "{msg}"
     );
+}
+
+/// Serde leaves refusing unknown keys beside `flatten` unsupported, so every
+/// section that flattens another is checked, plus the policy typo that would
+/// leave an `allow` default with no rules.
+#[test]
+fn a_misspelled_key_is_refused_in_every_section() {
+    for (section, typo) in [
+        ("", "enable_blob_redirct = false"),
+        ("[global.access_policy]\ndefault = \"allow\"", "rule = []"),
+        (
+            "[global.scan]\nurl = \"http://scanner:8766\"\ntoken = \"t\"",
+            "timeout_sec = 60",
+        ),
+        (
+            "[auth.webhook.hook]\nurl = \"http://hook\"\ntimeout_ms = 500\nbearer_token = \"t\"",
+            "cache_ttl = 60",
+        ),
+        (
+            "[auth.oidc.ci]\nissuer = \"https://issuer\"",
+            "required_audiences = \"angos\"",
+        ),
+        (
+            "[event_webhook.hook]\nurl = \"http://hook\"\npolicy = \"optional\"\nevents = [\"manifest.push\"]",
+            "tokn = \"t\"",
+        ),
+    ] {
+        let valid = config_toml(section);
+        if let Err(e) = parse_config(&valid) {
+            panic!("{section:?} must load: {e}");
+        }
+        assert!(
+            parse_config(&format!("{valid}\n{typo}")).is_err(),
+            "{typo} under {section:?} must be refused"
+        );
+    }
+}
+
+/// `angos scanner` can share the registry's file, so its section loads.
+#[test]
+fn a_scanner_section_is_accepted() {
+    parse_config(&config_toml("[scanner]\nport = 8766")).expect("a [scanner] section must load");
 }

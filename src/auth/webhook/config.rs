@@ -10,6 +10,7 @@ use angos_mtls_client::ClientTls;
 use angos_secret::Secret;
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub url: Url,
     pub timeout_ms: u64,

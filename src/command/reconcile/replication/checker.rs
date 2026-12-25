@@ -90,7 +90,9 @@ impl ReplicationChecker {
 
         let local_set: HashSet<&str> = local_tags.iter().map(|(tag, _)| tag.as_ref()).collect();
         for tag in downstream_tags {
-            if local_set.contains(tag.as_ref()) {
+            // Replication writes the fallback tags on an OCI 1.0 downstream
+            // and maintains them when referrers are deleted.
+            if local_set.contains(tag.as_ref()) || tag.is_referrers_fallback() {
                 continue;
             }
             // A tag pushed locally after the walk is absent from it yet live,
@@ -259,6 +261,7 @@ impl NamespaceChecker for ReplicationChecker {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::Mutex;
 
@@ -314,7 +317,6 @@ mod tests {
             ..test_downstream(DOWNSTREAM.to_string(), downstream_client(uri))
         };
         if prefixed {
-            downstream.local_namespace = Some(Namespace::new("nginx").unwrap());
             downstream.target_namespace = Some(Namespace::new("mirror").unwrap());
         }
         let repositories: HashMap<String, Repository> = HashMap::from([(
@@ -448,11 +450,10 @@ mod tests {
             if pushed {
                 assert!(
                     actions.len() == 1 && is_push(&actions[0], "v1", &manifest),
-                    "{mode:?}: {} action(s)",
-                    actions.len()
+                    "{mode:?}: {actions:?}"
                 );
             } else {
-                assert!(actions.is_empty(), "{mode:?}: {} action(s)", actions.len());
+                assert!(actions.is_empty(), "{mode:?}: {actions:?}");
             }
         }
     }
@@ -477,8 +478,7 @@ mod tests {
         .await;
         assert!(
             actions.len() == 1 && is_push(&actions[0], "diverged", &diverged),
-            "{} action(s)",
-            actions.len()
+            "{actions:?}"
         );
     }
 
@@ -498,8 +498,7 @@ mod tests {
         let actions = actions(&checker, &content).await;
         assert!(
             actions.len() == 1 && is_push(&actions[0], "v1", &manifest),
-            "{} action(s)",
-            actions.len()
+            "{actions:?}"
         );
         assert!(matches!(
             &actions[0],
@@ -546,6 +545,7 @@ mod tests {
             resolver,
             stack.blob_store.clone(),
             stack.metadata_store.clone(),
+            NonZeroUsize::MIN,
         );
         assert_eq!(drain(&job_store, &handler).await, 1);
 
@@ -577,7 +577,7 @@ mod tests {
             &namespace(),
         )
         .await;
-        assert!(actions.is_empty(), "{} action(s)", actions.len());
+        assert!(actions.is_empty(), "{actions:?}");
         assert_eq!(
             skipped() - skipped_before,
             1,
@@ -666,16 +666,21 @@ mod tests {
         assert_eq!(attempted, ["stray1", "stray2", "v1", "v2"]);
     }
 
+    /// The referrers fallback tag replication wrote is downstream-only too, yet
+    /// it is spared.
     #[tokio::test]
     async fn enqueues_delete_for_downstream_only_tag() {
         let stack = fs_test_stack();
         let manifest = seed_tag(&stack, &namespace(), "v1").await;
         let server = MockServer::start().await;
         mount_head(&server, NAMESPACE, "v1", Some(&manifest)).await;
-        tag_list(NAMESPACE, &["v1", "stray"]).mount(&server).await;
+        let fallback = manifest.referrers_fallback_tag();
+        tag_list(NAMESPACE, &["v1", "stray", fallback.as_ref()])
+            .mount(&server)
+            .await;
 
         let actions = actions(&checker(&stack.metadata_store, &server, true), &namespace()).await;
-        assert_eq!(actions.len(), 1);
+        assert_eq!(actions.len(), 1, "{actions:?}");
         assert!(matches!(
             &actions[0],
             Action::Job(JobAction::EnqueueReplicationDelete { downstream, namespace, tag })
@@ -704,7 +709,7 @@ mod tests {
             .await;
 
         let actions = sink.into_inner().unwrap();
-        assert_eq!(actions.len(), 1);
+        assert_eq!(actions.len(), 1, "{actions:?}");
         assert!(matches!(
             &actions[0],
             Action::Job(JobAction::EnqueueReplicationDelete { tag, .. }) if tag == "stray"
@@ -728,7 +733,7 @@ mod tests {
             &namespace(),
         )
         .await;
-        assert!(actions.is_empty(), "{} action(s)", actions.len());
+        assert!(actions.is_empty(), "{actions:?}");
         drop(server);
     }
 
@@ -770,8 +775,7 @@ mod tests {
         let actions = actions(&checker(&metadata_store, &server, true), &namespace()).await;
         assert!(
             actions.is_empty(),
-            "skipped for push and protected from prune: {} action(s)",
-            actions.len()
+            "skipped for push and protected from prune: {actions:?}"
         );
         drop(server);
     }
@@ -858,6 +862,7 @@ mod tests {
             resolver,
             stack.blob_store.clone(),
             stack.metadata_store.clone(),
+            NonZeroUsize::MIN,
         );
         assert_eq!(drain(&job_store, &handler).await, 1);
         assert_eq!(

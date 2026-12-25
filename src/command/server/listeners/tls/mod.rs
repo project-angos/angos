@@ -4,6 +4,8 @@ use std::sync::Arc;
 use angos_mtls_client::Pem;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::{RootCertStore, ServerConfig};
@@ -43,6 +45,7 @@ fn load_private_key(key: &Pem, description: &str) -> Result<PrivateKeyDer<'stati
 fn build_client_verifier(
     client_ca_bundle: &Pem,
     mode: ClientAuth,
+    provider: Arc<CryptoProvider>,
 ) -> Result<Arc<dyn ClientCertVerifier>, Error> {
     let client_certs = load_certificate_bundle(client_ca_bundle, "client certificates bundle")?;
 
@@ -55,7 +58,8 @@ fn build_client_verifier(
         })?;
     }
 
-    let builder = WebPkiClientVerifier::builder(Arc::new(client_cert_store));
+    let builder =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_cert_store), provider);
 
     let verifier = match mode {
         // Accept anonymous clients alongside clients with a valid cert; policy can gate on identity.
@@ -80,18 +84,24 @@ pub fn build_tls_acceptor(tls_config: &ServerTlsConfig) -> Result<TlsAcceptor, E
     )?;
     let server_key = load_private_key(&tls_config.server_private_key, "server private key")?;
 
+    let provider = Arc::new(default_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Initialization(format!("Failed to create TLS server config: {e}")))?;
+
     let server_config = if let Some(ca_bundle) = tls_config.client_ca_bundle.as_ref() {
         debug!(
             "Client CA bundle detected (client_auth = {:?})",
             tls_config.client_auth
         );
-        let client_cert_verifier = build_client_verifier(ca_bundle, tls_config.client_auth)?;
-        ServerConfig::builder()
+        let client_cert_verifier =
+            build_client_verifier(ca_bundle, tls_config.client_auth, provider)?;
+        builder
             .with_client_cert_verifier(client_cert_verifier)
             .with_single_cert(server_certs, server_key)
     } else {
         debug!("No client CA bundle detected; client_auth setting is ignored");
-        ServerConfig::builder()
+        builder
             .with_no_client_auth()
             .with_single_cert(server_certs, server_key)
     };

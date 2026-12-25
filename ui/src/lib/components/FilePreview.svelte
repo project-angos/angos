@@ -81,7 +81,8 @@
 	const isText = (bytes: Uint8Array) => !bytes.subarray(0, 8192).includes(0);
 
 	let text = $state<string | null>(null);
-	/** An image's bytes as an object URL, for the `<img>` to show. */
+	/** An image's bytes as a `data:` URL, for the `<img>` to show. Its origin is
+	 * opaque, so an SVG opened from it in a tab runs nothing on the registry's. */
 	let picture = $state<string | null>(null);
 	let details = $state<LayerFileDetails | null>(null);
 	let binary = $state(false);
@@ -128,10 +129,7 @@
 		if (node.kind === 'symlink') return;
 		const controller = new AbortController();
 		read(layerFileUrl(namespace, digest, node.path), controller.signal);
-		return () => {
-			controller.abort();
-			if (picture) URL.revokeObjectURL(picture);
-		};
+		return () => controller.abort();
 	});
 
 	// The first secret's line scrolls to the middle of the view.
@@ -166,7 +164,13 @@
 				return;
 			}
 			const { bytes, length } = file;
-			if (image && length <= IMAGE_LIMIT) picture = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+			if (image && length <= IMAGE_LIMIT) {
+				const reader = new FileReader();
+				reader.readAsDataURL(new Blob([bytes], { type: mimeType }));
+				await new Promise((done) => (reader.onloadend = done));
+				if (signal.aborted) return;
+				picture = reader.result as string | null;
+			}
 			truncated = length > PREVIEW_LIMIT;
 			binary = !isText(bytes);
 			text = binary ? null : new TextDecoder().decode(bytes.subarray(0, PREVIEW_LIMIT));

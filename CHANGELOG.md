@@ -4,11 +4,36 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.14.1 - Unreleased
+## 1.15.0 - Unreleased
 
 ### Added
 
 - `[global] reference_write_concurrency`, 64 by default, sets how many reference keys a manifest push or pull-through fill writes at once.
+- `SECURITY.md` names the supported versions and takes vulnerability reports through GitHub's private advisory form.
+- `angos reconcile index --concurrency`, 25 by default, sets how many namespaces it checks and listings it reclaims at once.
+- Upload-session responses on an S3 blob store carry `OCI-Chunk-Min-Length`, set to `multipart_part_size`.
+
+### Changed
+
+- **Breaking:** the revision listing (`GET /v2/<ns>/_angos/revisions/list`) drops `tags` from each `parents` entry and lists each parent's tags once, in a top-level `parent_tags` map keyed by parent digest.
+- A manifest push with a duplicated key fails with `MANIFEST_INVALID`, since no later read of that body could parse it.
+- Opening a layer an older version indexed walks it again; `angos reconcile index --force` walks them all ahead of time.
+- The kustomize deployment raises its memory limit from 512Mi to 1Gi, above the 400 MiB that S3 upload buffers take at the default part size.
+- The Docker Compose and Kubernetes guides run Redis with a password.
+- **Breaking:** Angos refuses a configuration with an unknown key at the top level, in `[global]`, `[global.scan]`, `[repository.<name>]`, `[auth.*]` and `[event_webhook.<name>]`, and in every `access_policy`, `scan` and `index` table, so a misspelled key such as `rule` fails the load and `angos validate` instead of silently dropping the control it names. `[metadata_store]` still accepts its retired keys, and the registry skips a `[scanner]` section.
+- **Breaking:** the scanner service requires `[scanner] token` and the registry requires `[global.scan] token`, so the scanner no longer answers a scan request without the bearer token.
+- **Breaking:** replication jobs get 24 runs whatever `[global.job_queue] max_attempts` says, and the default `retry_backoff_max_ms` rises from 10 seconds to 5 minutes, so replication jobs retry for about an hour before they dead-letter and a downstream outage no longer drops a replicated delete after 3 seconds.
+- The TLS listener names the aws-lc-rs crypto provider instead of relying on the process default, so Angos builds with rustls 0.23.49 and rcgen 0.14.12.
+- **Breaking:** event webhooks sign deliveries with the new `[event_webhook.<name>] signing_secret` instead of `token`, which the same request carries. The signature covers `"{timestamp}.{body}"`, with the time in `X-Registry-Timestamp`, so a receiver can refuse forged and replayed events. A webhook without a `signing_secret` sends no signature, and Angos refuses one equal to `token`.
+- A blob reclaim deletes its gc run marker a few seconds after the delete instead of leaving it for the end of the run, so a manifest push during or after a large `angos scrub` or `angos prune` no longer lists one key per reclaimed blob.
+- Listing one repository's namespaces stops at the end of that repository instead of also reading every namespace whose name merely starts the same way, such as `library/*` for `lib`.
+- `angos prune` walks the upload tree once instead of twice, and a dry run lists each upload of an orphan namespace once.
+- **Breaking:** a pull-through repository indexes a layer on demand only when it has an index policy, its own or `[global.index]`, so a reader can no longer have the registry fetch and index every layer the upstream holds. Without one, the layer entries endpoint answers `404` for a layer that has no listing; `default = "skip"` restores indexing on first open.
+- **Breaking:** on an S3 blob store, a `PATCH` shorter than `multipart_part_size` that follows another short one answers `400 BLOB_UPLOAD_INVALID`, so a client pushing a blob in many small chunks no longer makes Angos download and upload the staged bytes again for each one.
+
+### Removed
+
+- The Docker Compose example no longer runs an unused, passwordless Valkey on host port 6379.
 
 ### Fixed
 
@@ -16,16 +41,83 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A reload that switches the listener from TLS to insecure applies its non-listener changes, as the opposite switch already did.
 - The layer entries endpoint answers `422 Unprocessable Entity` for a layer the indexer cannot walk, instead of enqueueing a new index job on every request, until `angos reconcile index --force` walks it again.
 - The layer view of the web UI stops polling once you leave it.
-- A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind; scrub reaps the rest at the end of its run.
+- A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind.
+- `angos prune` keeps a child manifest pushed after the index naming it for as long as the index resolves, instead of deleting it as untagged content before scrub records its pin.
+- `angos scrub` verifies each blob reference with one existence check, so its time no longer grows quadratically with the number of revisions sharing a layer.
+- A slow or refused upstream token exchange delays only the requests waiting for the same token, and gives up after 30 seconds.
+- A job whose worker dies before it finishes spends one of its `max_attempts` when another worker takes it over, so the queue dead-letters a job that keeps crashing its worker instead of running it forever.
+- Uploads to S3 hold at most 8 part buffers per replica, so upload memory stays under 8 × `multipart_part_size` and further uploads wait instead of exhausting memory.
+- The Kustomize manifests under `contrib/kubernetes/` run `ghcr.io/project-angos/angos:1.14.0` instead of 1.8.0, which could not read their `configmap:` config source, and a release build fails when they name another version.
+- The Docker Compose example sets `default = "allow"` on its two pull-through repositories, which the retired `default_allow` key left denying every request.
+- While Redis is unreachable, a cache call gives up within about a second instead of waiting out a full reconnect schedule, and concurrent calls share one connection attempt instead of queueing.
+- The S3 client sends a request body over 1 MiB as `UNSIGNED-PAYLOAD` instead of hashing it on every attempt, and completing an S3 upload streams its staged remainder into the last part or copies it server-side instead of reading it into memory.
+- A re-push of the digest a tag already holds refreshes the tag's push time, so time-based and `top_pushed` retention no longer delete a tag CI has just pushed again. The re-push enqueues scan and index jobs like any push, and replicates: a replication push of a tag whose digest the downstream already holds sends the manifest again, without its blobs, so the downstream takes the newer push time.
+- On S3, resolving a tag lists 8 entry names per request instead of 1,000.
+- A `_catalog` page lists the catalog index 1,000 names at a time whatever page size the client asks for, so names hidden from the caller no longer cost one listing per two names.
+- A manifest push checks at most 16 referenced blobs at once instead of all of them.
+- Access and retention rules share one CEL environment instead of building the standard library on every evaluation.
+- `angos prune` deletes an orphan manifest under a gc run marker, so a tag or index pushed onto it during the delete waits for the marker to expire and writes its references again, instead of naming a manifest the delete removes. A push that waits about ten seconds without the marker expiring answers `503 RECLAMATION_IN_PROGRESS` for the client to retry.
+- `angos prune` judges and deletes up to 16 tags and 16 revisions of a namespace at a time instead of one after the other.
+- Retention evaluation shares one copy of each tag ranking instead of copying it for every image, so its time no longer grows quadratically with the number of tags.
+- `angos scrub` and `angos reconcile index` keep an 8-byte hash per tag, namespace, pull history, referenced blob and indexed layer instead of the full name, so their memory grows far more slowly with the registry.
+- `angos scrub` moves a deleted tag's tombstone to the tag history once it is older than `gc_grace_secs`, so tag listings stop paging past deleted tags. After the move, a late replicated push authored before the delete recreates the tag.
+- `angos scrub` reads and retires up to 16 pull records of a tag or revision at a time when it compacts pull history.
+- A replicated delete that runs after a new push of its tag leaves the downstream tag in place.
+- `angos reconcile replication` with `prune = true` keeps the referrers fallback tags that replication writes on OCI 1.0 downstreams.
+- A hung downstream no longer stalls replication to the others: the server and each worker run at most half of `max_concurrent_replication_jobs` against one downstream, and a job finding its downstream at that limit waits a second without spending a run.
+- An idle `angos worker` backs off from `--poll-interval` to 15 seconds between polls of an empty queue, and stops at shutdown without finishing its wait.
+- A pull-through repository asks the upstream for every manifest type, whatever the client's `Accept` lists, so a client that accepts no index no longer caches a single-platform manifest under a multi-platform tag for everyone.
+- A pull-through cache miss records its pull, `GET` and `HEAD` alike, so `last_pulled_at` and `top_pulled` retention no longer delete an image pulled only once.
+- A pull of a cached mutable tag serves the cached copy when the upstream does not answer its check within 10 seconds, instead of waiting out the connect or read timeout.
+- Concurrent pulls of one uncached manifest share a single upstream fetch, each waiting up to 10 seconds for it, instead of each fetching it.
+- A Basic-auth login that succeeded in the last minute skips Argon2 verification, so a client sending credentials on every request no longer queues behind a flood of bad ones.
+- A cross-repository mount without `from` calls the authorization webhook at most once, for the first source the access policies allow, and falls back to a normal upload when the webhook denies it.
+- The scanner service kills a scanner that runs past the new `[scanner] timeout_secs` (540 by default) or whose request the registry dropped, and its error carries only the last 4 KiB of the scanner's stderr.
+- The revision listing reads a Docker attestation's in-toto predicate from its cached analysis instead of reading the attestation manifest on every request.
+- Each replica empties its revision-analysis cache once the manifest bodies its analyses came from pass 256 MiB, and never caches a larger one.
+- The web UI no longer restarts sign-in while it exchanges the provider's code or after a refused sign-in, and a 401 that arrives before its configuration loads starts sign-in.
+- "Load more" no longer shows a repository, namespace or upload twice when the listing changed between pages or a page loads twice.
+- Synchronous event webhooks receive each event at the same time, and an operation stops delivering its events at the first one a required webhook fails.
+- `query_timeout` counts from the start of each request instead of the connection, so it no longer cuts a long transfer on an old keep-alive connection.
+- A replica whose clock runs ahead no longer deletes a gc run marker that still protects pushes on other replicas; scrub and prune reap a leftover marker only once it is `gc_grace_secs` past its expiry.
+- `angos scrub` applies `--concurrency` to its filesystem listing reclaim instead of handling one namespace and one listing at a time.
+- The scanner service stops on `SIGTERM` and kills the scans in flight instead of leaving their scanner processes behind; the registry retries their jobs.
+- A chunk refused for its range has its body read, up to 64 MiB, before the `416`, so the client sees the answer instead of a connection reset.
 
 ### Security
 
 - Basic-auth password checks run off the request threads, at most one per CPU core, so a flood of `Authorization: Basic` headers no longer stalls other requests; a registry with no identity configured runs none.
 - Replication no longer records the downstream credential or the signed upload-session state in tracing spans.
-- A client can no longer forge a scan report: a referrer keeps its `io.angos.scan.*` annotations only when the scan job of the same registry pushed it, so a report copied by replication or a pull-through fill lists without severity counts.
+- A client can no longer forge a scan report: a referrer keeps its `io.angos.scan.*` annotations only when the scan job of the same registry pushed it, so a report copied by replication or a pull-through fill lists without severity counts. The referrers and revision listings drop those annotations from fallback-tag indexes, upstream listings, referrer manifest bodies and index children, and a report's own page reads its severity counts from the subject's referrer entry.
 - The secret scanner runs in linear time per line, so a layer of repeated `PRIVATE KEY-----` markers no longer makes indexing burn CPU for hours.
 - A manifest naming tens of thousands of digests no longer makes Angos write one reference key per digest all at once.
 - Angos reads a stored manifest only up to `max_manifest_size`, so a client naming a large layer in a digest delete or an index can no longer make it buffer the layer; lowering the setting makes larger stored manifests unreadable.
+- Angos requires `url` 2.5.9 and `serde_json` 1.0.157, which fix RUSTSEC-2026-0592, RUSTSEC-2026-0649 and RUSTSEC-2026-0650; the first let a hostile upstream, downstream or OIDC issuer crash the process with a deeply nested `blob:` URL.
+- Angos keeps each OIDC provider's JWKS and discovery documents in process memory instead of the configured cache, so whoever can write to a shared Redis can no longer plant a signing key and sign in as any user.
+- Angos sends an OIDC provider's bearer token only to an `http` or `https` URL, and the registry client refuses a pagination `Link` or upload `Location` with another scheme, even one naming the registry's own origin.
+- The authorization webhook receives one `X-Registry-Tag` header per tag a manifest push creates, so it can guard the `?tag=` tags of a push by digest, whose `X-Registry-Reference` is the digest.
+- The registry client reads at most 64 KiB of a token or conflict response, and at most `max_manifest_size` of a whole tag or referrers listing, so a hostile upstream or downstream can no longer exhaust memory with a huge response.
+- Of two `PATCH` requests at one upload offset, only the first writes and the other answers `416 Range Not Satisfiable`, so a pusher can no longer store bytes on S3 under a digest computed from other bytes.
+- A manifest push no longer builds a JSON tree of its body before parsing it, so a body of tiny objects costs about its own size in memory instead of up to a hundred times that.
+- The revision listing names each parent once, however often an index lists the child, so an index with repeated children and many tags no longer makes it use gigabytes of memory.
+- A referrers page ends before the referrer whose annotations would carry it past `max_manifest_size`, so heavily annotated referrers no longer make one listing take hundreds of megabytes; the web UI's referrer lists use the same cut.
+- Layer indexing refuses a path or link name longer than 4096 bytes and records at most 100 secrets per file, so a crafted layer can no longer exhaust memory through its names or secret records.
+- The layer entries endpoint serves the gzipped listing the index job stored instead of rebuilding it on every request, and answers `304 Not Modified` to an `If-None-Match` naming its `ETag`.
+- A client that stops reading a file of a gzipped layer no longer holds a blocking thread for up to an hour: at most 64 such decodes run at once, and a decode gives up after 30 seconds without a read.
+- The layer file and details endpoints answer `422 Unprocessable Entity` for a read starting more than 64 MiB of output past the nearest checkpoint, instead of inflating a crafted layer's single huge deflate block on every request.
+- CI runs `cargo audit` on every build. It tags and signs images and publishes a release only after the audit and the Rust, UI, conformance and Kubernetes tests pass, and each job holds only the token permissions it needs.
+- A pull-through namespace serves a blob from local storage only after its own cache fill has fetched and verified it from the upstream, so an upstream naming another tenant's digest no longer grants read access to it through blob pulls, layer listings, layer files or cross-repository mounts.
+- A pull-through cache fill refuses a blob whose upstream declares it larger than `global.max_blob_size` instead of staging it to disk.
+- The registry client sends credentials and upload sessions only to the configured registry's origin: it answers no `401` challenge from a host the registry redirected it to, and refuses an upload `Location` or pagination `Link` off that origin.
+- The registry client refuses a redirect from `https` to `http`, and a redirect to `localhost` or to a loopback, link-local or unspecified IP address unless the configured registry is itself on one, so a hostile upstream can no longer make Angos serve a cloud metadata or loopback service as a blob.
+- The scanner service passes Trivy its pull identity through a Docker configuration that names the scanned registry alone, so the identity no longer reaches the registry Trivy downloads its database from.
+- The web UI sends a Content-Security-Policy that admits only its own scripts and previews pushed images as `data:` URLs, and the layer file endpoint serves JavaScript as `text/plain`.
+- Building from source runs `npm ci`, so the binary and image embed exactly the UI dependencies in `ui/package-lock.json`.
+- CI pins grcov, cargo-audit, the OCI conformance suite and the Redis test image, checks the zot benchmark download against its sha256, and Renovate pins GitHub Actions by digest.
+- A request whose authorization webhook is down answers `503 PROVIDER_UNAVAILABLE` instead of a `401` that carried the webhook's URL and a sign-in challenge, and a cross-repository mount answers the same instead of falling back to an upload.
+- The web UI links a vulnerability finding to its help page only when the report gives an `http` or `https` address.
+- The scanner service closes a connection whose request head takes longer than 30 seconds, so a client without the token can no longer hold one open forever.
+- Replication offers a downstream as a blob mount source only a namespace of the pushing repository that the downstream replicates, so a bare-host downstream no longer learns the names of other repositories' namespaces.
 
 ## 1.14.0
 

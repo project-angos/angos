@@ -369,9 +369,10 @@ async fn dispatch_angos(
                 namespace,
                 digest,
                 gzip: headers.accepts_gzip(),
+                if_none_match: headers.if_none_match(),
             })
             .await?
-            .into_response()?),
+            .into_response(registry.blob_stream_frame_size())?),
         AngosEndpoint::GetLayerFile {
             namespace,
             digest,

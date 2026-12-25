@@ -227,7 +227,7 @@ sequenceDiagram
     Client->>Registry: PATCH (chunk 1, < 5 MiB)
     Registry->>S3: PutObject (stage remainder)
 
-    Client->>Registry: PATCH (chunk 2, combined ≥ 5 MiB)
+    Client->>Registry: PATCH (chunk 2, ≥ multipart_part_size)
     Registry->>S3: InitiateMultipartUpload
     S3-->>Registry: Upload ID
     Registry->>S3: UploadPart (streaming)
@@ -247,9 +247,15 @@ Configuration:
 multipart_uniform_parts = false  # Default
 ```
 
-A `PATCH` that carries a `Content-Length` header streams toward S3 with that known length, frame-by-frame without buffering the whole chunk: the append becomes one `UploadPart`, split into equal parts only where it would breach S3's 5 GiB per-part ceiling. A chunked `PATCH` with no `Content-Length` (sent by `docker push`) is drained to EOF, flushing an `UploadPart` each time `multipart_part_size` bytes accumulate, so it holds one part at a time. In both cases the multipart upload is opened **lazily**: bytes below the 5 MiB S3 minimum are parked at a per-session staging key and streamed back ahead of the next `PATCH`, so a multipart session is created only once there are enough bytes to flush a part of at least 5 MiB. An upload whose total never reaches 5 MiB skips multipart entirely: `complete` reads the staged object back and puts it at the upload key, as a server-side copy can report success over an empty object.
+A `PATCH` that carries a `Content-Length` header streams toward S3 with that known length, frame-by-frame without buffering the whole chunk: the append becomes one `UploadPart`, split into equal parts only where it would breach S3's 5 GiB per-part ceiling. A chunked `PATCH` with no `Content-Length` (sent by `docker push`) is drained to EOF, flushing an `UploadPart` each time `multipart_part_size` bytes accumulate, so it holds one part at a time. In both cases the multipart upload is opened **lazily**: bytes below the 5 MiB S3 minimum are parked at a per-session staging key and streamed back ahead of the next `PATCH`, so a multipart session is created only once there are enough bytes to flush a part of at least 5 MiB. An upload whose total never reaches 5 MiB skips multipart entirely: `complete` copies the staged object to the upload key server-side, then checks the copy's size and copies again on a mismatch, as some providers report success for a copy that landed an empty object.
 
-**Memory usage:** on the known-length path bytes stream frame-by-frame, so memory is essentially constant regardless of blob size. A chunked `PATCH` holds one `multipart_part_size` part while it fills, which is the whole per-request bound: the remainder the previous `PATCH` staged in S3 streams back in rather than being loaded.
+**Memory usage:** on the known-length path full parts stream frame-by-frame, so memory is essentially constant regardless of blob size. A chunked `PATCH` holds one `multipart_part_size` part while it fills, and the sub-part remainder of either path stays in memory until Angos stages it; the remainder the previous `PATCH` staged in S3 streams back in rather than being loaded. Each replica holds at most 8 of these part buffers across all uploads, so upload memory stays under 8 × `multipart_part_size` (400 MiB at the 50 MiB default). A request that needs a buffer while all 8 are in use waits for one. The closing `PUT` needs none: it streams the staged remainder into the last part, or copies it.
+
+### Minimum Chunk Size
+
+Each `PATCH` shorter than a part makes Angos read back the remainder staged in S3 and write it again with the new bytes, so in either mode the cost of many small chunks would grow with the square of their number. Angos announces `multipart_part_size` as `OCI-Chunk-Min-Length` on upload-session responses, and refuses a short `PATCH` that follows another short one with `400 Bad Request`: only an upload's last chunk may be short. The closing `PUT` may carry a last chunk of any size.
+
+`docker push` and other clients that send a blob in a single `PATCH` or `PUT` never meet the limit, nor do clients that honour the header. For a client that sends smaller chunks of a fixed size, such as Harbor's copy-by-chunk replication (10 MiB by default), raise the client's chunk size or lower `multipart_part_size` to it.
 
 ### Uniform Upload Mode
 
@@ -290,7 +296,7 @@ multipart_part_size = "50MiB"
 
 In this mode the multipart upload is opened on the first full part and maintained across the remaining `PATCH` requests. Both a known-length `PATCH` and a chunked `PATCH` (no `Content-Length`, as `docker push` sends) commit non-final parts of exactly `multipart_part_size` bytes; the final part may be smaller, which is what strict providers require.
 
-**Memory usage:** full parts stream to S3 in small read frames; only the trailing sub-part remainder (smaller than `multipart_part_size`) is staged in S3 between calls. A chunked `PATCH` buffers up to one `multipart_part_size` part, the same as the known-length remainder.
+**Memory usage:** full parts stream to S3 in small read frames; only the trailing sub-part remainder (smaller than `multipart_part_size`) is staged in S3 between calls. A chunked `PATCH` buffers up to one `multipart_part_size` part, the same as the known-length remainder, and both draw on the same 8 part buffers per replica.
 
 ### Related Configuration
 
@@ -332,7 +338,7 @@ copy limits without proxying blob bytes through Angos.
 - **VPC Endpoint**: Reduce costs and latency by avoiding internet gateway
 
 **Multipart Upload:**
-- **Part size** (`multipart_part_size`, default 50 MiB): Larger parts reduce S3 requests. Uniform mode streams full parts and only buffers the trailing staged chunk.
+- **Part size** (`multipart_part_size`, default 50 MiB): Larger parts reduce S3 requests but raise the upload memory bound of 8 × `multipart_part_size` per replica and the [smallest chunk](#minimum-chunk-size) clients may send. Uniform mode streams full parts and only buffers the trailing staged chunk.
 - **Uniform parts** (`multipart_uniform_parts`, default false): Set to `true` only if your S3 provider strictly requires uniform non-final part sizes.
 
 **Timeout Configuration:**
@@ -426,7 +432,7 @@ prune under the retention policies.
 
 ### Caching
 
-Token and key caching reduces external requests:
+Upstream token caching reduces external requests:
 
 ```toml
 [cache.redis]
@@ -490,15 +496,19 @@ The one place a writer and a collector must agree is blob reclamation, and it
 is a marker protocol rather than a lock. A collector about to delete blob
 data publishes a run marker under `v2/gc/` whose key names the digest range
 it is working on, re-reads its own marker before the irreversible delete, and
-expires it a few seconds afterwards rather than removing it, so a writer whose
-reference landed after the run's last liveness listing still finds it. A
+deletes the marker a few seconds afterwards rather than at once, so a writer
+whose reference landed after the run's last liveness listing still finds it. A
 writer that has just written its reference keys lists `v2/gc/` once and reads
 only the markers whose key covers one of its digests: an unexpired one means
-back off briefly, and the writer reaps an expired one where it finds it. Scrub
-reaps every other expired marker at the end of its run. A push then re-checks
-that the blobs it references still have their
-bytes, so a reclaim that missed its keys is caught however long they took to
-land and whatever the writer's clock says. Freshly written blob data and fresh reference keys are
+back off. A manifest push waits for the marker to expire and writes its
+reference keys again, since the run may have swept them. Prune deletes an orphan
+revision under the same kind of marker, so a push naming the revision after the
+delete's liveness check waits instead. A collector that stops before it deletes
+a marker leaves it behind; the marker still expires, and scrub and prune reap it
+at the end of a later run, once it is a grace period past its expiry. A push
+then re-checks that the blobs it references still have their bytes, so a reclaim
+that missed its keys is caught however long they took to land and whatever the
+writer's clock says. Freshly written blob data and fresh reference keys are
 unconditionally live for a grace period, which is what lets uploads and
 pushes skip any coordination for new bytes. Deletes only remove records and
 ownership keys; the bytes wait for a collector sweep (`angos scrub`), which
@@ -513,7 +523,10 @@ startup probe checks the backend's create-if-absent is honest before
 `[global.job_queue]` is served, degrading claims to an advisory
 put-settle-verify sequence (with a logged warning) when it is not. A blob upload session persists as its assembled
 `data` object plus one `session.json` record (last activity, committed offset,
-hasher checkpoint) under `v2/repositories/<namespace>/_uploads/<uuid>/`;
+hasher checkpoint) under `v2/repositories/<namespace>/_uploads/<uuid>/`. Each
+chunk first takes a `chunk/<offset>` claim with the same create-if-absent, so of
+two `PATCH` requests at one offset only the first writes and the other answers
+`416 Range Not Satisfiable`;
 `complete` publishes exactly the verified bytes at its content-addressed key as
 an idempotent effect, and a crash mid-promotion leaves a re-drivable state that the caller's
 retry or scrub reconciles. A session with no `session.json` cannot complete, so

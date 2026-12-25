@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { blobUrl, type ParentRef, type Manifest, type ReferrerInfo } from '#lib/api.js';
+	import { blobUrl, fetchReferrers, type ParentRef, type Manifest, type ReferrerInfo } from '#lib/api.js';
 	import {
 		formatPlatform,
 		formatSize,
@@ -35,6 +35,7 @@
 		digest: string | null;
 		tags: string[];
 		referencedBy: ParentRef[];
+		parentTags: Record<string, string[]>;
 		childReferrers: Map<string, ReferrerInfo[]>;
 		childReferrersNext: Map<string, string>;
 		loadingReferrers: string | null;
@@ -54,6 +55,7 @@
 		digest,
 		tags,
 		referencedBy,
+		parentTags,
 		childReferrers,
 		childReferrersNext,
 		loadingReferrers,
@@ -77,9 +79,33 @@
 	// a report, an image's own report, or one per platform for an index.
 	const isReport = $derived(manifest.artifactType === 'application/sarif+json');
 	const latestReport = $derived(latestScanReport(ownReferrers));
+
+	// A report's body holds whatever its pusher wrote; its entry under the
+	// subject carries the scan summary only when angos attached it.
+	let reportEntry: ReferrerInfo | null = $state(null);
+	$effect(() => {
+		const subject = manifest.subject?.digest;
+		const report = digest;
+		reportEntry = null;
+		if (!isReport || !subject || !report) return;
+		findReferrer(subject, report).then((entry) => {
+			if (digest === report) reportEntry = entry;
+		});
+	});
+
+	async function findReferrer(subject: string, report: string): Promise<ReferrerInfo | null> {
+		let last: string | undefined;
+		for (;;) {
+			const { data } = await fetchReferrers(path, subject, last);
+			const entry = data?.referrers.find((referrer) => referrer.digest === report);
+			if (entry || !data?.next) return entry ?? null;
+			last = data.next;
+		}
+	}
+
 	const reports = $derived.by(() => {
 		if (isReport && digest) {
-			return [{ digest, annotations: manifest.annotations }];
+			return [{ digest, annotations: reportEntry?.annotations }];
 		}
 		if (latestReport) {
 			return [{ digest: latestReport.digest, annotations: latestReport.annotations }];
@@ -452,7 +478,7 @@
 								<DigestLink digest={parent.digest} href={manifestUrl(path, parent.digest)} />
 							</td>
 							<td>
-								<TagList tags={parent.tags} />
+								<TagList tags={parentTags[parent.digest] ?? []} />
 							</td>
 							<td>
 								<PlatformBadge platform={parent.platform} />

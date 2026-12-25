@@ -6,16 +6,22 @@
 //! property of the key names and concurrent writers never contend; a tag with
 //! no entries does not exist.
 
+use std::pin::pin;
+
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::TryStreamExt;
 
 use angos_oci::{Digest, Namespace, Tag};
-use angos_storage::Error as StorageError;
+use angos_storage::{Error as StorageError, paginated};
 
 use crate::registry::Error;
 use crate::registry::keys::{NamespaceExt, TagEntry, TagEntryKind};
 use crate::registry::metadata_store::{LinkMetadata, MetadataStore};
+
+/// Entry names a tag resolution lists per round trip: the newest group is
+/// almost always one entry, and a page stops the I/O where the walk stops.
+const WINNER_PAGE: u16 = 8;
 
 /// The timestamp a locally authored entry carries: this replica's clock,
 /// truncated to the millisecond its key encodes and floored one millisecond
@@ -61,9 +67,10 @@ pub fn live_metadata(entry: TagEntry) -> Option<LinkMetadata> {
 }
 
 impl MetadataStore {
-    /// Point `tag` at `target` with one entry put, returning whether that
-    /// moved the tag: `false` for a re-push of the digest it already holds,
-    /// which keeps its timestamp so the same key stays the same write.
+    /// Point `tag` at `target` with one entry put, returning whether the tag
+    /// changed. A re-push of the digest it holds writes a fresh entry, so
+    /// retention sees the push; only a replicated write no newer than that
+    /// entry is a replay, which writes nothing and returns `false`.
     ///
     /// A replicated write carries its author's time; anything else stamps this
     /// replica's clock floored above the newest entry, tombstone included, so
@@ -81,9 +88,17 @@ impl MetadataStore {
             Some(TagEntry::Set { digest, .. }) if digest == target
         );
         let newest = winner.and_then(|winner| winner.authored_at());
-        let created_at = if same_target { newest } else { None }
-            .or(authored_at)
-            .unwrap_or_else(|| local_entry_ts(Utc::now(), newest));
+        // Compared at the millisecond the entry key encodes.
+        let replay = same_target
+            && authored_at
+                .zip(newest)
+                .is_some_and(|(authored_at, newest)| {
+                    authored_at.timestamp_millis() <= newest.timestamp_millis()
+                });
+        if replay {
+            return Ok(false);
+        }
+        let created_at = authored_at.unwrap_or_else(|| local_entry_ts(Utc::now(), newest));
 
         // The key name is the whole record, so the body is empty.
         let key = namespace.tag_entry_path(tag, created_at, TagEntryKind::Set, target);
@@ -91,7 +106,7 @@ impl MetadataStore {
         if !same_target {
             self.index_namespace(namespace).await;
         }
-        Ok(!same_target)
+        Ok(true)
     }
 
     /// Claim immutable `tag` for `target` with one create-if-absent, so that
@@ -173,7 +188,9 @@ impl MetadataStore {
         tag: &Tag,
     ) -> Result<Option<TagEntry>, Error> {
         let dir = namespace.tag_entry_dir(tag);
-        let mut names = self.object_store().list_in_order(&dir);
+        let mut names = pin!(paginated(|token| {
+            self.object_store().list(&dir, WINNER_PAGE, token)
+        }));
         let mut winner: Option<TagEntry> = None;
         while let Some(name) = names.try_next().await? {
             let Ok(entry) = name.parse::<TagEntry>() else {
@@ -291,6 +308,30 @@ mod tests {
             now + TimeDelta::seconds(30) + ms,
             "a peer's clock 30s ahead must not pin the tag"
         );
+    }
+
+    /// A same-millisecond group spanning several listing pages resolves to its
+    /// highest digest, whose entry sorts last.
+    #[tokio::test]
+    async fn a_group_wider_than_a_page_resolves_to_its_highest_digest() {
+        let test_case = FSRegistryTestCase::new();
+        let store = test_case.metadata_store();
+        let namespace = Namespace::new("wide-group").unwrap();
+        let tag = Tag::new("latest").unwrap();
+        let ts = Utc::now().trunc_subsecs(3);
+        let digests: Vec<Digest> = (0..=2 * WINNER_PAGE)
+            .map(|i| Digest::sha256_of_bytes(i.to_be_bytes()))
+            .collect();
+        for digest in &digests {
+            let key = namespace.tag_entry_path(&tag, ts, TagEntryKind::Set, digest);
+            store.object_store().put(&key, Bytes::new()).await.unwrap();
+        }
+
+        let resolved = store
+            .read_link(&namespace, &LinkKind::Tag(tag))
+            .await
+            .unwrap();
+        assert_eq!(Some(resolved.target), digests.into_iter().max());
     }
 
     /// Two processes pushing the same tag write disjoint entry keys, so neither

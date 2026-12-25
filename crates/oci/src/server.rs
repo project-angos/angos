@@ -11,8 +11,8 @@ use http::header::{
 use crate::client::{manifest_path, uploads_start_path};
 use crate::header::{
     APPLICATION_JSON, DOCKER_CONTENT_DIGEST, DOCKER_DISTRIBUTION_API_VERSION,
-    DOCKER_DISTRIBUTION_API_VERSION_V2, DOCKER_UPLOAD_UUID, LINK_REL_NEXT, OCI_FILTERS_APPLIED,
-    OCI_INDEX_CONTENT_TYPE, OCI_SUBJECT, OCI_TAG,
+    DOCKER_DISTRIBUTION_API_VERSION_V2, DOCKER_UPLOAD_UUID, LINK_REL_NEXT, OCI_CHUNK_MIN_LENGTH,
+    OCI_FILTERS_APPLIED, OCI_INDEX_CONTENT_TYPE, OCI_SUBJECT, OCI_TAG,
 };
 use crate::path::{BLOBS, MANIFESTS, REFERRERS, UPLOADS};
 use crate::types::http_range::ResponseRange;
@@ -206,6 +206,7 @@ pub fn upload_progress_headers(
     session_id: &UploadSessionId,
     size: u64,
     content_length: Option<u64>,
+    min_chunk_size: Option<u64>,
 ) -> Result<HeaderMap, InvalidHeaderValue> {
     let location = format!("{}{session_id}", uploads_start_path("", namespace));
     let mut headers = HeaderMap::new();
@@ -220,6 +221,9 @@ pub fn upload_progress_headers(
     );
     if let Some(length) = content_length {
         headers.insert(CONTENT_LENGTH, length.into());
+    }
+    if let Some(length) = min_chunk_size {
+        headers.insert(OCI_CHUNK_MIN_LENGTH, length.into());
     }
 
     Ok(headers)
@@ -396,6 +400,7 @@ mod tests {
             &UploadSessionId::new(SAMPLE_SESSION).unwrap(),
             0,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -414,20 +419,24 @@ mod tests {
             &UploadSessionId::new(SAMPLE_SESSION).unwrap(),
             42,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(headers[&RANGE], "0-41");
         assert!(!headers.contains_key(CONTENT_LENGTH));
+        assert!(!headers.contains_key(OCI_CHUNK_MIN_LENGTH));
 
         let headers = upload_progress_headers(
             &namespace(),
             &UploadSessionId::new(SAMPLE_SESSION).unwrap(),
             42,
             Some(0),
+            Some(5_242_880),
         )
         .unwrap();
         assert_eq!(headers[&RANGE], "0-41");
         assert_eq!(headers[&CONTENT_LENGTH], "0");
+        assert_eq!(headers[&OCI_CHUNK_MIN_LENGTH], "5242880");
     }
 
     #[test]

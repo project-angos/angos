@@ -1,7 +1,11 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tempfile::TempDir;
+use tokio::spawn;
+use tokio::time::{sleep, timeout};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -11,7 +15,7 @@ use angos_oci::{Digest, Namespace, Tag};
 use angos_oci_client::RegistryClient;
 
 use crate::jobs::Queue;
-use crate::jobs::store::{Error, JobHandler};
+use crate::jobs::store::{Error, JobEnvelope, JobHandler};
 use crate::metrics_provider;
 use crate::registry::Repository;
 use crate::registry::metadata_store::LinkKind;
@@ -211,7 +215,8 @@ async fn execute_errors_on_removed_downstream() {
         repository_with_downstream(downstream_client("https://unused.test")),
     );
 
-    let handler = ReplicationJobHandler::new(resolver, blob_store, metadata_store);
+    let handler =
+        ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
 
     let payload = ReplicationJob::Push {
         target: ReplicationTarget {
@@ -286,7 +291,6 @@ async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
     // REPO stays `nginx` so the resolver routes `nginx/app` to this repo; the
     // downstream carries the strip+prepend mapping.
     let downstream = ReplicationDownstream {
-        local_namespace: Some(Namespace::new("nginx").unwrap()),
         target_namespace: Some(Namespace::new("mirror").unwrap()),
         ..test_downstream(
             DOWNSTREAM.to_string(),
@@ -295,7 +299,8 @@ async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
     };
     let resolver = single_repo_resolver(REPO, repository_with_replication(REPO, vec![downstream]));
 
-    let handler = ReplicationJobHandler::new(resolver, blob_store, metadata_store);
+    let handler =
+        ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
 
     let payload = ReplicationJob::Push {
         target: ReplicationTarget {
@@ -359,11 +364,124 @@ async fn execute_push_stamps_resolved_source_timestamp() {
         repository_with_downstream(downstream_client(&mock_server.uri())),
     );
 
-    let handler = ReplicationJobHandler::new(resolver, blob_store, metadata_store);
+    let handler =
+        ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
 
     let envelope = build_envelope(&sample_payload()).unwrap();
     handler.execute(&envelope).await.unwrap();
     drop(mock_server);
+}
+
+/// A delete retried after its tag was pushed again must not undo the push.
+#[tokio::test]
+async fn a_delete_of_a_tag_pushed_again_is_a_converged_noop() {
+    metrics_provider::initialize_metrics();
+    let mock_server = MockServer::start().await;
+    let (handler, _config_digest, _layer_digest, _dir) =
+        handler_with_downstream(DOWNSTREAM, &mock_server.uri()).await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let envelope = build_envelope(&sample_delete("2026-06-03T00:00:00Z")).unwrap();
+    handler
+        .execute(&envelope)
+        .await
+        .expect("a delete of a live tag must complete without a downstream call");
+    drop(mock_server);
+}
+
+/// A delete job on `downstream` for the sample tag.
+fn delete_on(downstream: &str) -> JobEnvelope {
+    build_envelope(&ReplicationJob::Delete {
+        target: ReplicationTarget {
+            downstream: downstream.to_string(),
+            ..sample_target()
+        },
+        subject: None,
+    })
+    .unwrap()
+}
+
+/// A hung downstream holds its share of the claim loops; its next job is
+/// deferred, not failed, while another downstream's job still runs.
+#[tokio::test]
+async fn a_job_on_a_full_downstream_is_deferred_while_others_run() {
+    metrics_provider::initialize_metrics();
+    let hung = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_mins(1)))
+        .mount(&hung)
+        .await;
+    let healthy = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(1)
+        .mount(&healthy)
+        .await;
+
+    let FsTestStack {
+        dir: _dir,
+        metadata_store,
+        blob_store,
+    } = fs_test_stack();
+    let resolver = single_repo_resolver(
+        REPO,
+        repository_with_replication(
+            REPO,
+            vec![
+                test_downstream("deferral-hung".to_string(), downstream_client(&hung.uri())),
+                test_downstream(
+                    "deferral-healthy".to_string(),
+                    downstream_client(&healthy.uri()),
+                ),
+            ],
+        ),
+    );
+    let handler = Arc::new(ReplicationJobHandler::new(
+        resolver,
+        blob_store,
+        metadata_store,
+        NonZeroUsize::MIN,
+    ));
+
+    let stalled = spawn({
+        let handler = handler.clone();
+        async move { handler.execute(&delete_on("deferral-hung")).await }
+    });
+    timeout(Duration::from_secs(10), async {
+        while hung.received_requests().await.is_none_or(|r| r.is_empty()) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first job must reach the hung downstream");
+
+    let failed_before = push_total("deferral-hung", "failed");
+    let result = timeout(
+        Duration::from_secs(1),
+        handler.execute(&delete_on("deferral-hung")),
+    )
+    .await
+    .expect("a job on a full downstream must not wait for it");
+    assert!(
+        matches!(result, Err(Error::Deferred(_))),
+        "a job on a full downstream must be deferred, got {result:?}"
+    );
+    assert_eq!(
+        push_total("deferral-hung", "failed"),
+        failed_before,
+        "a deferral is not a failed push"
+    );
+
+    handler
+        .execute(&delete_on("deferral-healthy"))
+        .await
+        .expect("another downstream's job must run while one hangs");
+    stalled.abort();
+    drop(healthy);
 }
 
 #[tokio::test]
@@ -389,7 +507,8 @@ async fn execute_delete_manifest_calls_downstream_delete() {
         repository_with_downstream(downstream_client(&mock_server.uri())),
     );
 
-    let handler = ReplicationJobHandler::new(resolver, blob_store, metadata_store);
+    let handler =
+        ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
 
     let payload = sample_delete("2026-06-03T00:00:00Z");
     let envelope = build_envelope(&payload).unwrap();
@@ -421,7 +540,8 @@ async fn handler_with_downstream(
         repository_with_named_downstream(downstream, downstream_client(uri)),
     );
 
-    let handler = ReplicationJobHandler::new(resolver, blob_store, metadata_store);
+    let handler =
+        ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
 
     (handler, config_digest, layer_digest, dir)
 }
@@ -590,7 +710,8 @@ async fn execute_push_of_a_deleted_target_is_noop_success() {
         repository_with_named_downstream(downstream, downstream_client("http://127.0.0.1:1")),
     );
 
-    let handler = ReplicationJobHandler::new(resolver, blob_store, metadata_store);
+    let handler =
+        ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
 
     // A tag-scoped push misses the tag, a tag-less one the revision link.
     for tag in [sample_target().tag, None] {

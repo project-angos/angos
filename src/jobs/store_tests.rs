@@ -28,7 +28,7 @@ use crate::jobs::store::{
 use crate::jobs::{JobState, Queue};
 use crate::metrics_provider;
 use crate::registry::Error as RegistryError;
-use crate::registry::test_utils::metadata_store_over;
+use crate::registry::test_utils::{RegistryTestCase, for_each_backend, metadata_store_over};
 
 /// A claimed job over a hand-built claim, so runner tests can drive the
 /// lost-claim branch without a backend.
@@ -46,6 +46,7 @@ pub fn claimed_job(
             in_flight: Arc::default(),
             storage_key: storage_key.clone(),
         },
+        taken_over: false,
     };
     ClaimedJob {
         envelope,
@@ -1351,35 +1352,53 @@ fn should_cancel_claim_tolerates_transient_errors_inside_the_lease() {
     );
 }
 
-/// A lapsed claim must not wedge its lock key: a later claimant sees the
-/// stale record, takes the key over, and claims the job.
+/// A lapsed claim does not wedge its lock key, and the run it covered counts
+/// as a failed attempt, so a job that keeps killing its worker dead-letters.
 #[tokio::test]
-async fn claim_one_takes_over_a_stale_claim() {
-    let h = harness();
-    h.store
-        .enqueue(dummy_envelope("cache.ns:sha256:stale"))
-        .await
-        .expect("enqueue");
-    let claim_path = job_claim_path(&lock_key("cache.ns:sha256:stale"));
-    h.raw
-        .put(
-            &claim_path,
-            Bytes::from_static(
-                br#"{"instance":"departed-worker","expires_at":"2020-01-01T00:00:00Z"}"#,
-            ),
-        )
-        .await
-        .expect("write stale claim");
-
-    let claimed = h
-        .store
-        .claim_one(Queue::Cache)
-        .await
-        .expect("claim")
-        .claimed
-        .expect("a stale claim must be taken over");
-    assert_eq!(claimed.envelope.lock_key, lock_key("cache.ns:sha256:stale"));
-    h.store.complete(claimed).await.expect("complete");
+async fn a_job_whose_worker_keeps_dying_dead_letters() {
+    for mode in [ClaimMode::Atomic, ClaimMode::Advisory] {
+        for_each_backend(async |case: &dyn RegistryTestCase| {
+            let metadata_store = case.metadata_store();
+            let retry = JobQueueConfig {
+                max_attempts: 2,
+                retry_backoff_min_ms: 0,
+                retry_backoff_max_ms: 0,
+                ..JobQueueConfig::default()
+            };
+            let store = JobStore::with_retry_policy(&metadata_store, "test-worker", mode, &retry);
+            store
+                .enqueue(dummy_envelope("cache.ns:sha256:crash"))
+                .await
+                .expect("enqueue");
+            let claim_path = job_claim_path(&lock_key("cache.ns:sha256:crash"));
+            for attempts in 0..retry.max_attempts {
+                let claimed = store
+                    .claim_one(Queue::Cache)
+                    .await
+                    .expect("claim")
+                    .claimed
+                    .expect("the job runs");
+                assert_eq!(claimed.envelope.attempts, attempts);
+                // The worker dies mid-run: its claim stays behind and lapses.
+                drop(claimed);
+                metadata_store
+                    .object_store()
+                    .put(
+                        &claim_path,
+                        Bytes::from_static(
+                            br#"{"instance":"departed-worker","expires_at":"2020-01-01T00:00:00Z"}"#,
+                        ),
+                    )
+                    .await
+                    .expect("lapse the claim");
+                let outcome = store.claim_one(Queue::Cache).await.expect("take over");
+                assert!(outcome.claimed.is_none(), "a taken-over job is failed over, not run");
+            }
+            assert_eq!(store.count_pending(Queue::Cache, 0).await.expect("pending"), 0);
+            assert_eq!(store.count_failed(Queue::Cache).await.expect("failed"), 1);
+        })
+        .await;
+    }
 }
 
 /// A release by an instance that no longer owns the claim key must leave the
@@ -1485,7 +1504,6 @@ async fn a_dishonest_backend_probes_as_advisory() {
 /// with the other claimant is deterministic instead of timing-dependent.
 struct AdvisoryRaceGate {
     claim_key: String,
-    gets: AtomicUsize,
     signal_before_put: Option<Arc<Semaphore>>,
     wait_before_put: Option<Arc<Semaphore>>,
     signal_before_verify: Option<Arc<Semaphore>>,
@@ -1504,11 +1522,9 @@ impl StoreHook for AdvisoryRaceGate {
                     gate.acquire().await.expect("gate").forget();
                 }
             }
-            // The claim key's second read is the post-settle verify; the
-            // first is the pre-read.
-            StoreOp::Get { key }
-                if key == self.claim_key && self.gets.fetch_add(1, Ordering::SeqCst) == 1 =>
-            {
+            // The pre-check is a HEAD, so the claim key's one read is the
+            // post-settle verify.
+            StoreOp::Get { key } if key == self.claim_key => {
                 if let Some(gate) = &self.signal_before_verify {
                     gate.add_permits(1);
                 }
@@ -1539,7 +1555,6 @@ async fn advisory_claim_race_admits_exactly_one_winner() {
         inner.clone(),
         AdvisoryRaceGate {
             claim_key: claim_key.clone(),
-            gets: AtomicUsize::new(0),
             signal_before_put: None,
             wait_before_put: Some(b_preread_done.clone()),
             signal_before_verify: Some(a_put_done.clone()),
@@ -1550,7 +1565,6 @@ async fn advisory_claim_race_admits_exactly_one_winner() {
         inner.clone(),
         AdvisoryRaceGate {
             claim_key: claim_key.clone(),
-            gets: AtomicUsize::new(0),
             signal_before_put: Some(b_preread_done),
             wait_before_put: Some(a_put_done),
             signal_before_verify: Some(b_put_done),

@@ -142,6 +142,10 @@ pub enum Error {
     /// instead of burning its retry budget.
     #[error("terminal failure: {0}")]
     Terminal(String),
+    /// The job cannot start yet; the runner puts it back without spending an
+    /// attempt.
+    #[error("deferred: {0}")]
+    Deferred(String),
 }
 
 /// A registry outcome as a job failure: an authorization denial cannot change,
@@ -255,7 +259,7 @@ fn default_retry_backoff_min_ms() -> u64 {
 }
 
 fn default_retry_backoff_max_ms() -> u64 {
-    10_000
+    300_000
 }
 
 fn default_claim_ttl_secs() -> u64 {
@@ -447,6 +451,16 @@ const ADVISORY_SETTLE_BASE_MS: u64 = 100;
 /// the same instant so their verify reads do not tie.
 const ADVISORY_SETTLE_JITTER_MS: u64 = 200;
 
+/// Wait before a deferred job is claimable again, so a job that cannot start
+/// yet is not reclaimed in a hot loop.
+const DEFER_DELAY: Duration = Duration::from_secs(1);
+
+/// Wait after consecutive failed claims. It stays apart from the retry
+/// backoff, whose ceiling of minutes would idle the loops long after a brief
+/// storage outage.
+const CLAIM_ERROR_BACKOFF: Backoff =
+    Backoff::exponential(Duration::from_millis(100), Duration::from_secs(10));
+
 /// The stored body of a claim key.
 #[derive(Serialize, Deserialize)]
 struct ClaimRecord {
@@ -490,6 +504,8 @@ pub struct JobClaim {
     lost: CancellationToken,
     refresher: JoinHandle<()>,
     _reservation: Reservation,
+    /// Won over a lapsed holder's record, whose run never finished.
+    taken_over: bool,
 }
 
 impl Drop for JobClaim {
@@ -563,7 +579,6 @@ pub struct JobStore {
     worker_id: String,
     claim_mode: ClaimMode,
     retry_backoff: Backoff,
-    claim_error_backoff: Backoff,
     consecutive_claim_errors: AtomicU32,
     max_attempts: u32,
     /// Claim-lease seconds, clamped at construction so chrono arithmetic on it
@@ -608,18 +623,14 @@ impl JobStore {
         claim_mode: ClaimMode,
         retry: &JobQueueConfig,
     ) -> Self {
-        let backoff = || {
-            Backoff::exponential(
-                Duration::from_millis(retry.retry_backoff_min_ms),
-                Duration::from_millis(retry.retry_backoff_max_ms),
-            )
-        };
         Self {
             store: metadata_store.object_store().clone(),
             worker_id: worker_id.to_owned(),
             claim_mode,
-            retry_backoff: backoff(),
-            claim_error_backoff: backoff(),
+            retry_backoff: Backoff::exponential(
+                Duration::from_millis(retry.retry_backoff_min_ms),
+                Duration::from_millis(retry.retry_backoff_max_ms),
+            ),
             consecutive_claim_errors: AtomicU32::new(0),
             max_attempts: retry.max_attempts,
             claim_ttl_secs: i64::try_from(retry.claim_ttl_secs)
@@ -829,9 +840,10 @@ impl JobStore {
     }
 
     /// Try to claim `lock_key`: a held unexpired claim yields `None`, a lapsed
-    /// one is deleted and re-created. The takeover is deliberately unfenced, so
-    /// racing claimants may both execute until each loser's refresher notices,
-    /// costing a duplicate run of an idempotent handler and never a lost job.
+    /// one is deleted, re-created and marked taken over. The takeover is
+    /// deliberately unfenced, so racing claimants may both execute until each
+    /// loser's refresher notices, costing a duplicate run of an idempotent
+    /// handler and never a lost job.
     async fn try_claim(
         &self,
         lock_key: &LockKey,
@@ -840,7 +852,8 @@ impl JobStore {
         let key = job_claim_path(lock_key);
         let instance = Uuid::new_v4().to_string();
         let mut stamped_until = self.acquire_claim(&key, &instance).await?;
-        if stamped_until.is_none() {
+        let taken_over = stamped_until.is_none();
+        if taken_over {
             if !self.claim_is_stale(&key).await? {
                 return Ok(None);
             }
@@ -865,6 +878,7 @@ impl JobStore {
             lost,
             refresher,
             _reservation: reservation,
+            taken_over,
         }))
     }
 
@@ -903,24 +917,16 @@ impl JobStore {
         }
     }
 
-    /// Advisory acquisition: lose to a fresh foreign record, otherwise put our
-    /// record, settle, and win only if the read-back still carries this instance.
+    /// Advisory acquisition: lose to any record, leaving a lapsed one to
+    /// [`Self::try_claim`]'s takeover, otherwise put our record, settle, and
+    /// win only if the read-back still carries this instance.
     async fn put_claim_advisory(
         &self,
         key: &str,
         instance: &str,
     ) -> Result<Option<DateTime<Utc>>, Error> {
-        match self.store.get(key).await {
-            Ok(raw) => {
-                if let Ok(record) = serde_json::from_slice::<ClaimRecord>(&raw)
-                    && record.instance != instance
-                    && record.expires_at >= Utc::now()
-                {
-                    return Ok(None);
-                }
-            }
-            Err(StorageError::NotFound) => {}
-            Err(e) => return Err(Error::from(e)),
+        if self.store.exists(key).await? {
+            return Ok(None);
         }
         let (_, body) = claim_body(instance, self.claim_ttl_secs)?;
         self.store.put(key, body).await?;
@@ -1045,7 +1051,7 @@ impl JobStore {
                 let attempt = self
                     .consecutive_claim_errors
                     .fetch_add(1, Ordering::Relaxed);
-                sleep(self.claim_error_backoff.delay(attempt)).await;
+                sleep(CLAIM_ERROR_BACKOFF.delay(attempt)).await;
                 Err(error)
             }
         }
@@ -1082,7 +1088,8 @@ impl JobStore {
 
     /// Walk the ready pending keys and claim the first one that is free, the
     /// oldest [`CLAIM_SPREAD`] from a random offset so concurrent claimants do
-    /// not all race for the queue head. The first key scheduled in the future
+    /// not all race for the queue head; a job won from a lapsed claim is
+    /// failed over instead of run. The first key scheduled in the future
     /// ends the walk and is reported as `next_ready`. A claim that leaves other
     /// ready keys wakes a sibling loop, so a burst found by polling ramps up.
     async fn try_claim_one(&self, queue: Queue) -> Result<ClaimOutcome, Error> {
@@ -1131,6 +1138,25 @@ impl JobStore {
                         "Failed to retire dedup index at claim"
                     );
                     self.release_claim(claim).await;
+                    continue;
+                }
+                // The lapsed holder's run never finished: it spends an attempt,
+                // so a job that kills its worker dead-letters.
+                if claim.taken_over {
+                    warn!(
+                        lock_key = %envelope.lock_key,
+                        "job queue: took over a lapsed claim; counting its run as a failed attempt"
+                    );
+                    let claimed = ClaimedJob {
+                        envelope,
+                        storage_key,
+                        claim,
+                    };
+                    self.fail(
+                        claimed,
+                        "the worker running the job stopped before it finished",
+                    )
+                    .await?;
                     continue;
                 }
                 debug!(
@@ -1200,9 +1226,7 @@ impl JobStore {
     }
 
     /// Record a failure: re-queue with backoff, or dead-letter once the retry
-    /// budget is exhausted. The retry rewrites the pending file under a new
-    /// storage key encoding the bumped `not_before`, then deletes the old one; a
-    /// crash between the two re-runs the old envelope.
+    /// budget is exhausted.
     pub async fn fail(&self, claimed: ClaimedJob, err: &str) -> Result<FailOutcome, Error> {
         let new_attempts = claimed.envelope.attempts.saturating_add(1);
 
@@ -1212,15 +1236,35 @@ impl JobStore {
             return self.fail_terminal(claimed, err).await;
         }
 
+        let delay = self.retry_backoff.delay(new_attempts);
+        let next_at = self.reschedule(claimed, new_attempts, delay).await?;
+        Ok(FailOutcome::Retried { next_at })
+    }
+
+    /// Put a claimed job back for a run after [`DEFER_DELAY`], without spending
+    /// an attempt. Returns when it is claimable again.
+    pub async fn defer(&self, claimed: ClaimedJob) -> Result<DateTime<Utc>, Error> {
+        let attempts = claimed.envelope.attempts;
+        self.reschedule(claimed, attempts, DEFER_DELAY).await
+    }
+
+    /// Rewrite the pending file under a new storage key encoding the later
+    /// `not_before`, then delete the old one; a crash between the two re-runs
+    /// the old envelope.
+    async fn reschedule(
+        &self,
+        claimed: ClaimedJob,
+        attempts: u32,
+        delay: Duration,
+    ) -> Result<DateTime<Utc>, Error> {
         let ClaimedJob {
             envelope,
             storage_key: old_storage_key,
             claim,
         } = claimed;
-        let delay = self.retry_backoff.delay(new_attempts);
         let next_at = Utc::now() + ChronoDuration::from_std(delay).unwrap_or_default();
         let updated = JobEnvelope {
-            attempts: new_attempts,
+            attempts,
             ..envelope
         };
         // A lost claim must not touch queue state the key's new holder now owns.
@@ -1229,7 +1273,7 @@ impl JobStore {
                 lock_key = updated.lock_key.as_str(),
                 "job queue: claim lapsed during execution; leaving the retry to the new holder"
             );
-            return Ok(FailOutcome::Retried { next_at });
+            return Ok(next_at);
         }
         let new_storage_key = make_storage_key(next_at, &updated.id);
         let new_pending_path = job_pending_path(updated.queue.as_str(), &new_storage_key);
@@ -1253,7 +1297,7 @@ impl JobStore {
         self.release_claim(claim).await;
         result?;
 
-        Ok(FailOutcome::Retried { next_at })
+        Ok(next_at)
     }
 
     /// Dead-letter a job immediately, bypassing the retry budget: write the

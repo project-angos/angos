@@ -4,6 +4,7 @@
 //! scan and index policies share.
 
 use std::cmp::Reverse;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
@@ -48,8 +49,8 @@ pub fn rank_by(
 #[derive(Default)]
 pub struct Rankings {
     pub tags: Vec<TagWithMetadata>,
-    pub last_pushed: Vec<String>,
-    pub last_pulled: Vec<String>,
+    pub last_pushed: Arc<[String]>,
+    pub last_pulled: Arc<[String]>,
 }
 
 impl Rankings {
@@ -77,8 +78,8 @@ impl Rankings {
             .try_collect()
             .await?;
         Ok(Self {
-            last_pushed: rank_by(&tags, |t| t.metadata.created_at),
-            last_pulled: rank_by(&tags, |t| t.pulled_at),
+            last_pushed: rank_by(&tags, |t| t.metadata.created_at).into(),
+            last_pulled: rank_by(&tags, |t| t.pulled_at).into(),
             tags,
         })
     }

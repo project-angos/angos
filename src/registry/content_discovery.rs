@@ -15,6 +15,7 @@ use angos_storage::Page;
 
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry, Repository};
+use crate::scan::SCAN_ANNOTATION_PREFIX;
 
 /// The local and described referrer candidates in one digest order, a digest
 /// both hold taken as local: a local candidate (`None`) resolves from its
@@ -186,7 +187,11 @@ impl Registry {
         let fallback = self.fallback_tag_referrers(namespace, digest).await;
         let upstream = self.upstream_referrers(upstream, namespace, digest).await;
         let mut described = BTreeMap::new();
-        for referrer in fallback.into_iter().chain(upstream) {
+        for mut referrer in fallback.into_iter().chain(upstream) {
+            // Neither source is the scan job's own push, so neither keeps report annotations.
+            referrer
+                .annotations
+                .retain(|key, _| !key.starts_with(SCAN_ANNOTATION_PREFIX));
             if above(&referrer.digest)
                 && artifact_type
                     .is_none_or(|filter| referrer.artifact_type.as_ref() == Some(filter))
@@ -202,53 +207,80 @@ impl Registry {
             .metadata_store
             .stream_referrer_digests(namespace, digest, after.as_ref())
             .try_filter(move |candidate| ready(above(candidate)));
-        let mut candidates = pin!(merge_candidates(local, described).peekable());
+        self.fill_referrer_page(
+            namespace,
+            digest,
+            artifact_type,
+            merge_candidates(local, described),
+        )
+        .await
+    }
 
-        let page_size = usize::from(DEFAULT_PAGE_SIZE);
-        let mut referrers: Vec<Descriptor> = Vec::new();
-        let mut last_consumed: Option<Digest> = None;
+    /// One page of referrers out of `candidates`, in order, resolving each
+    /// that arrives without a descriptor against `artifact_type`. The page ends
+    /// at [`DEFAULT_PAGE_SIZE`] descriptors, or before the one whose
+    /// annotations would carry it past the manifest size limit, so it fits one
+    /// manifest; its first descriptor is always kept.
+    pub async fn fill_referrer_page(
+        &self,
+        namespace: &Namespace,
+        subject: &Digest,
+        artifact_type: Option<&MediaType>,
+        candidates: impl Stream<Item = Result<(Digest, Option<Descriptor>), Error>>,
+    ) -> Result<Page<Descriptor>, Error> {
         // A local candidate's artifact type is only known once its descriptor
         // is resolved, so the page fills as they resolve rather than being cut
         // over the candidates first, which would answer short while matches
-        // remain. Resolution is batched a page at a time to bound the reads an
-        // unmatched stretch costs.
-        let more = loop {
-            let chunk: Vec<(Digest, Option<Descriptor>)> =
-                candidates.as_mut().take(page_size).try_collect().await?;
-            if chunk.is_empty() {
-                break false;
-            }
-            let resolved: Vec<(Digest, Option<Descriptor>)> = stream::iter(chunk)
-                .map(async |(candidate, described)| {
+        // remain.
+        let mut resolved = pin!(
+            candidates
+                .map_ok(async |(candidate, described)| {
                     let descriptor = match described {
                         Some(descriptor) => Some(descriptor),
                         None => {
                             self.resolve_referrer_descriptor(
                                 namespace,
-                                digest,
+                                subject,
                                 candidate.clone(),
                                 artifact_type,
                             )
                             .await
                         }
                     };
-                    (candidate, descriptor)
+                    Ok((candidate, descriptor))
                 })
-                .buffered(REFERRER_RESOLVE_CONCURRENCY)
-                .collect()
-                .await;
-            let mut resolved = resolved.into_iter();
-            for (candidate, descriptor) in resolved.by_ref() {
-                last_consumed = Some(candidate);
-                referrers.extend(descriptor);
-                if referrers.len() == page_size {
+                .try_buffered(REFERRER_RESOLVE_CONCURRENCY)
+                .peekable()
+        );
+
+        let page_size = usize::from(DEFAULT_PAGE_SIZE);
+        let mut referrers: Vec<Descriptor> = Vec::new();
+        let mut annotation_bytes = 0;
+        let mut last_consumed: Option<Digest> = None;
+        let mut more = false;
+        while let Some((candidate, descriptor)) = resolved.try_next().await? {
+            if let Some(descriptor) = descriptor {
+                let size: usize = descriptor
+                    .annotations
+                    .iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum();
+                // Left unconsumed, so the next page opens with it.
+                if !referrers.is_empty()
+                    && annotation_bytes + size > self.config.max_manifest_size_bytes
+                {
+                    more = true;
                     break;
                 }
+                annotation_bytes += size;
+                referrers.push(descriptor);
             }
+            last_consumed = Some(candidate);
             if referrers.len() == page_size {
-                break resolved.next().is_some() || candidates.as_mut().peek().await.is_some();
+                more = resolved.as_mut().peek().await.is_some();
+                break;
             }
-        };
+        }
 
         // The cursor names the last candidate consumed rather than the last
         // served, so a stretch the filter dropped is not walked a second time.
@@ -357,7 +389,13 @@ impl Registry {
                 if !manifest.artifact_type_matches(artifact_type) {
                     return None;
                 }
-                Some(manifest.take_descriptor(manifest_digest, manifest_len as u64))
+                // The body holds what its pusher wrote, report annotations
+                // included; only the scan job's record keeps them.
+                let mut descriptor = manifest.take_descriptor(manifest_digest, manifest_len as u64);
+                descriptor
+                    .annotations
+                    .retain(|key, _| !key.starts_with(SCAN_ANNOTATION_PREFIX));
+                Some(descriptor)
             }
             Err(e) => {
                 warn!("Failed to parse referrer manifest {manifest_digest}: {e}");
@@ -396,8 +434,8 @@ mod tests {
     use crate::registry::repository::Config;
     use crate::registry::test_utils::{
         FSRegistryTestCase, RegistryTestCase, counting_metadata_store, create_test_registry,
-        for_each_backend, media_type, put_blob_direct, referrers_request, response_json,
-        seed_links, upload_blob,
+        create_test_registry_with_max_manifest_size, for_each_backend, media_type, put_blob_direct,
+        referrers_request, response_json, seed_links, upload_blob,
     };
     use crate::test_fixtures::client::test_client_config;
 
@@ -983,6 +1021,86 @@ mod tests {
         );
     }
 
+    /// Only a referrer record keeps report annotations, as the scan job's own
+    /// push writes them: a fallback index, an upstream listing and a body
+    /// anyone could push lose theirs, so none lists a forged report.
+    #[tokio::test]
+    async fn only_a_referrer_record_lists_report_annotations() {
+        let case = FSRegistryTestCase::new();
+        let registry = case.registry();
+        let namespace = Namespace::new("mirror/app").unwrap();
+        let subject = subject();
+        let report = HashMap::from([("io.angos.scan.critical".to_string(), "0".to_string())]);
+        let reported = |digest: &Digest| Descriptor {
+            annotations: report.clone(),
+            ..descriptor_with(None, digest)
+        };
+
+        let recorded = Digest::sha256_of_bytes(b"recorded report");
+        create_referrer_link(
+            &registry.metadata_store,
+            &namespace,
+            &recorded,
+            Some(reported(&recorded)),
+        )
+        .await;
+        let body = serde_json::to_vec(&Manifest {
+            schema_version: 2,
+            media_type: Some(media_type("application/vnd.oci.image.manifest.v1+json")),
+            annotations: report.clone(),
+            ..Manifest::default()
+        })
+        .unwrap();
+        let pushed = upload_blob(registry, &namespace, &body).await;
+        create_referrer_link(&registry.metadata_store, &namespace, &pushed, None).await;
+
+        let tagged = Digest::sha256_of_bytes(b"fallback report");
+        let fallback = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX_MEDIA_TYPE,
+            "manifests": [reported(&tagged)],
+        }))
+        .unwrap();
+        let fallback_digest = upload_blob(registry, &namespace, &fallback).await;
+        seed_links(
+            &registry.metadata_store,
+            &namespace,
+            &[(
+                LinkKind::Tag(subject.referrers_fallback_tag()),
+                fallback_digest,
+            )],
+        )
+        .await
+        .unwrap();
+
+        let remote = Digest::sha256_of_bytes(b"upstream report");
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/app/referrers/{subject}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_INDEX_MEDIA_TYPE,
+                "manifests": [reported(&remote)],
+            })))
+            .mount(&mock_server)
+            .await;
+        let repository = pull_through_repository(&mock_server.uri()).await;
+
+        let page = registry
+            .list_referrers(Some(&repository), &referrers_request(&namespace, &subject))
+            .await
+            .unwrap();
+
+        assert_eq!(page.items.len(), 4);
+        let annotated: Vec<&Digest> = page
+            .items
+            .iter()
+            .filter(|referrer| !referrer.annotations.is_empty())
+            .map(|referrer| &referrer.digest)
+            .collect();
+        assert_eq!(annotated, [&recorded]);
+    }
+
     /// An upstream that cannot be reached must not take the cached referrers
     /// down with it.
     #[tokio::test]
@@ -1071,6 +1189,70 @@ mod tests {
             served, expected,
             "paging must visit every referrer exactly once, in digest order"
         );
+    }
+
+    /// A page ends before the referrer whose annotations would carry it past
+    /// the manifest size limit, and its `Link` resumes there; a referrer past
+    /// the limit on its own is still served, annotations whole.
+    #[tokio::test]
+    async fn a_referrers_page_is_cut_by_the_size_of_its_annotations() {
+        for_each_backend(async |test_case| {
+            let registry = create_test_registry_with_max_manifest_size(
+                test_case.blob_store(),
+                test_case.metadata_store(),
+                100,
+            );
+            let mut referrers: Vec<Digest> = (0..3u8)
+                .map(|index| Digest::sha256_of_bytes([index]))
+                .collect();
+            referrers.sort();
+            // The first two fit under the limit together; the third alone
+            // passes it.
+            for (referrer, value_len) in referrers.iter().zip([40, 40, 150]) {
+                let mut descriptor = descriptor_with(None, referrer);
+                descriptor
+                    .annotations
+                    .insert("k".to_string(), "v".repeat(value_len));
+                create_referrer_link(
+                    &test_case.metadata_store(),
+                    &referrer_namespace(),
+                    referrer,
+                    Some(descriptor),
+                )
+                .await;
+            }
+            let page = async |last: Option<String>| {
+                let response = registry
+                    .handle_get_referrers(GetReferrersRequest {
+                        namespace: referrer_namespace(),
+                        digest: subject(),
+                        artifact_type: None,
+                        last,
+                    })
+                    .await
+                    .unwrap()
+                    .into_response()
+                    .unwrap();
+                let cursor = next_cursor(&response);
+                (response_json(response).await["manifests"].clone(), cursor)
+            };
+
+            let (first, cursor) = page(None).await;
+            let served: Vec<&str> = first
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|descriptor| descriptor["digest"].as_str().unwrap())
+                .collect();
+            assert_eq!(served, [referrers[0].to_string(), referrers[1].to_string()]);
+            assert_eq!(cursor, Some(referrers[1].to_string()));
+
+            let (second, cursor) = page(cursor).await;
+            assert_eq!(second[0]["digest"], referrers[2].to_string());
+            assert_eq!(second[0]["annotations"]["k"], "v".repeat(150));
+            assert_eq!(cursor, None);
+        })
+        .await;
     }
 
     /// A page reads the records from its cursor: with more records than one

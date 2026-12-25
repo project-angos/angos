@@ -40,7 +40,8 @@ pub struct Options {
     pub uploads: HumanDuration,
     #[argh(option, default = "default_concurrency()")]
     /// number of namespaces, uploads, blobs, or index entries checked concurrently
-    /// per sweep; each namespace adds a small fixed tag-read fan-out of its own
+    /// per sweep; each namespace adds a small fixed fan-out of its own over its
+    /// tags and revisions
     pub concurrency: usize,
 }
 
@@ -126,15 +127,21 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
     // best-effort, so a failure warns and the run continues.
     let sweeps = [
         orphan_namespaces::sweep_orphan_namespaces(
-            &blob_backend,
             &metadata_store,
             &repositories,
             config.global.prune_orphan_namespaces,
             sink.as_ref(),
         )
         .await,
-        uploads::sweep_upload_sessions(&blob_backend, window, sink.as_ref(), options.concurrency)
-            .await,
+        uploads::sweep_upload_sessions(
+            &blob_backend,
+            &repositories,
+            config.global.prune_orphan_namespaces,
+            window,
+            sink.as_ref(),
+            options.concurrency,
+        )
+        .await,
         uploads::sweep_orphan_multiparts(blob_backend.as_ref(), window, sink.as_ref()).await,
         checker
             .sweep_orphan_grants(
@@ -162,6 +169,8 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
     // Drains in-flight async webhook deliveries before the process exits.
     if let Some(registry) = registry {
         registry.shutdown().await;
+        // Reap the run markers whose process stopped before deleting them.
+        metadata_store.gc_reap_expired().await?;
     }
     Ok(())
 }

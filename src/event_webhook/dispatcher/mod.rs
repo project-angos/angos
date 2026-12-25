@@ -7,6 +7,8 @@ use angos_backoff::Backoff;
 use angos_mtls_client::build_client;
 use angos_secret::Secret;
 use bytes::Bytes;
+use chrono::Utc;
+use futures_util::future::join_all;
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Client;
 use sha2::Sha256;
@@ -44,6 +46,7 @@ struct WebhookEndpoint {
     url: Url,
     policy: DeliveryPolicy,
     token: Option<Secret<String>>,
+    signing_secret: Option<Secret<String>>,
     max_retries: u32,
     events: Vec<EventKind>,
     repository_filter: Option<Vec<RegexPattern>>,
@@ -99,10 +102,14 @@ impl Delivery {
             .header("X-Registry-Event", self.event_kind_header);
 
         if let Some(token) = &endpoint.token {
-            let token = token.expose();
-            let signature = compute_signature(token, &self.body)?;
+            request = request.header("Authorization", format!("Bearer {}", token.expose()));
+        }
+        if let Some(secret) = &endpoint.signing_secret {
+            // Taken per attempt, so a retry is no staler than a first delivery.
+            let timestamp = Utc::now().timestamp().to_string();
+            let signature = compute_signature(secret.expose(), &timestamp, &self.body)?;
             request = request
-                .header("Authorization", format!("Bearer {token}"))
+                .header("X-Registry-Timestamp", timestamp)
                 .header("X-Registry-Signature-256", format!("sha256={signature}"));
         }
 
@@ -150,9 +157,12 @@ impl Delivery {
     }
 }
 
-fn compute_signature(secret: &str, body: &[u8]) -> Result<String, String> {
+/// The hex HMAC-SHA256 of `"{timestamp}.{body}"`.
+fn compute_signature(secret: &str, timestamp: &str, body: &[u8]) -> Result<String, String> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
         .map_err(|e| format!("failed to initialize HMAC for the webhook signature: {e}"))?;
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
     mac.update(body);
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
@@ -193,6 +203,7 @@ impl EventDispatcher {
                     url: config.url,
                     policy: config.policy,
                     token: config.token,
+                    signing_secret: config.signing_secret,
                     events: config.events,
                     repository_filter: config.repository_filter,
                 }),
@@ -273,9 +284,9 @@ impl EventDispatcher {
         }
     }
 
-    /// Deliver `event` to every matching webhook its repository enables. A
-    /// required-policy failure is surfaced only after all endpoints got their
-    /// delivery, so one failing webhook cannot starve the others.
+    /// Deliver `event` to every matching webhook its repository enables, all
+    /// at once. A required-policy failure is surfaced only after all endpoints
+    /// got their delivery, so one failing webhook cannot starve the others.
     pub async fn dispatch(&self, event: &Event) -> Result<(), Error> {
         let body = serde_json::to_vec(event)
             .map(Bytes::from)
@@ -286,7 +297,7 @@ impl EventDispatcher {
             .get(&event.repository)
             .unwrap_or(&self.global);
 
-        let mut first_required_failure = None;
+        let mut deliveries = Vec::new();
         for name in enabled {
             let Some(endpoint) = self.endpoints.get(name) else {
                 continue;
@@ -300,13 +311,9 @@ impl EventDispatcher {
                 body: body.clone(),
                 event_kind_header,
             };
-            if let Err(e) = self.deliver(delivery).await
-                && first_required_failure.is_none()
-            {
-                first_required_failure = Some(e);
-            }
+            deliveries.push(self.deliver(delivery));
         }
 
-        first_required_failure.map_or(Ok(()), Err)
+        join_all(deliveries).await.into_iter().collect()
     }
 }

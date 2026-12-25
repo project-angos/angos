@@ -30,7 +30,6 @@ fn empty_repository_webhook_reference_builds_without_a_webhook() {
     let config = load_config(
         r#"
             [repository.myrepo]
-            namespace_pattern = "^myrepo/.*"
             authorization_webhook = ""
         "#,
     );
@@ -436,7 +435,6 @@ async fn webhook_unreachable_fails_closed() {
             default = "allow"
 
             [repository.myrepo]
-            namespace_pattern = "^myrepo/.*"
             authorization_webhook = "gatekeeper"
 
             [auth.webhook.gatekeeper]
@@ -446,7 +444,10 @@ async fn webhook_unreachable_fails_closed() {
     );
 
     let result = authorize(&config, &get_manifest("myrepo/app")).await;
-    assert!(result.is_err(), "got: {result:?}");
+    assert!(
+        matches!(result, Err(AuthError::ProviderUnavailable(_))),
+        "got: {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -500,6 +501,72 @@ async fn authorize_mount_source_requires_read_on_the_source() {
                     .unwrap()
                     .is_none(),
                 "a caller denied read on the source must not be allowed to mount"
+            );
+        }
+    })
+    .await;
+}
+
+/// A from-less mount asks the webhook once, for the first source the policies
+/// allow, however many namespaces hold the blob, and an outage grants none.
+#[tokio::test]
+async fn a_from_less_mount_asks_the_webhook_once() {
+    let mock_server = MockServer::start().await;
+    let config = load_config(&format!(
+        r#"
+            [global.access_policy]
+            default = "allow"
+
+            [repository."test-repo"]
+            authorization_webhook = "gatekeeper"
+
+            [auth.webhook.gatekeeper]
+            url = "{url}"
+            timeout_ms = 1000
+        "#,
+        url = mock_server.uri()
+    ));
+    let authorizer = Authorizer::new(&config).unwrap();
+
+    for_each_backend(async |test_case| {
+        let digest = put_blob_direct(&test_case.blob_store(), b"widely held blob").await;
+        for source in ["test-repo/a", "test-repo/b", "test-repo/c"] {
+            test_case
+                .metadata_store()
+                .grant(&Namespace::new(source).unwrap(), &digest)
+                .await
+                .unwrap();
+        }
+        let mount = BlobMount { digest, from: None };
+
+        for status in [403, 500] {
+            mock_server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&mock_server)
+                .await;
+
+            let source = authorizer
+                .authorize_mount_source(
+                    &mount,
+                    &ClientIdentity::new(None),
+                    &parts_with_uri("/v2/"),
+                    test_case.registry(),
+                )
+                .await;
+
+            if status == 403 {
+                assert!(matches!(source, Ok(None)), "got: {source:?}");
+            } else {
+                assert!(
+                    matches!(source, Err(AuthError::ProviderUnavailable(_))),
+                    "got: {source:?}"
+                );
+            }
+            assert_eq!(
+                mock_server.received_requests().await.unwrap().len(),
+                1,
+                "three candidates must cost one webhook call"
             );
         }
     })

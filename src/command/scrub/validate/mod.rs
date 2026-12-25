@@ -12,12 +12,12 @@ mod reference;
 mod tests;
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tracing::warn;
 
-use angos_oci::Digest;
 use angos_storage::Error as StorageError;
 
 use crate::command::maintenance::Error;
@@ -53,12 +53,15 @@ pub struct Validator {
     /// Delete unrecognized keys outright instead of quarantining them
     /// (`--delete-unknown`).
     delete_unknown: bool,
+    /// Hashes the entries of the two sets below, so each costs a `u64`. A
+    /// collision errs safe: a container skipped or a reclaim refused this run.
+    hasher: RandomState,
     /// Names a once-per-container emission already handled, so the per-key
     /// walk does not repeat their prefix-level actions.
-    handled: Mutex<HashSet<String>>,
+    handled: Mutex<HashSet<u64>>,
     /// Digests the reference walk read live references for: a witness,
     /// independent of the per-blob listing, against which blob GC decides.
-    seen_refs: Mutex<HashSet<Digest>>,
+    seen_refs: Mutex<HashSet<u64>>,
 }
 
 impl Validator {
@@ -74,6 +77,7 @@ impl Validator {
             sink,
             stats: WalkStats::default(),
             delete_unknown,
+            hasher: RandomState::new(),
             handled: Mutex::new(HashSet::new()),
             seen_refs: Mutex::new(HashSet::new()),
         }
@@ -234,10 +238,10 @@ impl Validator {
 
     /// Claim a once-per-container emission. Returns `false` when another key
     /// of the same container already claimed it.
-    pub fn claim(&self, token: String) -> bool {
+    pub fn claim(&self, token: &str) -> bool {
         self.handled
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(token)
+            .insert(self.hasher.hash_one(token))
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use angos_mtls_client::Pem;
 use wiremock::matchers::{body_json, header, method};
@@ -190,5 +191,39 @@ async fn dispatch_delivers_to_all_endpoints_despite_required_failure() {
     assert!(
         result.is_err(),
         "the failing required hook must surface an error"
+    );
+}
+
+/// One event's synchronous webhooks are delivered together, so the client
+/// waits for the slowest rather than for their sum.
+#[tokio::test]
+async fn dispatch_delivers_to_the_endpoints_concurrently() {
+    let delay = Duration::from_secs(1);
+    let mut webhooks = HashMap::new();
+    let mut servers = Vec::new();
+    for name in ["first-hook", "second-hook"] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(delay))
+            .expect(1)
+            .mount(&server)
+            .await;
+        webhooks.insert(
+            name.to_string(),
+            create_test_webhook_config(&server.uri(), DeliveryPolicy::Required, None, 0),
+        );
+        servers.push(server);
+    }
+    let dispatcher = build_dispatcher(webhooks);
+
+    let start = Instant::now();
+    let result = dispatcher.dispatch(&create_test_event()).await;
+    let elapsed = start.elapsed();
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        elapsed < 2 * delay,
+        "two deliveries in turn take at least {:?}, took {elapsed:?}",
+        2 * delay
     );
 }

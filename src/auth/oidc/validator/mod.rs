@@ -175,8 +175,12 @@ fn issuer_bearer_token(provider: &Config, url: &str) -> Result<Option<String>, E
         return Ok(None);
     };
 
+    // `origin()` recurses into the URL nested in a `blob:` one, so a crafted
+    // `jwks_uri` must not reach it.
     let on_issuer_origin = match (Url::parse(&provider.issuer), Url::parse(url)) {
-        (Ok(issuer), Ok(target)) => issuer.origin() == target.origin(),
+        (Ok(issuer), Ok(target)) if matches!(target.scheme(), "http" | "https") => {
+            issuer.origin() == target.origin()
+        }
         _ => false,
     };
     if !on_issuer_origin {

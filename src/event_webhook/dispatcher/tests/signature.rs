@@ -1,67 +1,77 @@
-use wiremock::matchers::{header, method};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use std::collections::HashMap;
+
+use chrono::Utc;
+use wiremock::matchers::method;
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+use angos_secret::Secret;
 
 use crate::event_webhook::config::DeliveryPolicy;
 use crate::event_webhook::dispatcher::compute_signature;
-use crate::event_webhook::dispatcher::tests::common::{create_test_event, single_hook_dispatcher};
+use crate::event_webhook::dispatcher::tests::common::{
+    build_dispatcher, create_test_event, create_test_webhook_config,
+};
 
-#[tokio::test]
-async fn dispatch_sends_bearer_token_and_hmac_signature_headers() {
+/// The one request a webhook with these secrets receives for an event.
+async fn delivered(token: Option<&str>, signing_secret: Option<&str>) -> Request {
     let server = MockServer::start().await;
-    let event = create_test_event();
-    let body = serde_json::to_vec(&event).unwrap();
-    let expected_sig = format!(
-        "sha256={}",
-        compute_signature("hmac-secret", &body).unwrap()
-    );
-
     Mock::given(method("POST"))
-        .and(header("X-Registry-Signature-256", expected_sig.as_str()))
-        .and(header("Authorization", "Bearer hmac-secret"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(1)
         .mount(&server)
         .await;
+    let mut config = create_test_webhook_config(&server.uri(), DeliveryPolicy::Required, token, 0);
+    config.signing_secret = signing_secret.map(|secret| Secret::new(secret.to_string()));
 
-    let dispatcher = single_hook_dispatcher(
-        "test-hook",
-        &server.uri(),
-        DeliveryPolicy::Required,
-        Some("hmac-secret"),
-        0,
+    build_dispatcher(HashMap::from([("test-hook".to_string(), config)]))
+        .dispatch(&create_test_event())
+        .await
+        .unwrap();
+
+    let mut requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    requests.remove(0)
+}
+
+fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .get(name)
+        .map(|value| value.to_str().unwrap())
+}
+
+/// The vector `doc/reference/event-webhooks.md` publishes for receivers.
+#[test]
+fn signature_matches_the_published_test_vector() {
+    assert_eq!(
+        compute_signature("test-secret", "1735689600", b"hello world").unwrap(),
+        "ea7c7ad47c4234dfc969f0364c8e2e0bfdaea8328d82339d6e3eefcad0e44bac"
     );
-    let result = dispatcher.dispatch(&event).await;
-    assert!(result.is_ok());
 }
 
 #[tokio::test]
-async fn dispatch_no_signature_header_without_token() {
-    let server = MockServer::start().await;
-    let event = create_test_event();
+async fn a_signed_delivery_carries_its_timestamp_and_the_signature_over_it() {
+    let request = delivered(Some("bearer"), Some("signing")).await;
 
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let dispatcher = single_hook_dispatcher(
-        "test-hook",
-        &server.uri(),
-        DeliveryPolicy::Required,
-        None,
-        0,
+    assert_eq!(header(&request, "Authorization"), Some("Bearer bearer"));
+    let timestamp = header(&request, "X-Registry-Timestamp").unwrap();
+    let sent_at: i64 = timestamp.parse().unwrap();
+    let age = Utc::now().timestamp() - sent_at;
+    assert!((0..60).contains(&age), "sent {age}s ago");
+    let signature = compute_signature("signing", timestamp, &request.body).unwrap();
+    assert_eq!(
+        header(&request, "X-Registry-Signature-256"),
+        Some(format!("sha256={signature}").as_str())
     );
-    let result = dispatcher.dispatch(&event).await;
-    assert!(result.is_ok());
+}
 
-    let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(
-        requests[0]
-            .headers
-            .get("X-Registry-Signature-256")
-            .is_none()
-    );
-    assert!(requests[0].headers.get("Authorization").is_none());
+/// The token alone signs nothing, so neither header suggests it does.
+#[tokio::test]
+async fn a_delivery_without_a_signing_secret_is_unsigned() {
+    for (token, authorization) in [(None, None), (Some("bearer"), Some("Bearer bearer"))] {
+        let request = delivered(token, None).await;
+
+        assert_eq!(header(&request, "Authorization"), authorization);
+        assert_eq!(header(&request, "X-Registry-Signature-256"), None);
+        assert_eq!(header(&request, "X-Registry-Timestamp"), None);
+    }
 }

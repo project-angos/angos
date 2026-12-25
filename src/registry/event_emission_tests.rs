@@ -31,14 +31,16 @@ use crate::jobs::store::JobStore;
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::registry::test_utils::{
-    FsTestStack, create_test_repositories, downstream_client, fs_test_stack, put_blob_direct,
-    put_manifest_direct, repository_with_downstream, repository_with_replication, response_digest,
-    single_repo_resolver, sole_pending_payload, test_downstream, test_job_store, upload_blob,
+    FsTestStack, create_test_registry, create_test_repositories, downstream_client, fs_test_stack,
+    put_blob_direct, put_manifest_direct, repository_with_downstream, repository_with_replication,
+    response_digest, single_repo_resolver, sole_pending_payload, test_downstream, test_job_store,
+    upload_blob,
 };
 use crate::registry::{Error, Registry, RegistryConfig, Repository};
 use crate::replication::{
     REPLICATION_DELETE_MANIFEST_KIND, REPLICATION_PUSH_MANIFEST_KIND, ReplicationDownstream,
 };
+use crate::test_fixtures::events::create_test_event;
 
 /// A registry wired to a `required`-policy webhook, and the wiremock
 /// endpoint it delivers to.
@@ -71,6 +73,7 @@ impl FsRegistryFixture {
             url: Url::parse(&server.uri()).unwrap(),
             policy: DeliveryPolicy::Required,
             token: None,
+            signing_secret: None,
             timeout_ms: 5_000,
             max_retries: Some(0),
             events: kinds,
@@ -341,10 +344,9 @@ async fn digest_push_with_tag_params_emits_tag_create_per_tag() {
     }
 }
 
-/// A converged replay (same tag, same digest) suppresses replication but must
-/// still emit its webhook events.
+/// A re-push of the same tag and digest still emits its webhook events.
 #[tokio::test]
-async fn noop_push_still_emits_events() {
+async fn re_push_still_emits_events() {
     let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
     let namespace = Namespace::new("test-repo").unwrap();
     push_manifest(&fixture.registry, &namespace, tag("latest"), Vec::new())
@@ -361,7 +363,7 @@ async fn noop_push_still_emits_events() {
     assert_eq!(
         kinds,
         ["manifest.push", "tag.create"],
-        "a no-op tag push must still emit its events"
+        "a re-push must still emit its events"
     );
 }
 
@@ -450,6 +452,53 @@ async fn failing_required_webhook_blocks_the_write() {
         .read_link(&namespace, &LinkKind::Tag(Tag::new("gated").unwrap()))
         .await
         .expect_err("the manifest must not have been stored after the rejected intent");
+}
+
+#[tokio::test]
+async fn dispatch_events_without_a_dispatcher_succeeds() {
+    let FsTestStack {
+        dir: _dir,
+        metadata_store,
+        blob_store,
+    } = fs_test_stack();
+    let registry = create_test_registry(blob_store, metadata_store);
+
+    let result = registry.dispatch_events(&[create_test_event()]).await;
+    assert!(result.is_ok());
+}
+
+/// A failed event fails the action, so the events after it go undelivered.
+#[tokio::test]
+async fn dispatch_events_stops_at_the_first_failed_event() {
+    let fixture = FsRegistryFixture::new(500, manifest_and_tag_kinds()).await;
+
+    let events = [
+        create_test_event(),
+        create_test_event(),
+        create_test_event(),
+    ];
+    let result = fixture.registry.dispatch_events(&events).await;
+
+    assert!(
+        matches!(result, Err(Error::EventDelivery(_))),
+        "a delivery failure must surface overall"
+    );
+    assert_eq!(
+        fixture.events().await.len(),
+        1,
+        "no event may be delivered after one that failed"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_events_all_success_returns_ok() {
+    let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
+
+    let events = [create_test_event(), create_test_event()];
+    let result = fixture.registry.dispatch_events(&events).await;
+
+    assert!(result.is_ok());
+    assert_eq!(fixture.events().await.len(), 2);
 }
 
 const REPLICATION_REPO: &str = "test-repo";

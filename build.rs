@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     println!("cargo:rerun-if-changed=ui/src");
+    println!("cargo:rerun-if-changed=ui/static");
     println!("cargo:rerun-if-changed=ui/package.json");
     println!("cargo:rerun-if-changed=ui/package-lock.json");
     println!("cargo:rerun-if-changed=ui/vite.config.js");
@@ -19,12 +20,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let node_modules = ui_dir.join("node_modules");
     if !node_modules.exists() {
         let status = Command::new("npm")
-            .arg("install")
+            .arg("ci")
             .current_dir(&ui_dir)
             .status()?;
 
         if !status.success() {
-            return Err("npm install failed".into());
+            return Err("npm ci failed".into());
         }
     }
 

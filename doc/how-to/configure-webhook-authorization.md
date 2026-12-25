@@ -42,7 +42,7 @@ sequenceDiagram
             R-->>C: 403 Forbidden
         else 429, 5xx, or other non-2xx
             W-->>R: Unavailable (fail closed)
-            R-->>C: 403 Forbidden
+            R-->>C: 503 Service Unavailable
         end
     end
 ```
@@ -55,6 +55,10 @@ sequenceDiagram
 | 401, 403            | Explicit deny  |
 | 429, 5xx, other 4xx | Unavailable    |
 | Transport error     | Unavailable    |
+
+An unavailable webhook never lets a request through: the client gets `503
+Service Unavailable` with the code `PROVIDER_UNAVAILABLE`, no message and no
+authentication challenge. The registry's log names the webhook and the cause.
 
 Every request is authorized by the webhook: decisions are not cached, so the
 webhook sees the load of the registry and a revoked grant takes effect on the
@@ -152,8 +156,13 @@ The registry sends GET requests with headers containing request context.
 |------------------------|---------------------------------------------------|
 | `X-Registry-Action`    | Operation type (get-manifest, put-manifest, etc.) |
 | `X-Registry-Namespace` | Repository namespace                              |
-| `X-Registry-Reference` | Tag or digest reference                           |
+| `X-Registry-Reference` | Tag or digest in the request path                 |
+| `X-Registry-Tag`       | A tag a manifest push creates, one header per tag |
 | `X-Registry-Digest`    | Blob digest                                       |
+
+A push by digest carries the digest in `X-Registry-Reference` and its `?tag=`
+tags only in `X-Registry-Tag`, so a webhook guarding a tag must check every
+`X-Registry-Tag` value.
 
 ### Identity (when authenticated)
 
@@ -314,8 +323,11 @@ The `result` label values on `webhook_authorization_requests_total` are:
 
 **All requests denied:**
 - Check webhook is returning 2xx
+
+**All requests answer `503 PROVIDER_UNAVAILABLE`:**
 - Verify network connectivity
 - Check timeout is sufficient
+- Check the webhook answers no 429 or 5xx
 
 **Webhook not called:**
 - Verify webhook name matches configuration

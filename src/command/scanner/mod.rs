@@ -23,17 +23,17 @@ use hyper::header::HeaderValue;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::signal;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
-use angos_mtls_client::BasicAuth;
 use angos_secret::Secret;
 
+use crate::command::scanner::tool::PullCredentials;
 use crate::configuration::ObservabilityConfig;
 use crate::scan::{SARIF_MEDIA_TYPE, ScanImagePayload};
 
@@ -81,11 +81,12 @@ pub struct Document {
 
 struct Service {
     scanner: Scanner,
-    token: Option<Secret<String>>,
+    token: Secret<String>,
     registry_authority: String,
     plain_http: bool,
-    credentials: Option<BasicAuth>,
+    credentials: Option<PullCredentials>,
     scans: Arc<Semaphore>,
+    scan_timeout: Duration,
     /// Held shared by a scan and exclusively while the database is replaced.
     database: RwLock<()>,
 }
@@ -109,13 +110,19 @@ pub async fn run(options: &Options, config: Option<ScannerConfig>) -> Result<(),
     } else {
         config.max_concurrent_scans.get()
     };
+    let credentials = config
+        .registry
+        .basic_auth
+        .map(|auth| options.scanner.credentials(&authority, auth))
+        .transpose()?;
     let service = Arc::new(Service {
         scanner: options.scanner,
         token: config.token,
         registry_authority: authority,
         plain_http: config.registry.url.starts_with("http://"),
-        credentials: config.registry.basic_auth,
+        credentials,
         scans: Arc::new(Semaphore::new(permits)),
+        scan_timeout: Duration::from_secs(config.timeout_secs),
         database: RwLock::new(()),
     });
     if service.scanner.owns_database() {
@@ -136,28 +143,29 @@ async fn serve(address: SocketAddr, service: Arc<Service>) -> Result<(), Error> 
         service.scanner.as_str()
     );
     loop {
-        let accepted = tokio::select! {
-            () = shutdown_signal() => {
-                info!("Shutting down scanner service");
-                return Ok(());
-            }
-            accepted = listener.accept() => accepted,
-        };
-        let (stream, _peer) = match accepted {
+        let (stream, _peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 warn!("Failed to accept a scanner connection: {e}");
                 continue;
             }
         };
-        let service = service.clone();
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let handler = service_fn(move |request| handle(service.clone(), request));
-            if let Err(e) = http1::Builder::new().serve_connection(io, handler).await {
-                debug!("scanner connection error: {e}");
-            }
-        });
+        tokio::spawn(serve_connection(stream, service.clone()));
+    }
+}
+
+async fn serve_connection<S>(stream: S, service: Arc<Service>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let handler = service_fn(move |request| handle(service.clone(), request));
+    // The timer arms hyper's 30-second `header_read_timeout`, inert without one.
+    if let Err(e) = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .serve_connection(TokioIo::new(stream), handler)
+        .await
+    {
+        debug!("scanner connection error: {e}");
     }
 }
 
@@ -183,12 +191,6 @@ async fn refresh_database(service: Arc<Service>) {
     }
 }
 
-async fn shutdown_signal() {
-    if let Err(e) = signal::ctrl_c().await {
-        error!("Failed to listen for shutdown signal: {e}");
-    }
-}
-
 async fn handle(
     service: Arc<Service>,
     request: Request<Incoming>,
@@ -196,9 +198,10 @@ async fn handle(
     if request.method() != Method::POST || request.uri().path() != "/scan" {
         return Ok(text_response(StatusCode::NOT_FOUND, ""));
     }
-    if let Some(token) = &service.token
-        && !bearer_valid(token.expose(), request.headers().get("authorization"))
-    {
+    if !bearer_valid(
+        service.token.expose(),
+        request.headers().get("authorization"),
+    ) {
         return Ok(text_response(StatusCode::UNAUTHORIZED, ""));
     }
     let body = match Limited::new(request.into_body(), MAX_REQUEST_BYTES)
@@ -225,7 +228,12 @@ async fn handle(
     };
     match service
         .scanner
-        .scan(&image, service.plain_http, service.credentials.as_ref())
+        .scan(
+            &image,
+            service.plain_http,
+            service.credentials.as_ref(),
+            service.scan_timeout,
+        )
         .await
     {
         Ok(report) => {
@@ -264,9 +272,43 @@ fn text_response(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
 
 #[cfg(test)]
 mod tests {
-    use hyper::header::HeaderValue;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::bearer_valid;
+    use hyper::header::HeaderValue;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::sync::{RwLock, Semaphore};
+    use tokio::time::timeout;
+
+    use angos_secret::Secret;
+
+    use super::{Scanner, Service, bearer_valid, serve_connection};
+
+    /// A client stalling inside its request head loses its connection, so it
+    /// cannot hold one without ever presenting the token.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_stalling_in_its_request_head_is_dropped() {
+        let service = Arc::new(Service {
+            scanner: Scanner::Grype,
+            token: Secret::new("s3cret".to_string()),
+            registry_authority: "registry.example.com".to_string(),
+            plain_http: false,
+            credentials: None,
+            scans: Arc::new(Semaphore::new(1)),
+            scan_timeout: Duration::from_secs(1),
+            database: RwLock::new(()),
+        });
+        let (mut client, server) = duplex(1024);
+        tokio::spawn(serve_connection(server, service));
+        client
+            .write_all(b"POST /scan HTTP/1.1\r\nHost:")
+            .await
+            .unwrap();
+        timeout(Duration::from_mins(1), client.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the stalled connection must be closed")
+            .unwrap();
+    }
 
     #[test]
     fn bearer_check_accepts_the_token_alone() {

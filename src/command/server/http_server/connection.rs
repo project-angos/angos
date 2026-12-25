@@ -16,6 +16,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use opentelemetry::trace::TraceContextExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::pin;
+use tokio::sync::watch;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, debug, error, info, instrument};
@@ -40,9 +41,10 @@ use crate::metrics_provider::{InFlightGuard, metrics_provider};
 type DispatchFuture =
     Pin<Box<dyn Future<Output = Result<Response<ResponseBody>, ServerError>> + Send + 'static>>;
 
-/// Serve one connection until it closes, its query timeout fires, or the
-/// server shuts down. The last two both let the exchange in flight finish,
-/// they only stop the keepalive from taking another request.
+/// Serve one connection until it closes, the query timeout passes from the
+/// start of its latest request, or the server shuts down. The last two both
+/// let the exchange in flight finish, they only stop the keepalive from taking
+/// another request.
 pub async fn serve_request<S>(
     stream: TokioIo<S>,
     context: Arc<ArcSwap<ServerContext>>,
@@ -59,11 +61,13 @@ pub async fn serve_request<S>(
     // otherwise hold the connection for the whole `query_timeout`. It also
     // closes an idle keep-alive after the same 30 seconds.
     let peer_certificate = peer_certificate.map(|cert| PeerCertificate(Arc::new(cert)));
+    let (request_started, last_request) = watch::channel(Instant::now());
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())
         .serve_connection(
             stream,
             service_fn(move |mut request| {
+                request_started.send_replace(Instant::now());
                 if let Some(cert) = &peer_certificate {
                     request.extensions_mut().insert(cert.clone());
                 }
@@ -76,8 +80,18 @@ pub async fn serve_request<S>(
 
     let _in_flight_guard = InFlightGuard::new();
 
-    // The query timeout is a wall-clock deadline from connection start, not an
-    // activity-reset watchdog.
+    let query_timeout = async {
+        loop {
+            let remaining = timeouts
+                .query
+                .saturating_sub(last_request.borrow().elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            sleep(remaining).await;
+        }
+    };
+
     tokio::select! {
         res = conn.as_mut() => {
             match res {
@@ -86,7 +100,7 @@ pub async fn serve_request<S>(
             }
             return;
         }
-        () = sleep(timeouts.query) => {
+        () = query_timeout => {
             debug!("query timeout reached, signalling graceful shutdown");
             conn.as_mut().graceful_shutdown();
         }

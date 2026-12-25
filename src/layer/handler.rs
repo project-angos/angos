@@ -10,6 +10,7 @@ use tokio::task::spawn_blocking;
 use tokio_util::io::SyncIoBridge;
 use tracing::{debug, info};
 
+use angos_extension_service::LayerListing;
 use angos_inflate::Checkpoint;
 use angos_oci::Digest;
 
@@ -20,6 +21,7 @@ use crate::layer::{
 };
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::layers::encode;
 use crate::registry::metadata_store::MetadataStore;
 
 pub struct IndexLayerJobHandler {
@@ -109,11 +111,23 @@ impl IndexLayerJobHandler {
                 .put_entries(digest, chunk, entries)
                 .await?;
         }
-        let (entries, checkpoints) = (entries.len(), listing.checkpoints.len());
+        let (count, checkpoints) = (entries.len(), listing.checkpoints.len());
+        // The entries endpoint serves this body as it is, rather than encoding
+        // every chunk again per request.
+        let served = LayerListing {
+            refreshing: false,
+            compressed: listing.compressed,
+            uncompressed_size: listing.uncompressed_size,
+            entries,
+        };
+        let body = spawn_blocking(move || encode(&served, true))
+            .await
+            .map_err(|e| Error::Execution(format!("listing encode task failed: {e}")))??;
+        self.metadata_store.put_listing_body(digest, body).await?;
         self.metadata_store
             .put_listing(digest, &Indexed::Listing(listing))
             .await?;
-        info!("Indexed layer {digest}: {entries} entries, {checkpoints} checkpoint chunks");
+        info!("Indexed layer {digest}: {count} entries, {checkpoints} checkpoint chunks");
         Ok(())
     }
 }

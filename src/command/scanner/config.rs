@@ -17,6 +17,10 @@ fn default_max_concurrent_scans() -> NonZeroUsize {
     NonZeroUsize::MIN.saturating_add(1)
 }
 
+fn default_timeout_secs() -> u64 {
+    540
+}
+
 /// The registry the scanner pulls images from: its URL, and the identity the
 /// scanner subprocess authenticates with.
 #[derive(Deserialize)]
@@ -51,11 +55,14 @@ pub struct ScannerConfig {
     pub bind_address: String,
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Bearer token a scan request must carry. When unset, requests are
-    /// accepted unauthenticated.
-    pub token: Option<Secret<String>>,
+    /// Bearer token a scan request must carry.
+    pub token: Secret<String>,
     #[serde(default = "default_max_concurrent_scans")]
     pub max_concurrent_scans: NonZeroUsize,
+    /// Bound on one scan, below the registry's own 600 s default so the job
+    /// sees the failure rather than its timeout.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
     pub registry: ScannerRegistry,
 }
 

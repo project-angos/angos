@@ -38,7 +38,7 @@ Before applying a cross-key repair, scrub confirms the inconsistency is settled 
 | Invalid names | Deletes upload directories whose namespace violates the OCI grammar (nothing can address them) |
 | Corrupt content | Deletes job records and access entries whose content does not parse |
 | Orphan blobs | Reclaims blobs with no live references, past a grace period and fenced by a `v2/gc/` run marker at apply time |
-| Filesystem listings | Reclaims the listings of layers no image an index policy applies to uses, as `reconcile index` does; an image opened outside those repositories indexes again |
+| Filesystem listings | Reclaims the listings of layers no image an index policy applies to uses, as `reconcile index` does; an image opened outside those repositories indexes again, except in a pull-through repository without an index policy |
 | Orphan jobs | Deletes queued jobs, pending or dead-lettered, whose downstream or repository is no longer configured; `reconcile` re-issues the work if the configuration returns |
 | Unrecognized keys | Moves them to `_lost_and_found/` in the same store, preserving their bytes. This covers every retired shape, including the pre-1.7 link files and the transaction engine's `.tx-*` keys |
 
@@ -72,7 +72,7 @@ Prune first enforces retention policies (see [Configure Retention Policies](conf
 | Byteless index entries | Removes blob-index entries whose blob bytes never landed |
 | Orphan namespaces | Clears revisions, tags, in-flight uploads, and blob grants of every namespace not owned by any configured repository (on unless `prune_orphan_namespaces = false`; see below) |
 
-These need an age threshold because a structural check cannot distinguish an in-flight push (blob uploaded, manifest seconds away) from an abandoned one; the `-u` window is exactly that upload-lifecycle age. A revision is left alone while its record, or a tag or index naming it, is younger than `gc_grace_secs`, for the same reason: a multi-arch push writes its platform manifests by digest before the index that names them, so a manifest with no tag may simply be mid-push, and a tag may land on an old revision after the run judged it. Deleting a revision never drops a tag younger than that window. The `-u` window must exceed the longest push you expect, since a deleting retention policy revokes grant-only blobs older than it. Run prune against the same configuration file the servers use.
+These need an age threshold because a structural check cannot distinguish an in-flight push (blob uploaded, manifest seconds away) from an abandoned one; the `-u` window is exactly that upload-lifecycle age. A revision is left alone while its record, or a tag or index naming it, is younger than `gc_grace_secs`, for the same reason: a multi-arch push writes its platform manifests by digest before the index that names them, so a manifest with no tag may simply be mid-push, and a tag may land on an old revision after the run judged it. The delete itself runs under a `v2/gc/` run marker, which expires five seconds after the delete. A push naming the revision meanwhile waits for that, and answers `503 RECLAMATION_IN_PROGRESS` for the client to retry only if the marker is still there after about ten seconds. Deleting a revision never drops a tag younger than that window. The `-u` window must exceed the longest push you expect, since a deleting retention policy revokes grant-only blobs older than it. Run prune against the same configuration file the servers use.
 
 | Option | Short | Description |
 |---|---|---|

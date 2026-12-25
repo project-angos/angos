@@ -1,6 +1,6 @@
 //! A layer's stored listing: its entries in chunks sorted by path, its inflate
-//! checkpoints in chunks, and the `listing` object whose presence marks the
-//! layer indexed.
+//! checkpoints in chunks, the gzipped JSON the entries endpoint serves, and
+//! the `listing` object whose presence marks the layer indexed.
 
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
@@ -8,7 +8,7 @@ use tokio::task::spawn_blocking;
 
 use angos_extension_service::LayerEntry;
 use angos_oci::Digest;
-use angos_storage::Error as StorageError;
+use angos_storage::{BoxedReader, Error as StorageError};
 
 use crate::layer::{Checkpoints, Indexed};
 use crate::registry::Error;
@@ -77,6 +77,21 @@ impl MetadataStore {
         let body = Bytes::from(serde_json::to_vec(checkpoints)?);
         self.object_store()
             .put(&digest.layer_checkpoints_path(chunk), body)
+            .await?;
+        Ok(())
+    }
+
+    /// The entries endpoint's gzipped JSON and its size.
+    pub async fn read_listing_body(&self, digest: &Digest) -> Result<(BoxedReader, u64), Error> {
+        Ok(self
+            .object_store()
+            .get_stream(&digest.layer_listing_body_path(), None)
+            .await?)
+    }
+
+    pub async fn put_listing_body(&self, digest: &Digest, body: Vec<u8>) -> Result<(), Error> {
+        self.object_store()
+            .put(&digest.layer_listing_body_path(), Bytes::from(body))
             .await?;
         Ok(())
     }

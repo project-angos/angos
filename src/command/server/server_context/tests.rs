@@ -5,12 +5,15 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use hyper::header::{HOST, HeaderMap, HeaderValue};
 use hyper::{Request, StatusCode, Uri};
-use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::MockServer;
 
-use angos_oci::{Digest, Namespace, Reference, Tag};
+use angos_cache::Config as CacheConfig;
+use angos_cache::redis_backend::{BackendConfig, RedisUrl};
+use angos_oci::{Namespace, Reference, Tag};
 use angos_oci_service::{Endpoint as OciEndpoint, ManifestEndpoint};
+use angos_secret::Secret;
 
+use crate::auth::oidc::validator::tests::{make_token, valid_claims};
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::server::router::Route;
 use crate::command::server::server_context::{
@@ -18,11 +21,13 @@ use crate::command::server::server_context::{
 };
 use crate::configuration::{Configuration, TrustedProxy};
 use crate::event_webhook::dispatcher::EventDispatcher;
-use crate::event_webhook::event::{Event, EventSubject};
 use crate::identity::RequestScheme;
 use crate::registry::test_utils::test_job_store;
-use crate::registry::{Error as RegistryError, Registry, RegistryConfig};
+use crate::registry::{Registry, RegistryConfig};
 use crate::test_fixtures::configuration::{load_config, minimal_config};
+use crate::test_fixtures::mocks::{mount_jwks, static_jwks_response};
+use crate::test_fixtures::oidc::KID;
+use crate::test_fixtures::requests::parts_with_authorization;
 
 pub async fn create_test_server_context() -> ServerContext {
     create_test_server_context_from_config(&minimal_config()).await
@@ -47,22 +52,7 @@ pub async fn create_test_server_context_from_config(config: &Configuration) -> S
         ..RegistryConfig::new(test_job_store(&metadata_store))
     };
     let registry = Registry::new(blob_store, metadata_store, repositories, registry_config);
-    ServerContext::new(config, &cache, registry).unwrap()
-}
-
-pub fn create_test_event() -> Event {
-    let digest: Digest = "sha256:abc1230000000000000000000000000000000000000000000000000000000000"
-        .parse()
-        .expect("test digest should parse");
-    Event::new(
-        EventSubject::ManifestPush {
-            digest: digest.clone(),
-            reference: Reference::Digest(digest),
-        },
-        &Namespace::new("test/repo").expect("test namespace should parse"),
-        "test-repo",
-        None,
-    )
+    ServerContext::new(config, registry).unwrap()
 }
 
 #[tokio::test]
@@ -89,6 +79,45 @@ async fn test_authenticate_request_with_basic_auth() {
     let identity = context.authenticate_request(&parts, None).await.unwrap();
     assert_eq!(identity.username, Some("testuser".to_string()));
     assert_eq!(identity.id, Some("testuser".to_string()));
+}
+
+/// Whoever can write to the shared cache must not be able to plant a signing
+/// key, so each context fetches the JWKS itself. Needs Redis on
+/// `localhost:6379`, where two contexts sharing the cache would see each
+/// other's entries.
+#[tokio::test]
+async fn oidc_keys_are_never_read_from_the_shared_cache() {
+    let issuer = MockServer::start().await;
+    mount_jwks(&issuer, static_jwks_response()).await;
+    let mut config = load_config(&format!(
+        r#"
+        [auth.oidc.ci]
+        issuer = "{0}"
+        jwks_uri = "{0}/.well-known/jwks"
+        allowed_algorithms = ["ES256"]
+    "#,
+        issuer.uri()
+    ));
+    config.cache = CacheConfig::Redis(BackendConfig {
+        url: Secret::new(RedisUrl::try_from("redis://localhost:6379".to_string()).unwrap()),
+        key_prefix: "angos-test:".to_string(),
+    });
+    let cache = config.cache.to_backend().unwrap();
+    cache.store_value("probe", "1", 1).await.unwrap();
+    let token = make_token(&valid_claims(&issuer.uri(), "unused"), KID);
+    let parts = parts_with_authorization(&format!("Bearer {token}"));
+
+    for _ in 0..2 {
+        let context = create_test_server_context_from_config(&config).await;
+        let identity = context.authenticate_request(&parts, None).await.unwrap();
+        assert!(identity.oidc.is_some());
+    }
+
+    assert_eq!(
+        issuer.received_requests().await.unwrap().len(),
+        2,
+        "each context must fetch the JWKS rather than read one another wrote"
+    );
 }
 
 /// Only a peer inside `trusted_proxies` may name the client IP via headers.
@@ -272,16 +301,6 @@ async fn proxy_namespace_refuses_a_name_it_cannot_map() {
     );
 }
 
-#[tokio::test]
-async fn test_dispatch_event_with_no_dispatcher() {
-    let context = create_test_server_context().await;
-
-    let event = create_test_event();
-
-    let result = context.registry.dispatch_events(&[event]).await;
-    assert!(result.is_ok());
-}
-
 /// Only proxies append on the right, some as a new field line, so the rightmost
 /// untrusted entry is the client. A malformed entry breaks the chain rather than
 /// falling back to the client-settable `X-Real-IP`.
@@ -328,78 +347,6 @@ fn resolve_forwarded_ip_takes_the_rightmost_untrusted_entry() {
         Some("192.168.1.100"),
         "a mapped IPv4 reads as its dotted form"
     );
-}
-
-#[tokio::test]
-async fn dispatch_events_first_failure_does_not_abort_batch() {
-    // With max_retries = 0 each event fails in a single attempt, so the mock
-    // records exactly one POST per event.
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(500))
-        .mount(&mock_server)
-        .await;
-
-    let config = load_config(&format!(
-        r#"
-        event_webhooks = ["test_hook"]
-
-        [event_webhook.test_hook]
-        url = "{}/webhook"
-        policy = "required"
-        max_retries = 0
-        events = ["manifest.push"]
-    "#,
-        mock_server.uri()
-    ));
-    let context = create_test_server_context_from_config(&config).await;
-
-    let events = vec![
-        create_test_event(),
-        create_test_event(),
-        create_test_event(),
-    ];
-    let result = context.registry.dispatch_events(&events).await;
-
-    assert!(
-        matches!(result, Err(RegistryError::EventDelivery(_))),
-        "a delivery failure must surface overall"
-    );
-    let requests = mock_server.received_requests().await.unwrap();
-    assert_eq!(
-        requests.len(),
-        3,
-        "all events must be attempted even when an earlier one fails"
-    );
-}
-
-#[tokio::test]
-async fn dispatch_events_all_success_returns_ok() {
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&mock_server)
-        .await;
-
-    let config = load_config(&format!(
-        r#"
-        event_webhooks = ["test_hook"]
-
-        [event_webhook.test_hook]
-        url = "{}/webhook"
-        policy = "required"
-        events = ["manifest.push"]
-    "#,
-        mock_server.uri()
-    ));
-    let context = create_test_server_context_from_config(&config).await;
-
-    let events = vec![create_test_event(), create_test_event()];
-    let result = context.registry.dispatch_events(&events).await;
-
-    assert!(result.is_ok());
-    let requests = mock_server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 2);
 }
 
 /// `global` is appended to the minimal config's `[global]` table, so it must come

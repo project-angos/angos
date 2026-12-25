@@ -15,6 +15,7 @@ use crate::registry::pagination::{LISTING_READ_CONCURRENCY, NAMESPACE_WALK_CONCU
 use crate::scan::ScanConfig;
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GlobalConfig {
     #[serde(default = "default_max_concurrent_requests")]
     pub max_concurrent_requests: NonZeroUsize,
@@ -303,6 +304,14 @@ impl GlobalConfig {
             max_size: self.max_index_size.as_u64(),
             max_entries: self.max_index_entries.get(),
         }
+    }
+
+    /// The replication jobs one downstream may run at once: half the pool,
+    /// rounded up, so a hung downstream leaves the rest to the others.
+    #[must_use]
+    pub fn replication_jobs_per_downstream(&self) -> NonZeroUsize {
+        self.max_concurrent_replication_jobs
+            .div_ceil(NonZeroUsize::MIN.saturating_add(1))
     }
 }
 

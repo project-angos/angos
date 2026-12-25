@@ -13,7 +13,9 @@ use angos_oci::request::{
     GetBlobRequest, GetManifestRequest, GetReferrersRequest, HeadBlobRequest, HeadManifestRequest,
 };
 use angos_oci::response::{ManifestHeadResponse, ManifestResponse};
-use angos_oci::{Descriptor, Digest, Error as OciError, MediaRange, Namespace, Reference};
+use angos_oci::{
+    Descriptor, Digest, Error as OciError, MediaRange, Namespace, Reference, manifest_accept_types,
+};
 use angos_oci_client::{Error as ClientError, FetchedBlob, RegistryClient, RegistryClientConfig};
 
 use crate::configuration::RegexPattern;
@@ -114,7 +116,7 @@ fn build_clients(
                 .max_concurrent_pushes
                 .unwrap_or(DEFAULT_MAX_CONCURRENT_PUSHES),
             prune: config.prune,
-            local_namespace: target_namespace.as_ref().map(|_| name.clone()),
+            local_namespace: name.clone(),
             target_namespace,
         });
     }
@@ -140,6 +142,7 @@ impl Upstream {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// The registry namespace this repository mirrors, as a client spells it in
     /// the `?ns=` proxy parameter (`docker.io`). A pull naming it is served from
@@ -194,7 +197,7 @@ pub struct Repository {
     /// `None` scans nothing.
     pub scan: Option<ImagePolicy>,
     /// Which images have their filesystem indexed as they land; `None`
-    /// indexes on demand only.
+    /// indexes on demand only, and not at all in a pull-through repository.
     pub index: Option<ImagePolicy>,
 }
 
@@ -374,10 +377,11 @@ impl Repository {
         .await
     }
 
+    /// Asks for every manifest type whatever the client accepts, since what
+    /// the upstream answers is cached for every later client.
     #[instrument(skip(self))]
     pub async fn head_manifest(
         &self,
-        accepted_types: &[MediaRange],
         namespace: &Namespace,
         reference: &Reference,
     ) -> Result<ManifestHeadResponse, Error> {
@@ -385,7 +389,7 @@ impl Repository {
             Box::pin(client.head_manifest(HeadManifestRequest {
                 namespace: remote,
                 reference: reference.clone(),
-                accepted_types: accepted_types.to_vec(),
+                accepted_types: manifest_accept_types(),
             }))
         })
         .await
@@ -394,7 +398,6 @@ impl Repository {
     #[instrument(skip(self))]
     pub async fn get_manifest(
         &self,
-        accepted_types: &[MediaRange],
         namespace: &Namespace,
         reference: &Reference,
     ) -> Result<ManifestResponse, Error> {
@@ -402,7 +405,7 @@ impl Repository {
             Box::pin(client.get_manifest(GetManifestRequest {
                 namespace: remote,
                 reference: reference.clone(),
-                accepted_types: accepted_types.to_vec(),
+                accepted_types: manifest_accept_types(),
             }))
         })
         .await
@@ -600,7 +603,7 @@ mod tests {
         .await;
 
         let head = repo
-            .head_manifest(&[], &namespace, &reference)
+            .head_manifest(&namespace, &reference)
             .await
             .expect("a missing Docker-Content-Digest must not fail the freshness probe");
 
@@ -618,7 +621,7 @@ mod tests {
         let (repo, _first, _second) =
             fallback_repository("HEAD", MANIFEST_PATH, ResponseTemplate::new(503)).await;
         let error = repo
-            .head_manifest(&[], &namespace, &reference)
+            .head_manifest(&namespace, &reference)
             .await
             .expect_err("no upstream served the manifest");
         assert!(
@@ -653,7 +656,7 @@ mod tests {
                 .insert_header("Docker-Content-Digest", FALLBACK_DIGEST),
         )
         .await;
-        let result = repo.head_manifest(&[], &namespace, &reference).await;
+        let result = repo.head_manifest(&namespace, &reference).await;
         let head = result.unwrap();
         assert_eq!(head.size, 5678);
         assert_eq!(
@@ -670,7 +673,7 @@ mod tests {
                 .insert_header("Docker-Content-Digest", TEST_DIGEST),
         )
         .await;
-        let result = repo.get_manifest(&[], &namespace, &reference).await;
+        let result = repo.get_manifest(&namespace, &reference).await;
         let body = result.unwrap().body;
         assert_eq!(body, manifest_content);
 
@@ -714,7 +717,7 @@ mod tests {
 
         let (repo, _first, _second) =
             fallback_repository("HEAD", MANIFEST_PATH, ResponseTemplate::new(404)).await;
-        let result = repo.head_manifest(&[], &namespace, &reference).await;
+        let result = repo.head_manifest(&namespace, &reference).await;
         assert!(matches!(result, Err(Error::ManifestUnknown)), "{result:?}");
 
         let digest = Digest::try_from(TEST_DIGEST).unwrap();

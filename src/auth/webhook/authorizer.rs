@@ -78,7 +78,7 @@ impl WebhookAuthorizer {
                         self.name
                     );
                     self.record_outcome("unavailable");
-                    Err(Error::Unauthorized(format!(
+                    Err(Error::ProviderUnavailable(format!(
                         "authorization webhook '{}' returned status {status}",
                         self.name
                     )))
@@ -88,7 +88,7 @@ impl WebhookAuthorizer {
                 // Webhook unreachable: fail closed and surface the transport cause.
                 warn!("Webhook '{}' request failed: {e}", self.name);
                 self.record_outcome("transport_error");
-                Err(Error::Unauthorized(format!(
+                Err(Error::ProviderUnavailable(format!(
                     "authorization webhook '{}' unreachable: {e}",
                     self.name
                 )))

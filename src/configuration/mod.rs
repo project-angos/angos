@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use angos_cache::Config as CacheConfig;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use toml::Spanned;
 use toml::de::{DeTable, Deserializer as TomlDeserializer};
 
@@ -46,6 +46,7 @@ use crate::registry::repository;
 /// Cross-section validation runs in [`Configuration::from_table`], the one
 /// place a file is deserialized, so a loaded `Configuration` is a validated one.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Configuration {
     pub server: ServerConfig,
     #[serde(default)]
@@ -67,6 +68,9 @@ pub struct Configuration {
     pub event_webhook: HashMap<String, EventWebhookConfig>,
     #[serde(default)]
     pub observability: Option<ObservabilityConfig>,
+    /// `angos scanner`'s section, which the registry skips so both can read one file.
+    #[serde(default, rename = "scanner")]
+    _scanner: IgnoredAny,
 }
 
 impl Configuration {
@@ -86,14 +90,18 @@ impl Configuration {
     }
 
     fn validate(self) -> Result<Self, Error> {
-        if let Some(name) = self
-            .event_webhook
-            .iter()
-            .find_map(|(name, hook)| hook.events.is_empty().then_some(name))
-        {
-            return Err(Error::InvalidFormat(format!(
-                "event_webhook.{name} must have at least one event"
-            )));
+        for (name, hook) in &self.event_webhook {
+            if hook.events.is_empty() {
+                return Err(Error::InvalidFormat(format!(
+                    "event_webhook.{name} must have at least one event"
+                )));
+            }
+            // Every delivery carries the token, so whoever read one could sign with it.
+            if hook.signing_secret.is_some() && hook.signing_secret == hook.token {
+                return Err(Error::InvalidFormat(format!(
+                    "event_webhook.{name}.signing_secret must differ from token"
+                )));
+            }
         }
         validate_ui(&self.ui, &self.auth.oidc)?;
         validate_global(&self.global, &self.auth.webhook, &self.event_webhook)?;
