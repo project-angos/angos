@@ -166,6 +166,10 @@ impl<H: StoreHook> ObjectStore for HookedStore<H> {
         self.inner.write_upload(key, body, len).await
     }
 
+    fn min_chunk_size(&self) -> Option<u64> {
+        self.inner.min_chunk_size()
+    }
+
     async fn complete_upload(&self, key: &str) -> Result<(), Error> {
         self.hook.before(StoreOp::CompleteUpload { key }).await?;
         self.inner.complete_upload(key).await

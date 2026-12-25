@@ -41,6 +41,7 @@ fn owes_a_spec_code(error: &registry::Error) -> bool {
         | registry::Error::ManifestBlobUnknown
         | registry::Error::ManifestBodyTooLarge { .. }
         | registry::Error::BlobBodyTooLarge { .. }
+        | registry::Error::ChunkTooSmall { .. }
         | registry::Error::ManifestInvalid(_)
         | registry::Error::ManifestUnknown
         | registry::Error::NameInvalid
@@ -130,8 +131,9 @@ fn server_answers() -> Vec<Answer> {
 
 /// The answers converted from a `registry::Error`.
 fn registry_answers() -> Vec<Answer> {
-    registry_errors()
+    registry_refusals()
         .into_iter()
+        .chain(registry_failures())
         .map(|(error, status, code, message)| {
             assert_eq!(owes_a_spec_code(&error), status / 100 == 4, "{error:?}");
             (error.into(), status, code, message)
@@ -139,11 +141,10 @@ fn registry_answers() -> Vec<Answer> {
         .collect()
 }
 
-/// Each `registry::Error` with the status, code and message it must map to.
-fn registry_errors() -> Vec<(registry::Error, u16, &'static str, Option<&'static str>)> {
+/// Each `registry::Error` [`owes_a_spec_code`] calls client-facing, with the
+/// status, code and message it must map to.
+fn registry_refusals() -> Vec<(registry::Error, u16, &'static str, Option<&'static str>)> {
     vec![
-        // Every `registry::Error` [`owes_a_spec_code`] calls client-facing,
-        // plus some that it does not.
         (registry::Error::BlobUnknown, 404, "BLOB_UNKNOWN", None),
         // end-10 lists `404/400/405` as a blob delete's failures, so a
         // still-referenced blob answers within that set.
@@ -179,6 +180,15 @@ fn registry_errors() -> Vec<(registry::Error, u16, &'static str, Option<&'static
             413,
             "BLOB_UPLOAD_INVALID",
             Some("blob body exceeds supported size limit of 42 bytes"),
+        ),
+        (
+            registry::Error::ChunkTooSmall { min: 42 },
+            400,
+            "BLOB_UPLOAD_INVALID",
+            Some(
+                "chunk follows one shorter than the 42 byte OCI-Chunk-Min-Length: send at least \
+                 that much, or the rest of the blob in the closing PUT",
+            ),
         ),
         (
             registry::Error::ManifestInvalid("bad".into()),
@@ -226,6 +236,12 @@ fn registry_errors() -> Vec<(registry::Error, u16, &'static str, Option<&'static
             "DENIED",
             Some("locked"),
         ),
+    ]
+}
+
+/// Some of those [`owes_a_spec_code`] does not call client-facing, likewise.
+fn registry_failures() -> Vec<(registry::Error, u16, &'static str, Option<&'static str>)> {
+    vec![
         // Transient by construction, so it answers 503 under a code outside the
         // spec's set; the 5XX body carries no message.
         (

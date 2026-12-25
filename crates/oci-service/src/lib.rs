@@ -99,6 +99,7 @@ pub struct UploadSession {
     pub namespace: Namespace,
     pub session_id: UploadSessionId,
     pub received: u64,
+    pub min_chunk_size: Option<u64>,
 }
 
 /// The answer to a mount and to a single-request or completed upload.

@@ -438,6 +438,10 @@ impl ObjectStore for Backend {
             .ok_or_else(|| Error::Backend("upload size overflow".to_string()))
     }
 
+    fn min_chunk_size(&self) -> Option<u64> {
+        Some(self.part_size)
+    }
+
     async fn complete_upload(&self, key: &str) -> Result<(), Error> {
         let (upload_id, mut parts) = self.recover_upload(key).await?;
         let committed_size = parts.iter().map(|p| p.size).sum::<u64>();

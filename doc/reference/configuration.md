@@ -373,7 +373,7 @@ directory.
 | `bucket`                         | string | required  | S3 bucket name                     |
 | `region`                         | string | required  | AWS region                         |
 | `key_prefix`                     | string | -         | Prefix for S3 keys                 |
-| `multipart_part_size`            | string | `"50MiB"` | Minimum multipart part size (5 MiB to 5 GiB) |
+| `multipart_part_size`            | string | `"50MiB"` | Minimum multipart part size (5 MiB to 5 GiB), and the `OCI-Chunk-Min-Length` announced to clients |
 | `multipart_copy_threshold`       | string | `"5GB"`   | Blob size above which S3 upload completion uses multipart copy |
 | `multipart_copy_chunk_size`      | string | `"100MB"` | Server-side part size for multipart copy |
 | `multipart_copy_jobs`            | usize  | `4`       | Max concurrent multipart copy jobs |

@@ -17,6 +17,9 @@ region = "region"
 multipart_copy_threshold = "5GiB"
 multipart_copy_chunk_size = "100MiB"
 multipart_copy_jobs = 10
+# Announced as OCI-Chunk-Min-Length, from which the conformance suite sizes its
+# blobs: 15 MiB each rather than the 150 MiB the default would make.
+multipart_part_size = "5MiB"
 
 [metadata_store.s3]
 # Test credentials for the local S3 (rustfs) instance

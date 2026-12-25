@@ -128,6 +128,13 @@ pub trait ObjectStore: Send + Sync {
         len: Option<u64>,
     ) -> Result<u64, Error>;
 
+    /// The smallest chunk an upload should append before its last, a smaller one
+    /// making the backend rewrite bytes it already holds. `None` when every size
+    /// appends alike.
+    fn min_chunk_size(&self) -> Option<u64> {
+        None
+    }
+
     /// Makes the assembled object readable at `key`, empty when nothing was
     /// written.
     async fn complete_upload(&self, key: &str) -> Result<(), Error>;

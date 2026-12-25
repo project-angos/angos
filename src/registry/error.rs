@@ -35,6 +35,11 @@ pub enum Error {
     ManifestBodyTooLarge { limit: usize },
     #[error("blob body exceeds supported size limit of {limit} bytes")]
     BlobBodyTooLarge { limit: usize },
+    #[error(
+        "chunk follows one shorter than the {min} byte OCI-Chunk-Min-Length: send at least that \
+         much, or the rest of the blob in the closing PUT"
+    )]
+    ChunkTooSmall { min: u64 },
     #[error("manifest invalid: {0}")]
     ManifestInvalid(String),
     #[error("manifest unknown to registry")]
@@ -130,6 +135,10 @@ impl Error {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 ErrorCode::BlobUploadInvalid.as_str(),
             ),
+            Error::ChunkTooSmall { .. } => (
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BlobUploadInvalid.as_str(),
+            ),
             Error::ManifestInvalid(_) => {
                 (StatusCode::BAD_REQUEST, ErrorCode::ManifestInvalid.as_str())
             }
@@ -194,6 +203,7 @@ impl Error {
             Error::BlobReferenced
             | Error::ManifestBodyTooLarge { .. }
             | Error::BlobBodyTooLarge { .. }
+            | Error::ChunkTooSmall { .. }
             | Error::Unindexable(_)
             | Error::Io(_)
             | Error::Serde(_) => Some(self.to_string()),

@@ -76,6 +76,10 @@ Start a new blob upload. Returns `202 Accepted` with a `Location` header pointin
 session, or `201 Created` when the blob is already available or was uploaded by this request
 (see `digest` / `mount` below).
 
+On an S3 blob store every upload-session response carries `OCI-Chunk-Min-Length`, set to
+`multipart_part_size`: the smallest chunk Angos takes in a `PATCH` that is not the upload's last. A
+filesystem store has no minimum and sends no header.
+
 Query parameters:
 - `digest` - Return the existing blob (returns `201 Created`) when the requested namespace already
   owns it. Otherwise, a request declaring a `Content-Length` carries the blob as its body and
@@ -123,6 +127,8 @@ PATCH /v2/{namespace}/blobs/uploads/{uuid}
 ```
 
 Upload a chunk. Use `Content-Range` for the chunk range, spelled `<start>-<end>` as the specification defines it, and `Content-Length` for the exact chunk size. The `bytes=` unit belongs to the `Range` header and is rejected here. A `Content-Range` must resume at the committed offset and, when it names a last byte, must agree with the `Content-Length` sent with it; either mismatch returns `416 Range Not Satisfiable` before a byte is committed. Of two `PATCH` requests racing at one offset, only the first writes; the other returns `416` without writing a byte. A missing `Content-Length` is accepted as a chunked upload streamed to EOF, and a chunked body that does not fill the window it announced returns `416` and cancels the session; an invalid `Content-Length` returns `400 Bad Request`. A body shorter than the `Content-Length` it declared commits what arrived and answers `202` with the bytes actually committed in `Range`, leaving the closing `PUT` to refuse the digest. An upload whose cumulative size exceeds `global.max_blob_size` is rejected with `BLOB_UPLOAD_INVALID` (HTTP 413).
+
+On an S3 blob store, once a `PATCH` was shorter than `OCI-Chunk-Min-Length`, a further non-empty `PATCH` that does not declare at least that length returns `400 Bad Request` with `BLOB_UPLOAD_INVALID`. The session stays open, so the client can still send the rest of the blob in the closing `PUT`, whose body may have any size.
 
 ```
 PUT /v2/{namespace}/blobs/uploads/{uuid}?digest={digest}

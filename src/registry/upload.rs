@@ -166,6 +166,7 @@ impl Registry {
             namespace: namespace.clone(),
             session_id,
             received: 0,
+            min_chunk_size: self.blob_store.min_chunk_size(),
         })
     }
 
@@ -381,6 +382,16 @@ impl Registry {
                 stream,
             )
             .await?;
+        // Only an upload's last chunk may be short, so what follows a short one
+        // must declare a full chunk. An empty one rewrites nothing.
+        if let Some(min) = self.blob_store.min_chunk_size()
+            && session.short_chunk
+            && request
+                .content_length
+                .is_none_or(|length| (1..min).contains(&length))
+        {
+            return refuse_chunk(bounded, Error::ChunkTooSmall { min }).await;
+        }
         // PATCH only needs the running size, the digest being finalized at the
         // PUT. Of concurrent PATCHes at one offset only the first writes; the
         // others answer 416.
@@ -409,6 +420,7 @@ impl Registry {
             namespace: request.namespace,
             session_id: request.session_id,
             received: size,
+            min_chunk_size: self.blob_store.min_chunk_size(),
         })
     }
 
@@ -563,6 +575,7 @@ impl Registry {
             namespace: request.namespace,
             session_id: request.session_id,
             received: summary.size,
+            min_chunk_size: self.blob_store.min_chunk_size(),
         })
     }
 }
@@ -576,9 +589,10 @@ mod tests {
     use async_trait::async_trait;
     use http::StatusCode;
     use http::header::{LOCATION, RANGE};
-    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::join;
 
+    use angos_oci::header::OCI_CHUNK_MIN_LENGTH;
     use angos_oci::http_range::ByteWindow;
     use angos_oci::request::{
         BlobMount, CompleteUploadRequest, DeleteUploadRequest, GetUploadRequest, MountBlobRequest,
@@ -598,6 +612,10 @@ mod tests {
         test_job_store,
     };
     use crate::registry::{Error, Registry, RegistryConfig};
+
+    /// The part size of the S3 test case, hence the smallest chunk it takes
+    /// before an upload's last.
+    const FULL_CHUNK: usize = 5 * 1024 * 1024;
 
     /// Which storage operation the hook turns into a hard error; everything
     /// else delegates to the inner backend untouched.
@@ -978,7 +996,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::new("test-repo").unwrap();
-            let content = b"test patch content";
+            let content = vec![b'p'; FULL_CHUNK];
             let session_id = UploadSessionId::generate();
 
             registry
@@ -987,7 +1005,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let stream = Cursor::new(content);
+            let stream = Cursor::new(content.clone());
             let response = registry
                 .handle_patch_upload(
                     PatchUploadRequest {
@@ -1040,6 +1058,87 @@ mod tests {
                 summary.size,
                 (content.len() + additional_content.len()) as u64
             );
+        })
+        .await;
+    }
+
+    /// Where the store has a minimum chunk, each short `PATCH` rewrites the
+    /// remainder of the ones before it, so a second in a row is refused whether
+    /// it declares its length or not. The closing `PUT` still takes the rest.
+    #[tokio::test]
+    async fn a_short_chunk_after_a_short_one_is_refused_where_the_store_has_a_minimum() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+            let has_minimum = test_case.name() == "s3";
+
+            let response = registry
+                .handle_start_upload(
+                    None,
+                    StartUploadRequest {
+                        namespace: namespace.clone(),
+                        digest_algorithm: None,
+                        target: None,
+                    },
+                    Cursor::new(Vec::new()),
+                )
+                .await
+                .unwrap()
+                .into_response()
+                .unwrap();
+            let announced = response.headers().get(OCI_CHUNK_MIN_LENGTH);
+            assert_eq!(
+                announced.map(|value| value.to_str().unwrap().to_string()),
+                has_minimum.then(|| FULL_CHUNK.to_string())
+            );
+            let session_id = &response_session_id(&response);
+            let patch = |content_length, body: &'static [u8]| {
+                registry.handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range: None,
+                        content_length,
+                    },
+                    Cursor::new(body),
+                )
+            };
+
+            // An empty chunk is not a short one.
+            patch(Some(0), b"").await.unwrap();
+            let mut content = b"short".to_vec();
+            patch(Some(5), b"short").await.unwrap();
+            patch(Some(0), b"").await.unwrap();
+            for content_length in [Some(5), None] {
+                let result = patch(content_length, b"again").await;
+                if has_minimum {
+                    assert!(
+                        matches!(result, Err(Error::ChunkTooSmall { .. })),
+                        "{content_length:?}: {result:?}"
+                    );
+                } else {
+                    result.unwrap();
+                    content.extend_from_slice(b"again");
+                }
+            }
+
+            content.extend_from_slice(b"last");
+            let digest = Digest::sha256_of_bytes(&content);
+            registry
+                .handle_complete_upload(
+                    None,
+                    CompleteUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        digest: digest.clone(),
+                        content_range: None,
+                        content_length: Some(4),
+                    },
+                    Cursor::new(b"last"),
+                )
+                .await
+                .expect("the closing PUT may carry a last chunk of any size");
+            assert_eq!(registry.blob_store.read(&digest).await.unwrap(), content);
         })
         .await;
     }
@@ -1343,8 +1442,10 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::new("test-repo").unwrap();
-            let full_content = b"sha512 upload driven through PATCH then PUT";
-            let (first_chunk, second_chunk) = full_content.split_at(20);
+            let full_content = &vec![b'h'; FULL_CHUNK + 43];
+            // Its length undeclared, S3 stages what the first chunk holds past
+            // a part, which must not pass for a short chunk.
+            let (first_chunk, second_chunk) = full_content.split_at(FULL_CHUNK + 20);
             let session_id = UploadSessionId::generate();
 
             registry
@@ -1359,7 +1460,7 @@ mod tests {
                         namespace: namespace.clone(),
                         session_id: session_id.clone(),
                         content_range: None,
-                        content_length: Some(first_chunk.len() as u64),
+                        content_length: None,
                     },
                     Cursor::new(first_chunk.to_vec()),
                 )
@@ -1401,9 +1502,16 @@ mod tests {
 
             assert_eq!(response_digest(&response), expected_digest);
             assert_eq!(expected_digest.algorithm(), Algorithm::Sha512);
-            assert_eq!(
-                registry.blob_store.read(&expected_digest).await.unwrap(),
-                full_content
+            let (mut reader, _) = registry
+                .blob_store
+                .reader(&expected_digest, None)
+                .await
+                .unwrap();
+            let mut stored = Vec::new();
+            reader.read_to_end(&mut stored).await.unwrap();
+            assert!(
+                stored == *full_content,
+                "the blob must hold the chunks in order"
             );
         })
         .await;

@@ -1173,3 +1173,21 @@ earlier behaviour, indexing an image only when someone opens it:
 [repository."hub".index]
 default = "skip"
 ```
+
+### Small Upload Chunks Are Refused on S3 (Breaking Change)
+
+An S3 blob store announces `multipart_part_size` as `OCI-Chunk-Min-Length`, and
+answers `400 BLOB_UPLOAD_INVALID` to a `PATCH` shorter than that when the one
+before it was short too. Each such chunk made Angos download and upload again
+the bytes S3 held for the upload. See
+[Minimum Chunk Size](../explanation/storage-backends.md#minimum-chunk-size).
+
+**Who is affected:** clients that ignore the header and push a blob in several
+chunks smaller than `multipart_part_size`, 50 MiB by default. `docker push` and
+other clients that send a blob in one request are not, nor are filesystem blob
+stores.
+
+#### Migration
+
+Raise the client's chunk size to `multipart_part_size`, or lower
+`multipart_part_size` to the client's chunk size, 5 MiB at the least.

@@ -227,7 +227,7 @@ sequenceDiagram
     Client->>Registry: PATCH (chunk 1, < 5 MiB)
     Registry->>S3: PutObject (stage remainder)
 
-    Client->>Registry: PATCH (chunk 2, combined ≥ 5 MiB)
+    Client->>Registry: PATCH (chunk 2, ≥ multipart_part_size)
     Registry->>S3: InitiateMultipartUpload
     S3-->>Registry: Upload ID
     Registry->>S3: UploadPart (streaming)
@@ -250,6 +250,12 @@ multipart_uniform_parts = false  # Default
 A `PATCH` that carries a `Content-Length` header streams toward S3 with that known length, frame-by-frame without buffering the whole chunk: the append becomes one `UploadPart`, split into equal parts only where it would breach S3's 5 GiB per-part ceiling. A chunked `PATCH` with no `Content-Length` (sent by `docker push`) is drained to EOF, flushing an `UploadPart` each time `multipart_part_size` bytes accumulate, so it holds one part at a time. In both cases the multipart upload is opened **lazily**: bytes below the 5 MiB S3 minimum are parked at a per-session staging key and streamed back ahead of the next `PATCH`, so a multipart session is created only once there are enough bytes to flush a part of at least 5 MiB. An upload whose total never reaches 5 MiB skips multipart entirely: `complete` copies the staged object to the upload key server-side, then checks the copy's size and copies again on a mismatch, as some providers report success for a copy that landed an empty object.
 
 **Memory usage:** on the known-length path full parts stream frame-by-frame, so memory is essentially constant regardless of blob size. A chunked `PATCH` holds one `multipart_part_size` part while it fills, and the sub-part remainder of either path stays in memory until Angos stages it; the remainder the previous `PATCH` staged in S3 streams back in rather than being loaded. Each replica holds at most 8 of these part buffers across all uploads, so upload memory stays under 8 × `multipart_part_size` (400 MiB at the 50 MiB default). A request that needs a buffer while all 8 are in use waits for one. The closing `PUT` needs none: it streams the staged remainder into the last part, or copies it.
+
+### Minimum Chunk Size
+
+Each `PATCH` shorter than a part makes Angos read back the remainder staged in S3 and write it again with the new bytes, so in either mode the cost of many small chunks would grow with the square of their number. Angos announces `multipart_part_size` as `OCI-Chunk-Min-Length` on upload-session responses, and refuses a short `PATCH` that follows another short one with `400 Bad Request`: only an upload's last chunk may be short. The closing `PUT` may carry a last chunk of any size.
+
+`docker push` and other clients that send a blob in a single `PATCH` or `PUT` never meet the limit, nor do clients that honour the header. For a client that sends smaller chunks of a fixed size, such as Harbor's copy-by-chunk replication (10 MiB by default), raise the client's chunk size or lower `multipart_part_size` to it.
 
 ### Uniform Upload Mode
 
@@ -332,7 +338,7 @@ copy limits without proxying blob bytes through Angos.
 - **VPC Endpoint**: Reduce costs and latency by avoiding internet gateway
 
 **Multipart Upload:**
-- **Part size** (`multipart_part_size`, default 50 MiB): Larger parts reduce S3 requests but raise the upload memory bound of 8 × `multipart_part_size` per replica. Uniform mode streams full parts and only buffers the trailing staged chunk.
+- **Part size** (`multipart_part_size`, default 50 MiB): Larger parts reduce S3 requests but raise the upload memory bound of 8 × `multipart_part_size` per replica and the [smallest chunk](#minimum-chunk-size) clients may send. Uniform mode streams full parts and only buffers the trailing staged chunk.
 - **Uniform parts** (`multipart_uniform_parts`, default false): Set to `true` only if your S3 provider strictly requires uniform non-final part sizes.
 
 **Timeout Configuration:**

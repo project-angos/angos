@@ -176,6 +176,7 @@ impl UploadSession {
                 &self.session_id,
                 self.received,
                 None,
+                self.min_chunk_size,
             )?,
             ResponseBody::Empty,
         )?)
@@ -189,6 +190,7 @@ impl UploadSession {
                 &self.session_id,
                 self.received,
                 None,
+                self.min_chunk_size,
             )?,
             ResponseBody::Empty,
         )?)

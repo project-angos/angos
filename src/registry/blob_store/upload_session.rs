@@ -44,6 +44,10 @@ pub struct SessionFile {
     /// Base64 of the hasher checkpoint at `committed_offset`, so a crash does
     /// not force re-reading those bytes.
     pub hash_state: String,
+    /// Whether the last chunk was below [`BlobStore::min_chunk_size`], which
+    /// only an upload's last may be.
+    #[serde(default)]
+    pub short_chunk: bool,
 }
 
 impl SessionFile {
@@ -196,9 +200,16 @@ impl BlobStore {
             last_activity: Utc::now(),
             committed_offset: 0,
             hash_state: BASE64_STANDARD.encode(hasher.checkpoint()?),
+            short_chunk: false,
         };
         self.write_session(namespace, session_id, &record).await?;
         Ok(record)
+    }
+
+    /// The smallest chunk a session takes before its last, if the store has one.
+    #[must_use]
+    pub fn min_chunk_size(&self) -> Option<u64> {
+        self.object.min_chunk_size()
     }
 
     /// Append the final chunk to the session `record` holds and return its
@@ -340,6 +351,7 @@ impl BlobStore {
             record.hash_state = BASE64_STANDARD.encode(hasher.checkpoint()?);
             record.committed_offset = hashed_total;
             record.last_activity = Utc::now();
+            record.short_chunk = self.min_chunk_size().is_some_and(|min| written < min);
             self.write_session(namespace, session_id, &record).await?;
 
             Ok((hasher, hashed_total))
