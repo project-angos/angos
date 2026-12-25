@@ -450,11 +450,10 @@ mod tests {
             if pushed {
                 assert!(
                     actions.len() == 1 && is_push(&actions[0], "v1", &manifest),
-                    "{mode:?}: {} action(s)",
-                    actions.len()
+                    "{mode:?}: {actions:?}"
                 );
             } else {
-                assert!(actions.is_empty(), "{mode:?}: {} action(s)", actions.len());
+                assert!(actions.is_empty(), "{mode:?}: {actions:?}");
             }
         }
     }
@@ -479,8 +478,7 @@ mod tests {
         .await;
         assert!(
             actions.len() == 1 && is_push(&actions[0], "diverged", &diverged),
-            "{} action(s)",
-            actions.len()
+            "{actions:?}"
         );
     }
 
@@ -500,8 +498,7 @@ mod tests {
         let actions = actions(&checker, &content).await;
         assert!(
             actions.len() == 1 && is_push(&actions[0], "v1", &manifest),
-            "{} action(s)",
-            actions.len()
+            "{actions:?}"
         );
         assert!(matches!(
             &actions[0],
@@ -580,7 +577,7 @@ mod tests {
             &namespace(),
         )
         .await;
-        assert!(actions.is_empty(), "{} action(s)", actions.len());
+        assert!(actions.is_empty(), "{actions:?}");
         assert_eq!(
             skipped() - skipped_before,
             1,
@@ -683,7 +680,7 @@ mod tests {
             .await;
 
         let actions = actions(&checker(&stack.metadata_store, &server, true), &namespace()).await;
-        assert_eq!(actions.len(), 1);
+        assert_eq!(actions.len(), 1, "{actions:?}");
         assert!(matches!(
             &actions[0],
             Action::Job(JobAction::EnqueueReplicationDelete { downstream, namespace, tag })
@@ -712,7 +709,7 @@ mod tests {
             .await;
 
         let actions = sink.into_inner().unwrap();
-        assert_eq!(actions.len(), 1);
+        assert_eq!(actions.len(), 1, "{actions:?}");
         assert!(matches!(
             &actions[0],
             Action::Job(JobAction::EnqueueReplicationDelete { tag, .. }) if tag == "stray"
@@ -736,7 +733,7 @@ mod tests {
             &namespace(),
         )
         .await;
-        assert!(actions.is_empty(), "{} action(s)", actions.len());
+        assert!(actions.is_empty(), "{actions:?}");
         drop(server);
     }
 
@@ -778,8 +775,7 @@ mod tests {
         let actions = actions(&checker(&metadata_store, &server, true), &namespace()).await;
         assert!(
             actions.is_empty(),
-            "skipped for push and protected from prune: {} action(s)",
-            actions.len()
+            "skipped for push and protected from prune: {actions:?}"
         );
         drop(server);
     }

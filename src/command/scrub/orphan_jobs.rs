@@ -522,8 +522,7 @@ mod tests {
         let actions = captured(job_store.clone(), Queue::Replication).await;
         assert!(
             actions.is_empty(),
-            "a payload scrub cannot attribute must be skipped, got {} action(s)",
-            actions.len()
+            "a payload scrub cannot attribute must be skipped, got {actions:?}"
         );
         assert_eq!(
             job_store
