@@ -23,6 +23,20 @@ const MAX_FROM_LESS_MOUNT_CANDIDATES: usize = 32;
 /// [`manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES`](crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES).
 pub const DEFAULT_MAX_BLOB_SIZE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
+/// Bytes of a refused chunk read before it is answered.
+const MAX_DRAINED_BODY: u64 = 64 * 1024 * 1024;
+
+/// Answers `error` to a chunk once its body is read, up to
+/// [`MAX_DRAINED_BODY`]: closing over an unread body resets the connection,
+/// which can cost the client the answer.
+async fn refuse_chunk<S, T>(stream: S, error: Error) -> Result<T, Error>
+where
+    S: AsyncRead + Unpin,
+{
+    let _ = copy(&mut stream.take(MAX_DRAINED_BODY), &mut sink()).await;
+    Err(error)
+}
+
 impl Registry {
     async fn complete_existing_upload<S>(
         &self,
@@ -278,7 +292,7 @@ impl Registry {
             && (range.start != committed
                 || content_length.is_some_and(|length| !range.covers(length)))
         {
-            return Err(Error::RangeNotSatisfiable);
+            return refuse_chunk(stream, Error::RangeNotSatisfiable).await;
         }
         let limit = self.config.max_blob_size_bytes;
         let remaining = match content_length {
@@ -1026,6 +1040,77 @@ mod tests {
                 summary.size,
                 (content.len() + additional_content.len()) as u64
             );
+        })
+        .await;
+    }
+
+    /// Left unread, the body of a refused chunk resets the connection and can
+    /// take the answer with it.
+    #[tokio::test]
+    async fn a_refused_chunk_is_read_before_it_is_answered() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+            let session_id = &UploadSessionId::generate();
+            let content = b"sent past the committed offset";
+            let content_length = Some(content.len() as u64);
+            let content_range = Some(ByteWindow {
+                start: 7,
+                end: None,
+            });
+            registry
+                .blob_store
+                .create_upload(namespace, session_id, None)
+                .await
+                .unwrap();
+
+            let (body, mut writer) = duplex(1);
+            let (refused, sent) = join!(
+                registry.handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range,
+                        content_length,
+                    },
+                    body,
+                ),
+                async {
+                    let sent = writer.write_all(content).await;
+                    drop(writer);
+                    sent
+                }
+            );
+            assert!(
+                matches!(refused, Err(Error::RangeNotSatisfiable)),
+                "{refused:?}"
+            );
+            sent.expect("a refused PATCH must have its body read");
+
+            let (body, mut writer) = duplex(1);
+            let (refused, sent) = join!(
+                registry.handle_complete_upload(
+                    None,
+                    CompleteUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        digest: Digest::sha256_of_bytes(content),
+                        content_range,
+                        content_length,
+                    },
+                    body,
+                ),
+                async {
+                    let sent = writer.write_all(content).await;
+                    drop(writer);
+                    sent
+                }
+            );
+            assert!(
+                matches!(refused, Err(Error::RangeNotSatisfiable)),
+                "{refused:?}"
+            );
+            sent.expect("a refused PUT must have its body read");
         })
         .await;
     }

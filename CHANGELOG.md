@@ -80,6 +80,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A replica whose clock runs ahead no longer deletes a gc run marker that still protects pushes on other replicas; scrub and prune reap a leftover marker only once it is `gc_grace_secs` past its expiry.
 - `angos scrub` applies `--concurrency` to its filesystem listing reclaim instead of handling one namespace and one listing at a time.
 - The scanner service stops on `SIGTERM` and kills the scans in flight instead of leaving their scanner processes behind; the registry retries their jobs.
+- A chunk refused for its range has its body read, up to 64 MiB, before the `416`, so the client sees the answer instead of a connection reset.
 
 ### Security
 
