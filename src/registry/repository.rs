@@ -116,7 +116,7 @@ fn build_clients(
                 .max_concurrent_pushes
                 .unwrap_or(DEFAULT_MAX_CONCURRENT_PUSHES),
             prune: config.prune,
-            local_namespace: target_namespace.as_ref().map(|_| name.clone()),
+            local_namespace: name.clone(),
             target_namespace,
         });
     }

@@ -117,6 +117,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A request whose authorization webhook is down answers `503 PROVIDER_UNAVAILABLE` instead of a `401` that carried the webhook's URL and a sign-in challenge, and a cross-repository mount answers the same instead of falling back to an upload.
 - The web UI links a vulnerability finding to its help page only when the report gives an `http` or `https` address.
 - The scanner service closes a connection whose request head takes longer than 30 seconds, so a client without the token can no longer hold one open forever.
+- Replication offers a downstream as a blob mount source only a namespace of the pushing repository that the downstream replicates, so a bare-host downstream no longer learns the names of other repositories' namespaces.
 
 ## 1.14.0
 

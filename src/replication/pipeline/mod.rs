@@ -331,13 +331,15 @@ async fn push_one_blob(ctx: &PushContext<'_>, digest: &Digest) -> Result<(), Err
             digest: digest.clone(),
             accepted_types: Vec::new(),
         }),
-        // The mount `from` hint is the smallest sibling namespace referencing
-        // the blob, mapped to its downstream location; a sibling outside this
-        // repository or a read error leaves a full upload.
+        // The mount `from` hint is a namespace of the same repository that this
+        // downstream replicates, so no other name reaches it; without one, or
+        // on a read error, the blob uploads in full.
         async {
             let sibling = ctx
                 .metadata_store
-                .smallest_referencing_namespace(digest, ctx.namespace)
+                .referencing_namespace_in(digest, &ctx.downstream.local_namespace, |sibling| {
+                    sibling != ctx.namespace && ctx.downstream.matches_namespace(sibling)
+                })
                 .await
                 .ok()
                 .flatten()?;

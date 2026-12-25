@@ -46,11 +46,10 @@ pub struct ReplicationDownstream {
     /// When `true`, scrub reconciliation deletes tags present on this downstream
     /// but absent locally. Only safe for a one-way mirror, not an active-active peer.
     pub prune: bool,
-    /// Local repository namespace to strip before mapping to the downstream.
-    /// `None` for a bare-host downstream (verbatim mirror).
-    pub local_namespace: Option<Namespace>,
-    /// Target namespace to prepend after stripping. `None` for a bare-host
-    /// downstream (verbatim mirror). Applied via [`Namespace::remote`].
+    /// Name of the repository replicating to this downstream.
+    pub local_namespace: Namespace,
+    /// Namespace that replaces `local_namespace` on the downstream. `None` for
+    /// a bare-host downstream (verbatim mirror).
     pub target_namespace: Option<Namespace>,
 }
 
@@ -74,10 +73,11 @@ impl ReplicationDownstream {
 
     /// The strip always succeeds for a routed namespace, so `Err` is effectively unreachable.
     pub fn remote(&self, namespace: &Namespace) -> Result<Namespace, Error> {
-        namespace.remote(
-            self.local_namespace.as_ref(),
-            self.target_namespace.as_ref(),
-        )
+        let local_namespace = self
+            .target_namespace
+            .as_ref()
+            .map(|_| &self.local_namespace);
+        namespace.remote(local_namespace, self.target_namespace.as_ref())
     }
 }
 

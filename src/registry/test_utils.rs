@@ -384,8 +384,8 @@ pub async fn put_blob_direct(blob_store: &BlobStore, content: &[u8]) -> Digest {
     digest
 }
 
-/// A downstream with the defaults: event+reconcile mode, a match-all filter,
-/// no prune and a verbatim namespace mapping.
+/// A downstream of the `nginx` repository with the defaults: event+reconcile
+/// mode, a match-all filter, no prune and a verbatim namespace mapping.
 pub fn test_downstream(
     name: String,
     registry_client: Arc<RegistryClient>,
@@ -397,7 +397,7 @@ pub fn test_downstream(
         namespace_filter: Vec::new(),
         max_concurrent_pushes: NonZeroUsize::new(4).unwrap(),
         prune: false,
-        local_namespace: None,
+        local_namespace: Namespace::new("nginx").unwrap(),
         target_namespace: None,
     }
 }

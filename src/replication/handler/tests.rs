@@ -291,7 +291,6 @@ async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
     // REPO stays `nginx` so the resolver routes `nginx/app` to this repo; the
     // downstream carries the strip+prepend mapping.
     let downstream = ReplicationDownstream {
-        local_namespace: Some(Namespace::new("nginx").unwrap()),
         target_namespace: Some(Namespace::new("mirror").unwrap()),
         ..test_downstream(
             DOWNSTREAM.to_string(),

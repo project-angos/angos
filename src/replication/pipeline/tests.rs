@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -23,7 +24,7 @@ use crate::registry::test_utils::{
 };
 use crate::replication::pipeline::{
     MAX_INDEX_DEPTH, PushContext, PushOutcome, delete_manifest, push_blobs, push_manifest,
-    upload_into_session,
+    push_one_blob, upload_into_session,
 };
 use crate::replication::{Error, ReplicationDownstream};
 use crate::test_fixtures::mocks::mount_blob_upload_accepted;
@@ -618,7 +619,7 @@ async fn a_manifest_named_many_times_is_pushed_once() {
 #[tokio::test]
 async fn push_blob_mounts_cross_repo_when_sibling_namespace_holds_it() {
     // A sibling namespace already referencing the blobs becomes the mount `from`.
-    const SIBLING: &str = "other/repo";
+    const SIBLING: &str = "nginx/base";
 
     metrics_provider::initialize_metrics();
     let mock_server = MockServer::start().await;
@@ -696,9 +697,100 @@ async fn push_blob_mounts_cross_repo_when_sibling_namespace_holds_it() {
     drop(mock_server);
 }
 
+/// The mount hint is the first replicated namespace of the pushing repository
+/// holding the blob, past the foreign ones sorting before it; without one the
+/// blob uploads in full, and no foreign name is on the wire either way.
+#[tokio::test]
+async fn push_blob_offers_only_a_replicated_namespace_of_its_repository() {
+    const FOREIGN: [&str; 3] = ["alpha/secret", "nginx-secret/app", "zebra"];
+
+    for (sibling, target, filter, offered) in [
+        (None, None, None, None),
+        (None, Some("mirror"), None, None),
+        (Some("nginx/base"), None, None, Some("nginx/base")),
+        (Some("nginx"), None, None, Some("nginx")),
+        (
+            Some("nginx/base"),
+            Some("mirror"),
+            None,
+            Some("mirror/base"),
+        ),
+        (Some("nginx/base"), None, Some("app$"), None),
+        (
+            Some("nginx/base"),
+            None,
+            Some("^nginx/"),
+            Some("nginx/base"),
+        ),
+    ] {
+        let mock_server = MockServer::start().await;
+        let FsTestStack {
+            dir: _dir,
+            metadata_store,
+            blob_store,
+        } = fs_test_stack();
+        let namespace = Namespace::new("nginx/app").unwrap();
+        let blob = put_blob_direct(&blob_store, b"shared layer").await;
+        for holder in FOREIGN.into_iter().chain(sibling).chain(["nginx/app"]) {
+            metadata_store
+                .grant(&Namespace::new(holder).unwrap(), &blob)
+                .await
+                .unwrap();
+        }
+
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let mounted = request.url.query_pairs().any(|(key, _)| key == "from");
+                ResponseTemplate::new(if mounted { 201 } else { 202 })
+                    .insert_header("Location", "/session")
+            })
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/session"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(u64::from(offered.is_none()))
+            .mount(&mock_server)
+            .await;
+
+        let downstream = ReplicationDownstream {
+            target_namespace: target.map(|target| Namespace::new(target).unwrap()),
+            namespace_filter: filter
+                .map(|filter| Regex::new(filter).unwrap())
+                .into_iter()
+                .collect(),
+            ..test_downstream("test".to_string(), downstream_client(&mock_server.uri()))
+        };
+        let downstream_namespace = downstream.remote(&namespace).unwrap();
+        let ctx = PushContext {
+            downstream_namespace: &downstream_namespace,
+            ..push_context(&downstream, &blob_store, &metadata_store, &namespace)
+        };
+        push_one_blob(&ctx, &blob).await.unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let hints: Vec<String> = requests
+            .iter()
+            .flat_map(|request| request.url.query_pairs())
+            .filter(|(key, _)| key == "from")
+            .map(|(_, from)| from.into_owned())
+            .collect();
+        assert_eq!(
+            hints,
+            Vec::from_iter(offered),
+            "sibling {sibling:?}, target {target:?}, filter {filter:?}"
+        );
+        drop(mock_server);
+    }
+}
+
 #[tokio::test]
 async fn push_blob_falls_back_to_upload_when_mount_is_rejected() {
-    const SIBLING: &str = "other/repo";
+    const SIBLING: &str = "nginx/base";
 
     metrics_provider::initialize_metrics();
     let mock_server = MockServer::start().await;

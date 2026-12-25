@@ -317,7 +317,6 @@ mod tests {
             ..test_downstream(DOWNSTREAM.to_string(), downstream_client(uri))
         };
         if prefixed {
-            downstream.local_namespace = Some(Namespace::new("nginx").unwrap());
             downstream.target_namespace = Some(Namespace::new("mirror").unwrap());
         }
         let repositories: HashMap<String, Repository> = HashMap::from([(
