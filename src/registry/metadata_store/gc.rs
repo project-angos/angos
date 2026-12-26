@@ -752,6 +752,42 @@ mod tests {
         );
     }
 
+    /// The run deletes the manifest's own bytes along with the keys, so a push
+    /// that waits it out must store them after the wait.
+    #[tokio::test]
+    async fn a_push_that_waits_out_a_run_keeps_its_manifest() {
+        let case = FSRegistryTestCase::new();
+        let store = case.metadata_store();
+        let blobs = case.blob_store();
+        let namespace = Namespace::try_new("gc-repush-body").unwrap();
+        let content = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+        let digest = Digest::sha256_of_bytes(content);
+        let (tag, media_type) = (Tag::try_new("v1").unwrap(), MediaType::oci_index());
+        let reference = Reference::Tag(tag);
+
+        let claim = store.gc_claim(&digest, &digest).await.unwrap();
+        let (pushed, ()) = join!(
+            put_manifest_direct(
+                case.registry(),
+                &namespace,
+                &reference,
+                Some(&media_type),
+                content,
+            ),
+            async {
+                while store.read_blob_index(&digest).await.is_err() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                let _ = blobs.delete_blob(&digest).await;
+                store.delete_blob_references(&digest).await.unwrap();
+                store.gc_release(claim).await.unwrap();
+            }
+        );
+
+        pushed.expect("a push must outlast a finished run's marker");
+        assert!(blobs.read(&digest).await.is_ok(), "the tag names no bytes");
+    }
+
     /// The marker's TTL is clamped, so a grace period no chrono duration can hold
     /// still publishes a run instead of panicking in the expiry arithmetic.
     #[tokio::test]
