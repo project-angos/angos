@@ -11,6 +11,10 @@
 //!   `GATE_ANGOS_DOCKER_IMAGE` `GATE_CONFIG`  as a container (CI)
 //!   `STATE_DIR`                   logs and snapshots for failure forensics
 //!   `REGISTRY_URL`                default `http://127.0.0.1:8000`
+//!   `GATE_LAYOUT=former|in-place` how the store under test keeps its blobs,
+//!                                 default `former`. In place, the running
+//!                                 server takes part, and its requests have to
+//!                                 be short for the gates to see it act
 //!
 //! The rollback gate starts its own servers, on stores of its own below
 //! `GATE_DATA_ROOT` or in `GATE_BUCKET`, and needs `GATE_ANGOS_BIN`, `STATE_DIR` and
@@ -19,6 +23,7 @@
 mod angos;
 mod error;
 mod gates;
+mod in_place;
 mod pushed;
 mod registry;
 mod rollback;
@@ -35,7 +40,7 @@ use argh::FromArgs;
 
 use crate::angos::AngosRunner;
 use crate::error::GateResult;
-use crate::gates::{DEFAULT_POPULATE_IMAGES, GateContext};
+use crate::gates::{BlobLayout, DEFAULT_POPULATE_IMAGES, GateContext};
 use crate::registry::RegistryClient;
 use crate::store::GateStore;
 
@@ -116,6 +121,7 @@ fn context() -> GateResult<GateContext> {
         registry: RegistryClient::from_env(),
         runner: AngosRunner::from_env()?,
         state_dir: state_dir()?,
+        layout: BlobLayout::from_env()?,
     })
 }
 

@@ -158,7 +158,7 @@ jobs:
           retention-days: 1
 
   conformance:
-    name: Conformance & E2E (${{ matrix.variant }}, ${{ matrix.part }})
+    name: Conformance & E2E (${{ matrix.variant }}, ${{ matrix.part }}${{ matrix.layout == 'in-place' && ', blobs in place' || '' }})
     runs-on: ubuntu-latest
     needs: [build-conformance, build-conformance-image]
     strategy:
@@ -169,6 +169,8 @@ jobs:
         # concurrent scrub. gates: the scrub gates on a fresh store, then the
         # e2e scenarios. Each part runs in its own job.
         part: [load, gates]
+        # How the store keeps its blobs: as before 1.15, or in_place_blobs.
+        layout: [former, in-place]
         include:
           - variant: fs-inherit
             description: filesystem backend, metadata store inherited (single store)
@@ -232,6 +234,15 @@ jobs:
             done
           fi
 
+      - name: Keep the blobs in place
+        if: matrix.layout == 'in-place'
+        run: |
+          config="conformance/${{ matrix.config }}"
+          # The fs configs have no [global] table of their own.
+          grep -q '^\[global\]$' "$config" || sed -i 's/^\[global\.access_policy\]$/[global]\n\n&/' "$config"
+          sed -i '/^\[global\]$/a in_place_blobs = true' "$config"
+          grep -A1 '^\[global\]$' "$config" | grep -qx 'in_place_blobs = true'
+
       - name: Generate e2e configs (${{ matrix.description }})
         run: |
           # Derive a backend-only fragment from the matrix config by dropping its
@@ -291,6 +302,18 @@ jobs:
           echo "===== backend fragment ====="
           cat /tmp/backend.toml
 
+      - name: Shorten the requests of the gated server
+        if: matrix.part == 'gates' && matrix.layout == 'in-place'
+        run: |
+          # The collector acts on nothing younger than two of the longest
+          # requests, which are an hour each by default, and the gates wait for
+          # it. The e2e configs above keep the defaults.
+          sed -i -e '/^\[server\]$/a query_timeout = 20\nquery_timeout_grace_period = 5' \
+              -e '/^\[\(blob\|metadata\)_store\.s3\]$/a operation_timeout_secs = 25' \
+              -e '/^\[blob_store\.s3\]$/a presign_ttl_secs = 25' \
+              "conformance/${{ matrix.config }}"
+          cat "conformance/${{ matrix.config }}"
+
       - name: Start angos backend (${{ matrix.description }})
         run: |
           # On an fs store, the host-side scrub-gates binary reads what this
@@ -323,7 +346,7 @@ jobs:
         if: always() && matrix.part == 'load'
         uses: actions/upload-artifact@v7
         with:
-          name: conformance-results-${{ matrix.variant }}
+          name: conformance-results-${{ matrix.variant }}-${{ matrix.layout }}
           path: results/
           if-no-files-found: warn
           retention-days: 7
@@ -366,6 +389,7 @@ jobs:
             { cat "conformance/${{ matrix.config }}"; printf '\n[global]\ngc_grace_secs = 0\n'; } > conformance/gates-config.toml
           fi
 
+          export GATE_LAYOUT=${{ matrix.layout }}
           export GATE_ANGOS_DOCKER_IMAGE=${CONFORMANCE_IMAGE_NAME}
           export GATE_CONFIG="$PWD/conformance/gates-config.toml"
           if [[ "${{ matrix.s3 }}" == "true" ]]; then
@@ -394,7 +418,7 @@ jobs:
         if: failure() && matrix.part == 'gates'
         uses: actions/upload-artifact@v7
         with:
-          name: scrub-gate-state-${{ matrix.variant }}
+          name: scrub-gate-state-${{ matrix.variant }}-${{ matrix.layout }}
           path: ${{ runner.temp }}/gate-state-${{ matrix.variant }}
           retention-days: 7
 

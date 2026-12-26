@@ -9,6 +9,7 @@ use angos_storage::fs::Backend as FsBackend;
 use angos_storage::s3::Backend as S3Store;
 use angos_storage::{Error as StorageError, ObjectStore, paginated};
 use bytes::Bytes;
+use chrono::{TimeDelta, Utc};
 use futures_util::TryStreamExt;
 use futures_util::stream;
 use sha2::{Digest, Sha256};
@@ -86,6 +87,22 @@ impl GateStore {
         })
         .try_collect()
         .await
+    }
+
+    /// Uploads the server has not ended, and jobs of its collector that are due
+    /// within the hour or running.
+    pub async fn collector_backlog(&self) -> GateResult<Vec<String>> {
+        // A job's name starts with the millisecond it is due at.
+        let soon = format!(
+            "{:016x}",
+            (Utc::now() + TimeDelta::hours(1)).timestamp_millis()
+        );
+        let mut backlog = self.keys_under("_jobs/pending/gc").await?;
+        backlog.retain(|job| *job < soon);
+        for root in ["_jobs/claims", "v2/up"] {
+            backlog.extend(self.keys_under(root).await?);
+        }
+        Ok(backlog)
     }
 
     /// Open a real in-flight multipart upload at `key` with one committed
