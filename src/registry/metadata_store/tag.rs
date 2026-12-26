@@ -48,6 +48,11 @@ pub fn beats(entry: &TagEntry, winner: &TagEntry) -> bool {
             || (entry.digest() == winner.digest() && matches!(winner, TagEntry::Deletion { .. })))
 }
 
+/// Whether a tag whose winning entry is `winner` points at `target`.
+pub fn points_at(winner: Option<&TagEntry>, target: &Digest) -> bool {
+    matches!(winner, Some(TagEntry::Set { digest, .. }) if digest == target)
+}
+
 /// The metadata a winning entry resolves to; `None` for a tombstone.
 /// `media_type` is always `None` because the winner comes from key names alone.
 pub fn live_metadata(entry: TagEntry) -> Option<LinkMetadata> {
@@ -83,13 +88,29 @@ impl MetadataStore {
         authored_at: Option<DateTime<Utc>>,
     ) -> Result<bool, Error> {
         let winner = self.resolve_tag_winner(namespace, tag).await?;
-        let same_target = matches!(
-            winner.as_ref(),
-            Some(TagEntry::Set { digest, .. }) if digest == target
-        );
-        let newest = winner.and_then(|winner| winner.authored_at());
+        let moves = !points_at(winner.as_ref(), target);
+        let written = self
+            .supersede_tag(namespace, tag, target, authored_at, winner.as_ref())
+            .await?;
+        if moves {
+            self.index_namespace(namespace).await;
+        }
+        Ok(written)
+    }
+
+    /// [`Self::put_tag_entry`] over the `winner` its caller read, which leaves
+    /// the catalog to that caller.
+    pub async fn supersede_tag(
+        &self,
+        namespace: &Namespace,
+        tag: &Tag,
+        target: &Digest,
+        authored_at: Option<DateTime<Utc>>,
+        winner: Option<&TagEntry>,
+    ) -> Result<bool, Error> {
+        let newest = winner.and_then(TagEntry::authored_at);
         // Compared at the millisecond the entry key encodes.
-        let replay = same_target
+        let replay = points_at(winner, target)
             && authored_at
                 .zip(newest)
                 .is_some_and(|(authored_at, newest)| {
@@ -103,9 +124,6 @@ impl MetadataStore {
         // The key name is the whole record, so the body is empty.
         let key = namespace.tag_entry_path(tag, created_at, TagEntryKind::Set, target);
         self.object_store().put(&key, Bytes::new()).await?;
-        if !same_target {
-            self.index_namespace(namespace).await;
-        }
         Ok(true)
     }
 
@@ -182,7 +200,7 @@ impl MetadataStore {
     /// The winner of the tag's newest complete entry group, tombstones
     /// included; `None` when the tag has no entries. Reads until the ordinal
     /// changes, so a same-millisecond pair straddling a page is never split.
-    async fn resolve_tag_winner(
+    pub async fn resolve_tag_winner(
         &self,
         namespace: &Namespace,
         tag: &Tag,
@@ -241,6 +259,7 @@ mod tests {
 
     use chrono::SubsecRound;
     use tempfile::TempDir;
+    use tokio::join;
 
     use angos_storage::ObjectStore;
     use angos_storage::fs::Backend as StorageFsBackend;
@@ -316,8 +335,8 @@ mod tests {
     async fn a_group_wider_than_a_page_resolves_to_its_highest_digest() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("wide-group").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("wide-group").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let ts = Utc::now().trunc_subsecs(3);
         let digests: Vec<Digest> = (0..=2 * WINNER_PAGE)
             .map(|i| Digest::sha256_of_bytes(i.to_be_bytes()))
@@ -346,14 +365,14 @@ mod tests {
         };
         let a = store_for();
         let b = store_for();
-        let namespace = Namespace::new("two-writers").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("two-writers").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let link = LinkKind::Tag(tag.clone());
         let ts = Utc::now().trunc_subsecs(3);
         let digest_a = Digest::sha256_of_bytes(b"writer-a");
         let digest_b = Digest::sha256_of_bytes(b"writer-b");
 
-        let (ra, rb) = tokio::join!(
+        let (ra, rb) = join!(
             a.put_tag_entry(&namespace, &tag, &digest_a, Some(ts)),
             b.put_tag_entry(&namespace, &tag, &digest_b, Some(ts)),
         );
@@ -383,8 +402,8 @@ mod tests {
     async fn a_tombstone_names_the_digest_the_tag_held() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("tombstone-target").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let namespace = Namespace::try_new("tombstone-target").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let target = Digest::sha256_of_bytes(b"tombstoned-manifest");
 
         store
@@ -429,8 +448,8 @@ mod tests {
     async fn an_entry_written_by_an_older_angos_still_resolves() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("old-shape-entry").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let namespace = Namespace::try_new("old-shape-entry").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let target = Digest::sha256_of_bytes(b"old-shape-manifest");
         let ts = Utc::now().trunc_subsecs(3);
 
@@ -461,8 +480,8 @@ mod tests {
     async fn a_local_push_outranks_an_entry_from_a_faster_peer() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("skewed-peer").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("skewed-peer").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let peer = Digest::sha256_of_bytes(b"what the faster peer pushed");
         let local = Digest::sha256_of_bytes(b"what this replica pushed");
 
@@ -521,13 +540,13 @@ mod tests {
     async fn tag_pages_start_after_their_cursor() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("paged-tags").unwrap();
+        let namespace = Namespace::try_new("paged-tags").unwrap();
 
         // Seeded out of lexical order, each tag pushed twice so a superseded entry
         // sits beside its winner in the listing.
         let base = Utc::now().trunc_subsecs(3);
         for name in ["v2", "v10", "v1", "v1.1"] {
-            let tag = Tag::new(name).unwrap();
+            let tag = Tag::try_new(name).unwrap();
             for revision in 0..2i64 {
                 let digest = Digest::sha256_of_bytes(format!("{name}-{revision}").as_bytes());
                 store

@@ -1,9 +1,12 @@
 //! Filesystem [`ObjectStore`]: each key is a path under the root, writes are
 //! temp-file plus rename, and deletes prune the directories they empty, as S3
-//! has none. An upload is an append-mode file at its key.
+//! has none. An upload is an append-mode file at its key. An in-place one is a
+//! scratch file, written at the offset its progress gives, that the finish
+//! renames to its key: whatever a frozen request still opens or has open is
+//! never what others read.
 
 use std::fs::{File, FileType, hard_link};
-use std::io::{self, ErrorKind, Read, SeekFrom, Write};
+use std::io::{self, Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -12,14 +15,17 @@ use futures_util::stream::try_unfold;
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use tokio::fs;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, copy as async_copy};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, copy as async_copy};
 use tokio::task::{spawn_blocking, yield_now};
 use tokio_util::io::StreamReader;
 
 use crate::object::verified_move;
+use crate::upload_session::{
+    Closing, check_length, claim_key, close_upload, new_tail, non_empty, pending_key, tail_key,
+};
 use crate::{
-    BoxedReader, ByteStream, Children, ChildrenPage, Error, KeyStream, ObjectMeta, ObjectStore,
-    Page,
+    BoxedReader, ByteStream, Children, ChildrenPage, Claim, Error, IsCurrent, KeyStream,
+    ObjectMeta, ObjectStore, Page, UploadProgress, UploadTarget,
 };
 
 /// Prefix of in-flight write temporaries, which listings skip: a reader would
@@ -78,6 +84,86 @@ impl Backend {
             current = parent.parent();
         }
     }
+
+    async fn replace(&self, key: &str, data: Bytes, sync: bool) -> Result<(), Error> {
+        let target = self.full_path(key);
+        let final_path = target.clone();
+        write_beside(&target, "atomic_write", move |parent| {
+            staged_file(parent, sync, |file| file.write_all(&data))?
+                .persist(&final_path)
+                .map_err(|e| e.error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Copies the bytes of `progress` to the scratch file `key`, out of the reach
+    /// of a dead request that may have the one they are in open.
+    async fn copy_pending(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        key: &str,
+    ) -> Result<u64, Error> {
+        copy_into_place(
+            self.full_path(&pending_key(target, progress)),
+            self.full_path(key),
+            self.sync_to_disk,
+            Some(progress.size),
+        )
+        .await
+    }
+
+    /// Writes `body` at `offset` of the upload at `key`, returning its length.
+    async fn write_at(
+        &self,
+        key: &str,
+        offset: u64,
+        body: ByteStream,
+        len: Option<u64>,
+    ) -> Result<u64, Error> {
+        let path = self.full_path(key);
+        let data = path.clone();
+        let file = write_beside(&path, "append_upload", move |_| {
+            let mut file = open_upload(&data, offset)?;
+            file.seek(SeekFrom::Start(offset))?;
+            Ok(file)
+        })
+        .await?;
+        let mut file = fs::File::from_std(file);
+
+        // One byte past the declared length is enough to refuse the body.
+        let limit = len.map_or(u64::MAX, |len| len.saturating_add(1));
+        let mut reader = StreamReader::new(body.map_err(IoError::other)).take(limit);
+        let copied = async_copy(&mut reader, &mut file).await;
+        // Flushed even on failure: a write still in flight would otherwise land
+        // on the bytes of the retry.
+        let flushed = file.flush().await;
+        let written = copied?;
+        flushed?;
+        check_length(len, written)?;
+        if self.sync_to_disk {
+            file.sync_all().await?;
+        }
+        Ok(written)
+    }
+}
+
+/// Opens the data file of an in-place upload, which must already hold `size`
+/// bytes: a file that is gone is not created again.
+fn open_upload(path: &Path, size: u64) -> Result<File, IoError> {
+    let file = File::options()
+        .create(size == 0)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let held = file.metadata()?.len();
+    if held < size {
+        return Err(IoError::other(format!(
+            "upload holds {held} of its {size} bytes"
+        )));
+    }
+    Ok(file)
 }
 
 /// Resolves `.` and `..` without syscalls; a `..` never climbs past the anchor.
@@ -126,7 +212,7 @@ async fn ensure_parent(path: &Path) -> Result<(), Error> {
     }
 }
 
-fn backend_error(op: &str, path: &Path, error: &io::Error) -> Error {
+fn backend_error(op: &str, path: &Path, error: &IoError) -> Error {
     if error.kind() == ErrorKind::NotFound {
         Error::NotFound
     } else {
@@ -137,8 +223,8 @@ fn backend_error(op: &str, path: &Path, error: &io::Error) -> Error {
 fn staged_file(
     parent: &Path,
     sync: bool,
-    fill: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<NamedTempFile> {
+    fill: impl FnOnce(&mut File) -> Result<(), IoError>,
+) -> Result<NamedTempFile, IoError> {
     let mut temp = TempFileBuilder::new()
         .prefix(ATOMIC_WRITE_TMP_PREFIX)
         .tempfile_in(parent)?;
@@ -188,7 +274,7 @@ async fn copy_into_place(
 async fn write_beside<T, F>(target: &Path, op: &str, write: F) -> Result<T, Error>
 where
     T: Send + 'static,
-    F: Fn(&Path) -> io::Result<T> + Clone + Send + 'static,
+    F: Fn(&Path) -> Result<T, IoError> + Clone + Send + 'static,
 {
     let mut attempt = 0;
     loop {
@@ -308,16 +394,11 @@ impl ObjectStore for Backend {
     }
 
     async fn put(&self, key: &str, data: Bytes) -> Result<(), Error> {
-        let target = self.full_path(key);
-        let final_path = target.clone();
-        let sync = self.sync_to_disk;
-        write_beside(&target, "atomic_write", move |parent| {
-            staged_file(parent, sync, |file| file.write_all(&data))?
-                .persist(&final_path)
-                .map_err(|e| e.error)?;
-            Ok(())
-        })
-        .await
+        self.replace(key, data, self.sync_to_disk).await
+    }
+
+    async fn put_volatile(&self, key: &str, data: Bytes) -> Result<(), Error> {
+        self.replace(key, data, /* sync= */ false).await
     }
 
     async fn create_if_absent(&self, key: &str, data: Bytes) -> Result<bool, Error> {
@@ -480,15 +561,9 @@ impl ObjectStore for Backend {
         if len == Some(0) {
             return Ok(current);
         }
-        let mut reader = StreamReader::new(body.map_err(io::Error::other));
+        let mut reader = StreamReader::new(body.map_err(IoError::other));
         let written = async_copy(&mut reader, &mut file).await?;
-        if let Some(expected) = len
-            && written != expected
-        {
-            return Err(Error::Backend(format!(
-                "fs upload short body: expected {expected} bytes, got {written}",
-            )));
-        }
+        check_length(len, written)?;
         file.flush().await?;
         // The bytes are the object: a manifest committed over an upload the
         // page cache had not written back would name a truncated blob.
@@ -525,6 +600,101 @@ impl ObjectStore for Backend {
 
     async fn abort_upload(&self, key: &str) -> Result<(), Error> {
         self.delete(key).await
+    }
+
+    async fn append_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        body: ByteStream,
+        len: Option<u64>,
+        current: &IsCurrent<'_>,
+    ) -> Result<Option<(UploadProgress, Claim)>, Error> {
+        let Some(body) = non_empty(body, len).await? else {
+            return Ok(None);
+        };
+        let name = |number| claim_key(target, number);
+        let mut claim = Claim::take(self, name, progress.claims, Some(current)).await?;
+        let offset = progress.size;
+        // What a dead request may still write to is not continued.
+        let continued = if claim.after_death {
+            None
+        } else {
+            progress.tail.clone()
+        };
+        let tail = continued.clone().unwrap_or_else(new_tail);
+        let key = tail_key(target, &tail);
+        let written = claim
+            .hold(self, async {
+                if continued.is_none() && offset > 0 {
+                    self.copy_pending(target, progress, &key).await?;
+                }
+                self.write_at(&key, offset, body, len).await
+            })
+            .await;
+        match written {
+            Ok(written) => {
+                let progress = UploadProgress {
+                    size: offset + written,
+                    tail: Some(tail),
+                    claims: claim.number + 1,
+                    ..UploadProgress::default()
+                };
+                Ok(Some((progress, claim)))
+            }
+            Err(e) => {
+                if continued.is_none() {
+                    let _ = self.delete(&key).await;
+                }
+                claim.release(self).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn finish_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        current: &IsCurrent<'_>,
+    ) -> Result<(), Error> {
+        let size = progress.size;
+        let closed = close_upload(self, target, progress, Closing::Finish, Some(current)).await?;
+        if size == 0 {
+            return self.put(target.key, Bytes::new()).await;
+        }
+        let mut pending = pending_key(target, progress);
+        if closed.after_death {
+            pending = tail_key(target, &new_tail());
+            self.copy_pending(target, progress, &pending).await?;
+        }
+        let path = self.full_path(&pending);
+        let data = path.clone();
+        let sync = self.sync_to_disk;
+        let moved = async {
+            write_beside(&path, "finish_upload", move |_| {
+                let file = open_upload(&data, size)?;
+                // A failed append leaves its bytes past the end.
+                file.set_len(size)?;
+                if sync {
+                    file.sync_all()?;
+                }
+                Ok(())
+            })
+            .await?;
+            self.move_object(&pending, target.key).await
+        }
+        .await;
+        match moved {
+            // Another run was first, even if this one closed the upload.
+            Err(Error::NotFound) if self.head(target.key).await?.size == size => Ok(()),
+            moved => moved,
+        }
+    }
+
+    async fn discard_upload(&self, target: UploadTarget<'_>) -> Result<(), Error> {
+        self.delete(target.key).await?;
+        self.delete_prefix(target.scratch).await
     }
 }
 

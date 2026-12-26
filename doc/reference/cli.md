@@ -90,6 +90,8 @@ Scrub deletes only what is dead or derivable: it takes no age thresholds, and it
 
 Because a repair can create new derivable state, a heavily damaged store may need more than one run to fully converge; run scrub until it reports zero changes.
 
+On a store that keeps [blobs in place](configuration.md#in_place_blobs), the servers reclaim unused blobs and idle uploads themselves. Scrub and prune then [differ in a few points](../how-to/run-storage-maintenance.md#on-a-store-that-keeps-blobs-in-place).
+
 **Warning:** scrub quarantines keys it does not recognize, so it must be run from the same angos version as the server fleet. After an upgrade, run `scrub -d` first and review the report.
 
 **Options:**

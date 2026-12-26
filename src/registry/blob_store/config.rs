@@ -53,7 +53,7 @@ impl S3BackendConfig {
             circuit_breaker_cooldown_secs: self.transport.circuit_breaker_cooldown_secs,
             ..self.connection.to_client_config()
         };
-        let http = S3HttpBackend::new(&transport)?;
+        let http = S3HttpBackend::try_new(&transport)?;
         Ok(StorageS3Backend::builder(Arc::new(http))
             .part_size(self.transport.multipart_part_size.as_u64())
             .uniform_parts(self.transport.multipart_uniform_parts)
@@ -140,6 +140,8 @@ mod tests {
     use angos_oci::Digest;
     use angos_secret::Secret;
 
+    use crate::registry::keys::Placement;
+
     use super::*;
 
     #[tokio::test]
@@ -152,7 +154,7 @@ mod tests {
         let backend = config.build_backend().unwrap();
         assert_eq!(
             backend
-                .presigned_url(&Digest::sha256_of_bytes(b"blob"), None)
+                .presigned_url_at(&Digest::sha256_of_bytes(b"blob"), Placement::Digest, None)
                 .await
                 .unwrap(),
             None,
@@ -176,7 +178,7 @@ mod tests {
         let backend = config.build_backend().unwrap();
         assert!(
             backend
-                .presigned_url(&Digest::sha256_of_bytes(b"blob"), None)
+                .presigned_url_at(&Digest::sha256_of_bytes(b"blob"), Placement::Digest, None)
                 .await
                 .unwrap()
                 .is_some(),

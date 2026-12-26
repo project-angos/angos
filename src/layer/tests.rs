@@ -1,15 +1,17 @@
 use std::cell::RefCell;
 use std::fs::create_dir_all;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Error, ErrorKind, Read, Write};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use bytes::Bytes;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use http::StatusCode;
+use http::{Response, StatusCode};
 use http_body_util::BodyExt;
+use serde::Deserialize;
 use serde_json::Value;
 use tar::{Builder, EntryType, Header};
 use tokio::io::AsyncReadExt;
@@ -30,7 +32,7 @@ use angos_oci::request::PutManifestRequest;
 use angos_oci::{Digest, MediaType, Namespace, Reference};
 
 use crate::jobs::Queue;
-use crate::jobs::store::{ClaimMode, Error as JobError, JobStore};
+use crate::jobs::store::{ClaimMode, Error as JobError, JobHandler, JobStore};
 use crate::layer::handler::IndexLayerJobHandler;
 use crate::layer::{
     Checkpoints, IndexAction, IndexLayerPayload, IndexLimits, Indexed, Listing, SecretScanner,
@@ -44,8 +46,8 @@ use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository::Config;
 use crate::registry::test_utils::{
-    FsTestStack, RegistryTestCase, for_each_backend, fs_test_stack, repository_with_replication,
-    seed_manifest, single_repo_resolver,
+    EVERY_LAYOUT, FsTestStack, RegistryTestCase, for_each_backend, fs_test_stack, fs_test_stack_in,
+    repository_with_replication, seed_manifest, single_repo_resolver, upload_blob,
 };
 use crate::registry::{Error as RegistryError, Registry, RegistryConfig, Repository};
 use crate::test_fixtures::client::test_client_config;
@@ -499,7 +501,7 @@ fn indexes_a_gzipped_layer_and_extracts_a_file_from_a_checkpoint() {
     assert_eq!(out, b"#!/bin/sh\necho hello\n");
 
     let (plain, plain_entries) = index_stream(Cursor::new(&tar), LIMITS, |_, _| {
-        Err(io::Error::other("a plain tar has no checkpoints"))
+        Err(Error::other("a plain tar has no checkpoints"))
     })
     .unwrap();
     assert!(!plain.compressed);
@@ -540,7 +542,7 @@ fn indexing_refuses_a_layer_past_its_limits() {
         index_stream(Cursor::new(tar), limits, |_, _| Ok(()))
             .map(|_| ())
             .map_err(|e| e.kind())
-            == Err(io::ErrorKind::FileTooLarge)
+            == Err(ErrorKind::FileTooLarge)
     };
     let tar = gzip(&layer_tar(1024 * 1024));
     let small = IndexLimits {
@@ -616,13 +618,27 @@ async fn the_job_indexes_a_stored_layer_once() {
     );
 }
 
+/// What 1.14, whose own listings are of version 4, makes of the listing key.
+#[derive(Deserialize)]
+struct FormerListing {
+    #[serde(default)]
+    version: u32,
+    #[serde(rename = "compressed")]
+    _compressed: bool,
+    #[serde(rename = "uncompressed_size")]
+    _uncompressed_size: u64,
+    chunks: Vec<String>,
+    #[serde(default)]
+    checkpoints: Vec<u64>,
+}
+
 /// Bytes indexing cannot walk are refused for good: the job fails terminally,
 /// the entries endpoint answers why instead of enqueueing it again, and only a
 /// forced walk, here under larger limits, tries the layer again.
 #[tokio::test]
 async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let config = owned_layer(&stack, &namespace, br#"{"os":"linux"}"#.to_vec()).await;
     let error = indexer(&stack).index(&config, false).await.unwrap_err();
     assert!(matches!(error, JobError::Terminal(_)), "{error}");
@@ -631,7 +647,7 @@ async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
     let Err(error) = registry
         .handle_list_layer_entries(LayerEntriesRequest {
             namespace: namespace.clone(),
-            digest: config,
+            digest: config.clone(),
             gzip: false,
             if_none_match: Vec::new(),
         })
@@ -641,6 +657,23 @@ async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
     };
     assert!(matches!(error, RegistryError::Unindexable(_)), "{error}");
     assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 0);
+
+    // 1.14, which knows no refusal, must find an older listing it can parse: it
+    // fails every request for the layer otherwise.
+    let (store, key) = (
+        stack.metadata_store.object_store(),
+        config.layer_listing_path(),
+    );
+    let former: FormerListing = serde_json::from_slice(&store.get(&key).await.unwrap()).unwrap();
+    assert!(former.version < 4 && former.chunks.is_empty() && former.checkpoints.is_empty());
+    // What this version wrote before stays a refusal.
+    let older = Bytes::from_static(br#"{"reason":"not a tar stream"}"#);
+    store.put(&key, older).await.unwrap();
+    let listed = stack.metadata_store.read_listing(&config).await.unwrap();
+    assert!(
+        matches!(&listed, Some(Indexed::Unindexable { reason, .. }) if reason == "not a tar stream"),
+        "{listed:?}"
+    );
 
     let layer = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     let few = IndexLayerJobHandler::new(
@@ -688,10 +721,17 @@ async fn a_storage_failure_while_indexing_is_retried() {
 /// file, follows a hard link, and refuses what is not a file.
 #[tokio::test]
 async fn the_endpoints_index_on_demand_and_serve_a_file() {
-    let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
-    let digest = put_layer(&stack, gzip(&layer_tar(16))).await;
+    for layout in EVERY_LAYOUT {
+        check_the_endpoints(fs_test_stack_in(*layout).await).await;
+    }
+}
+
+async fn check_the_endpoints(stack: FsTestStack) {
+    let namespace = Namespace::try_new("apps/web").unwrap();
+    let layer = gzip(&layer_tar(16));
     let (registry, job_store) = apps_registry(&stack);
+    let elsewhere = Namespace::try_new("apps/other").unwrap();
+    let digest = upload_blob(&registry, &elsewhere, &layer).await;
     let entries = |namespace: &Namespace| {
         registry.handle_list_layer_entries(LayerEntriesRequest {
             namespace: namespace.clone(),
@@ -703,11 +743,7 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
 
     // Not owned: as unknown as the blob would be.
     assert!(entries(&namespace).await.is_err());
-    stack
-        .metadata_store
-        .grant(&namespace, &digest)
-        .await
-        .unwrap();
+    upload_blob(&registry, &namespace, &layer).await;
 
     let response = entries(&namespace)
         .await
@@ -777,7 +813,7 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
 #[tokio::test]
 async fn the_listing_is_served_as_indexing_stored_it() {
     for_each_backend(async |case: &dyn RegistryTestCase| {
-        let namespace = Namespace::new("test-repo").unwrap();
+        let namespace = Namespace::try_new("test-repo").unwrap();
         let layer = gzip(&layer_tar(16));
         let digest = Digest::sha256_of_bytes(&layer);
         let metadata_store = case.metadata_store();
@@ -831,12 +867,78 @@ async fn the_listing_is_served_as_indexing_stored_it() {
     .await;
 }
 
+/// A scrub of 1.14 moves the body away, which it does not know. The chunks still
+/// have it all, and a job stores the body again.
+#[tokio::test]
+async fn a_listing_without_its_body_is_served_and_made_again() {
+    let stack = fs_test_stack();
+    let namespace = Namespace::try_new("apps/web").unwrap();
+    let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
+    let handler = indexer(&stack);
+    handler.index(&digest, /* force= */ false).await.unwrap();
+    let body = digest.layer_listing_body_path();
+    let store = stack.metadata_store.object_store();
+    let (registry, job_store) = apps_registry(&stack);
+    let entries = async |gzip: bool, if_none_match: Vec<String>| {
+        let response = registry
+            .handle_list_layer_entries(LayerEntriesRequest {
+                namespace: namespace.clone(),
+                digest: digest.clone(),
+                gzip,
+                if_none_match,
+            })
+            .await
+            .unwrap();
+        response
+            .into_response(registry.blob_stream_frame_size())
+            .unwrap()
+    };
+    let tag = |response: &Response<_>| {
+        let tag = response.headers()["etag"].to_str().unwrap();
+        tag.strip_prefix("W/").unwrap().to_string()
+    };
+    let whole = tag(&entries(/* gzip= */ false, Vec::new()).await);
+
+    for gzip in [false, true] {
+        store.delete(&body).await.unwrap();
+        // Whoever has the whole listing needs no other.
+        let response = entries(gzip, vec![whole.clone()]).await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(job_store.count_pending(Queue::Index, 0).await.unwrap(), 0);
+
+        let response = entries(gzip, Vec::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let partial = tag(&response);
+        assert_ne!(partial, whole, "the next one must replace it");
+        let mut served = response.into_body().collect().await.unwrap().to_bytes();
+        if gzip {
+            let mut json = Vec::new();
+            GzDecoder::new(&served[..]).read_to_end(&mut json).unwrap();
+            served = json.into();
+        }
+        let served: Value = serde_json::from_slice(&served).unwrap();
+        assert_eq!(served["entries"].as_array().map(Vec::len), Some(9));
+        assert_eq!(served["refreshing"], true);
+        let response = entries(gzip, vec![partial.clone()]).await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+        let claimed = job_store.claim_one(Queue::Index).await.unwrap().claimed;
+        let job = claimed.expect("a job stores the body again");
+        handler.execute(&job.envelope).await.unwrap();
+        job_store.complete(job).await.unwrap();
+        assert!(store.exists(&body).await.unwrap());
+        let response = entries(gzip, vec![partial]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(tag(&response), whole);
+    }
+}
+
 /// A listing an older version wrote, its files without contents, is served as
 /// it is while a job walks the layer again and fills them in.
 #[tokio::test]
 async fn an_older_listing_is_served_and_walked_again() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     let handler = indexer(&stack);
     handler.index(&digest, false).await.unwrap();
@@ -908,7 +1010,7 @@ async fn an_older_listing_is_served_and_walked_again() {
 #[tokio::test]
 async fn the_file_endpoint_serves_a_range() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(6 * 1024 * 1024))).await;
     indexer(&stack).index(&digest, false).await.unwrap();
     // Without its chunk the read would still succeed, decoding from the start.
@@ -964,7 +1066,7 @@ async fn the_file_endpoint_serves_a_range() {
 #[tokio::test]
 async fn the_file_endpoint_serves_a_script_as_text() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     indexer(&stack).index(&digest, false).await.unwrap();
     let mut entries = stack.metadata_store.read_entries(&digest, 0).await.unwrap();
@@ -997,7 +1099,7 @@ async fn the_file_endpoint_serves_a_script_as_text() {
 #[tokio::test]
 async fn a_file_far_past_its_checkpoint_is_refused() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     indexer(&stack).index(&digest, false).await.unwrap();
     // The listing of a layer whose first 64 MiB deflate as one block.
@@ -1028,7 +1130,7 @@ async fn a_file_far_past_its_checkpoint_is_refused() {
 #[tokio::test(start_paused = true)]
 async fn a_stalled_reader_gives_its_decode_up() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let size = 1024 * 1024;
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(size))).await;
     indexer(&stack).index(&digest, false).await.unwrap();
@@ -1059,7 +1161,7 @@ async fn a_stalled_reader_gives_its_decode_up() {
 #[tokio::test]
 async fn a_file_is_found_across_entry_chunks() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let mut builder = Builder::new(Vec::new());
     for index in 0..5000 {
         let body = format!("file {index}\n");
@@ -1206,8 +1308,8 @@ async fn describe_reads_an_elf_binary_past_its_head() {
     assert_eq!(details, Some(demo_elf_details()));
     assert_eq!(*reads.borrow(), [(2048, 112), (3073, 63)]);
 
-    let none = elf::describe(b"#!/bin/sh\n", |_, _| async { Ok::<_, ()>(Vec::new()) });
-    assert_eq!(none.await, Ok(None));
+    let none = elf::describe(b"#!/bin/sh\n", |_, _| async { Ok::<_, ()>(Vec::new()) }).await;
+    assert_eq!(none, Ok(None));
 }
 
 /// A forged table repeating every segment a detail is read from costs one
@@ -1261,7 +1363,7 @@ fn pem_blocks_decode_certificates_and_name_the_rest() {
 #[tokio::test]
 async fn details_describe_binaries_and_certificates() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let mut builder = Builder::new(Vec::new());
     let files: [(&str, &[u8]); 3] = [
         ("usr/bin/app", &elf_binary(128 * 1024, 100 * 1024)),
@@ -1312,7 +1414,7 @@ async fn details_describe_binaries_and_certificates() {
 #[tokio::test]
 async fn a_push_enqueues_an_index_job_per_tar_layer_of_an_indexing_repository() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let (_, config, layer) =
         seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
     let job_store = Arc::new(JobStore::new(
@@ -1382,7 +1484,7 @@ async fn mirror_registry(
         ..Default::default()
     };
     let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-    let repository = Repository::new(
+    let repository = Repository::try_new(
         "mirror",
         &config,
         &cache_backend,
@@ -1407,7 +1509,7 @@ async fn mirror_registry(
 #[tokio::test]
 async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("mirror/app").unwrap();
+    let namespace = Namespace::try_new("mirror/app").unwrap();
     let digest = Digest::sha256_of_bytes(b"never fetched");
     let upstream = MockServer::start().await;
     Mock::given(method("HEAD"))
@@ -1470,7 +1572,7 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
 #[tokio::test]
 async fn a_pull_through_layer_is_not_indexed_on_demand_without_an_index_policy() {
     for_each_backend(async |case: &dyn RegistryTestCase| {
-        let namespace = Namespace::new("mirror/app").unwrap();
+        let namespace = Namespace::try_new("mirror/app").unwrap();
         let (blob_store, metadata_store) = (case.blob_store(), case.metadata_store());
         let layer = gzip(&layer_tar(16));
         let digest = Digest::sha256_of_bytes(&layer);

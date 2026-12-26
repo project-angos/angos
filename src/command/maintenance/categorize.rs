@@ -9,12 +9,13 @@ use std::str::FromStr;
 
 use angos_oci::{Digest, Namespace, Tag, UploadSessionId};
 
-use crate::command::maintenance::action::LOST_AND_FOUND_PREFIX;
 use crate::jobs::store::JOBS_ROOT;
 use crate::jobs::{JobState, Queue};
 use crate::registry::keys::{
-    ATIME_COMPACTED, BLOBS_ROOT, CAT_ROOT, DigestExt, GC_ROOT, LAYERS_ROOT, NS_ROOT, REF_ROOT,
-    REPOS_ROOT, TAG_CLAIM, TagEntry, parse_atime_entry, parse_digest, parse_referrer_record,
+    ATIME_COMPACTED, BLOBS_ROOT, BlobId, CAT_ROOT, DATA_ROOT, DigestExt, GC_ROOT, LAYERS_ROOT,
+    LAYOUT_KEY, LOST_AND_FOUND_PREFIX, NS_ROOT, OWN_ROOT, OwnEntry, REF_ROOT, REPOS_ROOT,
+    ReclaimEntry, TAG_CLAIM, TagEntry, UP_ROOT, USE_ROOT, USES_KNOWN, UniqueId, UseEntry,
+    parse_atime_entry, parse_data_key, parse_digest, parse_holder_key, parse_referrer_record,
     parse_revision_record, parse_sharded,
 };
 use crate::registry::metadata_store::LinkKind;
@@ -76,6 +77,36 @@ pub enum KeyCategory {
         namespace: String,
         artifact: UploadArtifact,
     },
+    /// `v2/data/{xx}/{id}` (blob store): the bytes an upload wrote in place.
+    PlacedData { id: BlobId },
+    /// `v2/up/{id}/session` (blob store): the session writing them.
+    UploadSession { id: BlobId },
+    /// `v2/up/{id}/scratch/...` (blob store): what the storage backend stages
+    /// for that session, under names of its own.
+    UploadScratch { id: BlobId },
+    /// `v2/own/{alg}/{prefix}/{hash}/{ns}!/{entry}` (metadata store): a grant,
+    /// a mount being checked, or a collector marker.
+    Own {
+        digest: Digest,
+        namespace: Namespace,
+        entry: OwnEntry,
+    },
+    /// `v2/own/{alg}/{prefix}/{hash}/!/{nonce}.reclaim.{placement}` (metadata
+    /// store): the collector is about to delete the bytes there.
+    Reclaim { digest: Digest, entry: ReclaimEntry },
+    /// `v2/use/{alg}/{prefix}/{hash}/{ns}!/{m-alg}.{m-hash}.{nonce}` (metadata
+    /// store): a manifest of the namespace uses the blob.
+    Use {
+        digest: Digest,
+        namespace: Namespace,
+        entry: UseEntry,
+    },
+    /// `v2/ns/{ns}!uses` (metadata store): every manifest of the namespace has
+    /// its reference or use keys.
+    UsesKnown { namespace: Namespace },
+    /// `v2/layout` (metadata store): the store keeps blobs in place, in the
+    /// shapes from [`Self::PlacedData`] on.
+    Layout,
     /// A pending or dead-lettered job envelope (metadata store).
     JobRecord { state: JobState },
     /// A `lock_key` dedup index entry (metadata store).
@@ -103,7 +134,9 @@ pub enum UploadArtifact {
     SessionJson,
     /// `staged/{offset}`: an S3 multipart sub-part remainder.
     Staged,
-    /// `chunk/{offset}`: the claim of the chunk written at that offset.
+    /// `chunk/{offset}`: the claim of the chunk written at that offset, or
+    /// `takeover/{offset}.{n}`: that of the `n`th one to take the place of one
+    /// that failed or died.
     ChunkClaim,
 }
 
@@ -135,6 +168,9 @@ pub fn categorize(key: &str) -> KeyCategory {
     if !key.contains('/') && key.starts_with(PROBE_KEY_PREFIX) {
         return KeyCategory::Probe;
     }
+    if key == LAYOUT_KEY {
+        return KeyCategory::Layout;
+    }
     if let Some(rest) = strip_prefix_dir(key, GC_ROOT) {
         return if rest.contains('/') {
             KeyCategory::Unknown
@@ -159,7 +195,7 @@ pub fn categorize(key: &str) -> KeyCategory {
     }
     if let Some(rest) = strip_prefix_dir(key, CAT_ROOT) {
         return match rest.strip_suffix('!') {
-            Some(name) => Namespace::new(name).map_or(KeyCategory::Unknown, |namespace| {
+            Some(name) => Namespace::try_new(name).map_or(KeyCategory::Unknown, |namespace| {
                 KeyCategory::CatalogIndex { namespace }
             }),
             None => KeyCategory::Unknown,
@@ -168,8 +204,69 @@ pub fn categorize(key: &str) -> KeyCategory {
     if let Some(rest) = strip_prefix_dir(key, REPOS_ROOT) {
         return categorize_repository(rest);
     }
+    if let Some(rest) = strip_prefix_dir(key, DATA_ROOT) {
+        return parse_data_key(rest)
+            .map_or(KeyCategory::Unknown, |id| KeyCategory::PlacedData { id });
+    }
+    if let Some(rest) = strip_prefix_dir(key, UP_ROOT) {
+        return categorize_placed_upload(rest);
+    }
+    if let Some(rest) = strip_prefix_dir(key, OWN_ROOT) {
+        if let Some((digest, entry)) = parse_reclaim(rest) {
+            return KeyCategory::Reclaim { digest, entry };
+        }
+        return match parse_holder(rest) {
+            Some((digest, namespace, entry)) => KeyCategory::Own {
+                digest,
+                namespace,
+                entry,
+            },
+            None => KeyCategory::Unknown,
+        };
+    }
+    if let Some(rest) = strip_prefix_dir(key, USE_ROOT) {
+        return match parse_holder(rest) {
+            Some((digest, namespace, entry)) => KeyCategory::Use {
+                digest,
+                namespace,
+                entry,
+            },
+            None => KeyCategory::Unknown,
+        };
+    }
 
     KeyCategory::Unknown
+}
+
+/// `{alg}/{prefix}/{hash}/{ns}!/{entry}`, the shape of the grants and the uses.
+fn parse_holder<T: FromStr>(rest: &str) -> Option<(Digest, Namespace, T)> {
+    let mut segments = rest.splitn(4, '/');
+    let digest = parse_sharded(segments.next()?, segments.next()?, segments.next()?)?;
+    let (namespace, entry) = parse_holder_key(segments.next()?)?;
+    Some((digest, namespace, entry))
+}
+
+/// `{alg}/{prefix}/{hash}/!/{entry}`.
+fn parse_reclaim(rest: &str) -> Option<(Digest, ReclaimEntry)> {
+    let (digest, entry) = rest.split_once("/!/")?;
+    Some((parse_revision_record(digest)?, entry.parse().ok()?))
+}
+
+/// `{id}/session` or `{id}/scratch/...`.
+fn categorize_placed_upload(rest: &str) -> KeyCategory {
+    let Some((id, name)) = rest.split_once('/') else {
+        return KeyCategory::Unknown;
+    };
+    let Ok(id) = id.parse::<UniqueId>().map(BlobId::from) else {
+        return KeyCategory::Unknown;
+    };
+    if name == "session" {
+        KeyCategory::UploadSession { id }
+    } else if strip_prefix_dir(name, "scratch").is_some() {
+        KeyCategory::UploadScratch { id }
+    } else {
+        KeyCategory::Unknown
+    }
 }
 
 /// The remainder of `key` below the directory `prefix`, matching on segment
@@ -250,15 +347,18 @@ fn categorize_ns(rest: &str) -> KeyCategory {
     let Some((namespace, marker)) = rest.split_once('!') else {
         return KeyCategory::Unknown;
     };
-    let Ok(namespace) = Namespace::new(namespace) else {
+    let Ok(namespace) = Namespace::try_new(namespace) else {
         return KeyCategory::Unknown;
     };
+    if marker == USES_KNOWN {
+        return KeyCategory::UsesKnown { namespace };
+    }
     if let Some((kind @ ("tag" | "hist"), entries)) = marker.split_once('/') {
         let Some((tag, entry)) = entries.split_once("!/") else {
             return KeyCategory::Unknown;
         };
         let claim = kind == "tag" && entry == TAG_CLAIM;
-        let Ok(tag) = Tag::new(tag) else {
+        let Ok(tag) = Tag::try_new(tag) else {
             return KeyCategory::Unknown;
         };
         if !claim && entry.parse::<TagEntry>().is_err() {
@@ -298,7 +398,7 @@ fn categorize_ns(rest: &str) -> KeyCategory {
 fn categorize_atime(namespace: Namespace, rest: &str) -> KeyCategory {
     if let Some((target, chunk)) = rest.split_once(&format!("!{ATIME_COMPACTED}/")) {
         let target_valid = match target.split_once('/') {
-            Some(("tag", tag)) => Tag::new(tag).is_ok(),
+            Some(("tag", tag)) => Tag::try_new(tag).is_ok(),
             Some(("rev", digest)) => digest
                 .split_once('/')
                 .is_some_and(|(algorithm, hash)| parse_digest(algorithm, hash).is_some()),
@@ -312,7 +412,7 @@ fn categorize_atime(namespace: Namespace, rest: &str) -> KeyCategory {
     }
     if let Some(tag_rest) = rest.strip_prefix("tag/") {
         if let Some((tag, entry)) = tag_rest.split_once("!/")
-            && let Ok(tag) = Tag::new(tag)
+            && let Ok(tag) = Tag::try_new(tag)
             && parse_atime_entry(entry).is_some()
         {
             return KeyCategory::TagAtimeEntry { namespace, tag };
@@ -385,8 +485,8 @@ fn categorize_repository(rest: &str) -> KeyCategory {
     categorize_upload(segments[..marker_at].join("/"), &segments[marker_at + 1..])
 }
 
-/// `{uuid}/data`, `{uuid}/session.json`, `{uuid}/staged/{offset}`, or
-/// `{uuid}/chunk/{offset}`.
+/// `{uuid}/data`, `{uuid}/session.json`, `{uuid}/staged/{offset}`,
+/// `{uuid}/chunk/{offset}`, or `{uuid}/takeover/{offset}.{n}`.
 fn categorize_upload(namespace: String, tail: &[&str]) -> KeyCategory {
     let (session_id, artifact) = match tail {
         [session_id, "data"] => (session_id, UploadArtifact::Data),
@@ -395,6 +495,13 @@ fn categorize_upload(namespace: String, tail: &[&str]) -> KeyCategory {
             (session_id, UploadArtifact::Staged)
         }
         [session_id, "chunk", offset] if offset.parse::<u64>().is_ok() => {
+            (session_id, UploadArtifact::ChunkClaim)
+        }
+        [session_id, "takeover", claim]
+            if claim.split_once('.').is_some_and(|(offset, number)| {
+                offset.parse::<u64>().is_ok() && number.parse::<u64>().is_ok()
+            }) =>
+        {
             (session_id, UploadArtifact::ChunkClaim)
         }
         _ => return KeyCategory::Unknown,
@@ -414,11 +521,11 @@ fn categorize_upload(namespace: String, tail: &[&str]) -> KeyCategory {
 mod tests {
     use chrono::DateTime;
 
-    use angos_oci::{Namespace, Tag};
+    use angos_oci::{Algorithm, Namespace, Tag};
 
     use super::*;
     use crate::jobs::store::{LockKey, job_failed_path, job_lock_key_index_path, job_pending_path};
-    use crate::registry::keys::{NamespaceExt, TagEntryKind};
+    use crate::registry::keys::{GrantId, NamespaceExt, Placement, TagEntryKind};
     use crate::registry::metadata_store::LinkKind;
 
     const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -433,7 +540,7 @@ mod tests {
     }
 
     fn namespace() -> Namespace {
-        Namespace::new("org/app").unwrap()
+        Namespace::try_new("org/app").unwrap()
     }
 
     #[test]
@@ -472,12 +579,169 @@ mod tests {
         }
     }
 
+    /// Every key of the in-place layout reads back as what wrote it, or a
+    /// scrub of this version would quarantine it.
+    #[test]
+    fn in_place_layout_paths_round_trip() {
+        let id = UniqueId::generate();
+        let blob = BlobId::from(id);
+        let namespace = namespace();
+        assert_eq!(
+            categorize(&Placement::Id(blob).path(&digest_a())),
+            KeyCategory::PlacedData { id: blob }
+        );
+        assert_eq!(
+            categorize(&format!("v2/up/{id}/session")),
+            KeyCategory::UploadSession { id: blob }
+        );
+        for scratch in ["chunk.7", "tail.7", "deeper/still"] {
+            assert_eq!(
+                categorize(&format!("v2/up/{id}/scratch/{scratch}")),
+                KeyCategory::UploadScratch { id: blob }
+            );
+        }
+        assert_eq!(categorize("v2/layout"), KeyCategory::Layout);
+
+        for entry in [
+            OwnEntry::Grant {
+                id,
+                placement: Placement::Id(blob),
+                size: 0,
+            },
+            OwnEntry::Pending {
+                id,
+                placement: Placement::Digest,
+                size: u64::MAX,
+            },
+            OwnEntry::Condemned {
+                id: GrantId::Unique(id),
+                nonce: UniqueId::generate(),
+            },
+            OwnEntry::Condemned {
+                id: GrantId::Legacy,
+                nonce: id,
+            },
+            OwnEntry::Closing(GrantId::Legacy),
+        ] {
+            assert_eq!(
+                categorize(&format!(
+                    "{}/{entry}",
+                    digest_a().own_namespace_dir(&namespace)
+                )),
+                KeyCategory::Own {
+                    digest: digest_a(),
+                    namespace: namespace.clone(),
+                    entry,
+                },
+            );
+        }
+
+        for placement in [Placement::Digest, Placement::Id(blob)] {
+            let entry = ReclaimEntry {
+                nonce: id,
+                placement,
+            };
+            assert_eq!(
+                categorize(&format!("{}/{entry}", digest_a().reclaim_dir())),
+                KeyCategory::Reclaim {
+                    digest: digest_a(),
+                    entry,
+                },
+            );
+        }
+        assert_eq!(
+            categorize(&namespace.uses_known_path()),
+            KeyCategory::UsesKnown {
+                namespace: namespace.clone()
+            }
+        );
+
+        for manifest in [
+            digest_b(),
+            Digest::from_bytes(Algorithm::Sha512, b"manifest"),
+        ] {
+            let entry = UseEntry {
+                manifest,
+                nonce: id,
+            };
+            assert_eq!(
+                categorize(&format!(
+                    "{}/{entry}",
+                    digest_a().use_namespace_dir(&namespace)
+                )),
+                KeyCategory::Use {
+                    digest: digest_a(),
+                    namespace: namespace.clone(),
+                    entry,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_in_place_layout_keys_are_unknown() {
+        let id = UniqueId::generate().to_string();
+        let shard = &id[30..];
+        let upper = id.to_uppercase();
+        let own = format!("v2/own/sha256/aa/{HASH_A}/org/app!");
+        let used = format!("v2/use/sha256/aa/{HASH_A}/org/app!");
+        let v4 = "067e61623b6f4ae2a1712470b63dff00";
+        let unknown = [
+            // The shard is the id's last two digits, and nothing nests below.
+            format!("v2/data/{}/{id}", &id[..2]),
+            format!("v2/data/{}/{id}", &id[31..]),
+            format!("v2/data/{id}"),
+            format!("v2/data/{shard}/{id}/data"),
+            format!("v2/data/00/{v4}"),
+            format!("v2/up/{id}"),
+            format!("v2/up/{v4}/session"),
+            format!("v2/up/{id}/chunk.7"),
+            format!("v2/up/{id}/scratch"),
+            "v2/up/session".to_string(),
+            "v2/layout/x".to_string(),
+            "v2/layouts".to_string(),
+            // Another spelling of an id or a size would be another key.
+            format!("{own}/{upper}.closing"),
+            format!("{own}/{id}.grant.{id}.07"),
+            format!("{own}/{id}.grant.{id}.+7"),
+            format!("{own}/{id}.grant.{id}"),
+            format!("{own}/{id}.grant.elsewhere.7"),
+            format!("{own}/{id}.grant.{id}.7.x"),
+            format!("{own}/{id}.closing.x"),
+            // The nonce tells since when.
+            format!("{own}/{id}.condemned"),
+            format!("{own}/{id}.condemned.{v4}"),
+            format!("{own}/{id}.condemned.{upper}"),
+            // Deleting bytes is no namespace's business.
+            format!("{own}/{id}.reclaim.digest"),
+            format!("v2/own/sha256/aa/{HASH_A}/!/{id}.closing"),
+            format!("v2/own/sha256/aa/{HASH_A}/!/{id}.reclaim"),
+            format!("v2/own/sha256/aa/{HASH_A}/!/{id}.reclaim.elsewhere"),
+            format!("v2/own/sha256/aa/{HASH_A}/!/{v4}.reclaim.digest"),
+            "v2/ns/org/app!uses/x".to_string(),
+            // Only the markers of a pre-1.15 grant are written here.
+            format!("{own}/legacy.grant.digest.7"),
+            format!("{own}/legacy.pending.digest.7"),
+            format!("{own}/{id}.open"),
+            format!("{own}/{id}"),
+            format!("v2/own/sha256/bb/{HASH_A}/org/app!/{id}.closing"),
+            format!("v2/own/sha256/aa/{HASH_A}/BAD!/{id}.closing"),
+            format!("v2/own/sha256/aa/{HASH_A}/{id}.closing"),
+            format!("{used}/sha256.{HASH_B}"),
+            format!("{used}/sha256.{HASH_B}.{v4}"),
+            format!("{used}/{HASH_B}.{id}"),
+        ];
+        for key in unknown {
+            assert_eq!(categorize(&key), KeyCategory::Unknown, "key {key:?}");
+        }
+    }
+
     #[test]
     fn blob_ref_paths_round_trip() {
         let links = [
             LinkKind::Blob(digest_a()),
             LinkKind::Digest(digest_a()),
-            LinkKind::Tag(Tag::new("v1.0").unwrap()),
+            LinkKind::Tag(Tag::try_new("v1.0").unwrap()),
             LinkKind::Referrer {
                 subject: digest_b(),
                 referrer: digest_a(),
@@ -526,15 +790,15 @@ mod tests {
 
     #[test]
     fn tag_entry_and_atime_paths_round_trip() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         // The epoch stamp, whose ordinal is the highest one a writer produces.
         let key = ns.tag_entry_path(&tag, DateTime::UNIX_EPOCH, TagEntryKind::Set, &digest_a());
         assert_eq!(
             categorize(&key),
             KeyCategory::TagEntry {
                 namespace: namespace(),
-                tag: Tag::new("v1.0").unwrap(),
+                tag: Tag::try_new("v1.0").unwrap(),
             }
         );
         // An immutable tag's claim belongs to its tag, not to the quarantine.
@@ -542,15 +806,15 @@ mod tests {
             categorize(&ns.tag_claim_path(&tag)),
             KeyCategory::TagEntry {
                 namespace: namespace(),
-                tag: Tag::new("v1.0").unwrap(),
+                tag: Tag::try_new("v1.0").unwrap(),
             }
         );
     }
 
     #[test]
     fn atime_entry_paths_round_trip() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         let at = DateTime::UNIX_EPOCH;
         let key = ns
             .atime_entry_path(&LinkKind::Tag(tag.clone()), at, "alice")
@@ -560,7 +824,7 @@ mod tests {
             categorize(&key),
             KeyCategory::TagAtimeEntry {
                 namespace: namespace(),
-                tag: Tag::new("v1.0").unwrap(),
+                tag: Tag::try_new("v1.0").unwrap(),
             }
         );
         assert_eq!(
@@ -596,8 +860,8 @@ mod tests {
 
     #[test]
     fn tag_hist_paths_round_trip() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         let entry_key =
             ns.tag_entry_path(&tag, DateTime::UNIX_EPOCH, TagEntryKind::Set, &digest_a());
         let file = entry_key.rsplit_once('/').unwrap().1;
@@ -678,6 +942,10 @@ mod tests {
             ),
             (
                 format!("v2/repositories/org/app/_uploads/{SESSION}/chunk/7"),
+                UploadArtifact::ChunkClaim,
+            ),
+            (
+                format!("v2/repositories/org/app/_uploads/{SESSION}/takeover/7.1"),
                 UploadArtifact::ChunkClaim,
             ),
         ];

@@ -32,6 +32,7 @@ use crate::layer::IndexLimits;
 use crate::layer::handler::IndexLayerJobHandler;
 use crate::registry::Registry;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::collector::Collector;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::replication::ReplicationJobHandler;
@@ -82,11 +83,13 @@ fn queue_concurrency(config: &Configuration, queue: Queue) -> NonZeroUsize {
         Queue::Cache => config.global.max_concurrent_cache_jobs,
         Queue::Scan => config.global.max_concurrent_scan_jobs,
         Queue::Index => config.global.max_concurrent_index_jobs,
+        Queue::Gc => NonZeroUsize::MIN,
     }
 }
 
 /// Parses and de-duplicates `--queue` values preserving command-line order,
-/// defaulting to every queue the configuration can drain.
+/// defaulting to every queue the configuration can drain but the gc one, which
+/// the servers drain themselves.
 fn resolve_queues(requested: &[String], scan_configured: bool) -> Result<Vec<Queue>, Error> {
     if requested.is_empty() {
         let mut queues = vec![Queue::Cache, Queue::Replication, Queue::Index];
@@ -109,7 +112,7 @@ fn resolve_queues(requested: &[String], scan_configured: bool) -> Result<Vec<Que
 }
 
 impl Command {
-    pub async fn new(options: &Options, config: &Configuration) -> Result<Self, Error> {
+    pub async fn try_new(options: &Options, config: &Configuration) -> Result<Self, Error> {
         let context = WorkerContext::build(config).await?;
 
         let mut queues = Vec::new();
@@ -266,7 +269,7 @@ impl WorkerContext {
             blob_store,
             metadata_store,
             repositories,
-        } = bootstrap::maintenance_context(config).await?;
+        } = bootstrap::maintenance_context(config, /* dry_run= */ false).await?;
 
         let Some(job_queue) = config.global.job_queue.as_ref() else {
             return Err(Error::JobQueue(JobStoreError::Initialization(
@@ -320,8 +323,11 @@ impl WorkerContext {
             )),
             Queue::Cache => Arc::new(CacheFillJobHandler::new(
                 self.repositories.clone(),
-                self.blob_store.clone(),
-                self.metadata_store.clone(),
+                Collector::new(
+                    self.blob_store.clone(),
+                    self.metadata_store.clone(),
+                    consumer.clone(),
+                ),
                 self.registry.event_dispatcher(),
                 self.max_blob_size,
             )),
@@ -331,7 +337,7 @@ impl WorkerContext {
                         "[global.scan] is required to drain the scan queue".to_string(),
                     ))
                 })?;
-                Arc::new(ScanJobHandler::new(
+                Arc::new(ScanJobHandler::try_new(
                     self.registry.clone(),
                     self.blob_store.clone(),
                     self.metadata_store.clone(),
@@ -342,6 +348,11 @@ impl WorkerContext {
                 self.blob_store.clone(),
                 self.metadata_store.clone(),
                 self.index_limits,
+            )),
+            Queue::Gc => Arc::new(Collector::new(
+                self.blob_store.clone(),
+                self.metadata_store.clone(),
+                consumer.clone(),
             )),
         };
 
@@ -364,6 +375,7 @@ mod tests {
     use arc_swap::ArcSwap;
     use async_trait::async_trait;
     use humantime::Duration as HumanDuration;
+    use serde_json::json;
     use tempfile::TempDir;
     use tokio::spawn;
     use tokio::time::{sleep, timeout};
@@ -437,7 +449,7 @@ mod tests {
         let storage: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
         let metadata_store = Arc::new(MetadataStore::new(storage.clone(), Settings::default()));
         let blob_store = Arc::new(BlobStore::new(storage, None));
-        let repositories = Arc::new(RepositoryResolver::new(Arc::new(HashMap::new())).unwrap());
+        let repositories = Arc::new(RepositoryResolver::try_new(Arc::new(HashMap::new())).unwrap());
 
         let registry = Registry::new(
             blob_store.clone(),
@@ -480,8 +492,7 @@ mod tests {
             ),
         ] {
             let envelope =
-                JobEnvelope::new(foreign_queue, foreign_kind, "lock", &serde_json::json!({}))
-                    .unwrap();
+                JobEnvelope::try_new(foreign_queue, foreign_kind, "lock", &json!({})).unwrap();
             let handler = context.components_for(queue).unwrap().handler;
             let err = handler
                 .execute(&envelope)
@@ -617,7 +628,7 @@ mod tests {
             token = "scan-secret"
         "#,
         );
-        let command = Command::new(&options, &with_scanner).await.unwrap();
+        let command = Command::try_new(&options, &with_scanner).await.unwrap();
         let running: Vec<Arc<Components>> = command
             .queues
             .iter()

@@ -1,6 +1,7 @@
+use std::env;
 use std::fs::{canonicalize, read_to_string, write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
@@ -10,6 +11,7 @@ use tokio::time::sleep;
 
 use crate::angos::{AngosRunner, ScrubSummary};
 use crate::error::{GateError, GateResult, ensure};
+use crate::in_place;
 use crate::registry::RegistryClient;
 use crate::seed::{
     EXPECTED_CORRUPT, EXPECTED_FAILURES_RUN1, EXPECTED_MIN_REPAIRS, EXPECTED_QUARANTINED, GATE_NS,
@@ -28,7 +30,7 @@ const FIXPOINT_MAX_RUNS: u32 = 5;
 const DIFF_REPORT_LIMIT: usize = 20;
 /// Pause before the aggressive `prune -u 1s` run, pushing the freshly seeded
 /// age-gated fodder past the 1 second window.
-const SWEEP_AGE_PAUSE: Duration = Duration::from_secs(2);
+pub const SWEEP_AGE_PAUSE: Duration = Duration::from_secs(2);
 /// Mid-walk kills the chaos gate requires.
 const CHAOS_ROUNDS: u16 = 3;
 /// Round N is killed once N steps of its backlog are quarantined, so the walk
@@ -41,8 +43,31 @@ const CHAOS_BACKLOG: usize = 250;
 const CHAOS_MAX_BACKLOG: usize = 32_000;
 const CHAOS_SEED_CONCURRENCY: usize = 32;
 const CHAOS_POLL: Duration = Duration::from_millis(5);
+/// How long the server may take to end the uploads of the gates and look at
+/// what they brought: a switched store first waits out its former requests.
+const SETTLE_DEADLINE: Duration = Duration::from_mins(10);
+const SETTLE_PAUSE: Duration = Duration::from_secs(3);
 /// Images the populate helper pushes; enough to clear every gate floor.
 pub const DEFAULT_POPULATE_IMAGES: usize = 60;
+
+/// How the store under test keeps its blobs.
+#[derive(Clone, Copy, PartialEq)]
+pub enum BlobLayout {
+    Former,
+    InPlace,
+}
+
+impl BlobLayout {
+    pub fn from_env() -> GateResult<Self> {
+        match env::var("GATE_LAYOUT").as_deref() {
+            Err(_) | Ok("former") => Ok(Self::Former),
+            Ok("in-place") => Ok(Self::InPlace),
+            Ok(other) => Err(GateError::Environment(format!(
+                "GATE_LAYOUT '{other}' is not former or in-place"
+            ))),
+        }
+    }
+}
 
 /// Everything a gate needs: byte-level store access, the registry API, the
 /// angos CLI under test, and a state directory for failure forensics.
@@ -51,10 +76,35 @@ pub struct GateContext {
     pub registry: RegistryClient,
     pub runner: AngosRunner,
     pub state_dir: PathBuf,
+    pub layout: BlobLayout,
 }
 
 impl GateContext {
-    async fn scrub_logged(&self, log_name: &str) -> GateResult<ScrubSummary> {
+    /// Requires the layout the gates are told of, then waits until the server's
+    /// collector has nothing to do for an hour, so that what changes next is
+    /// the gate's doing. A store of the former layout has no such collector.
+    pub async fn settle(&self) -> GateResult<()> {
+        let switched = self.store.exists("v2/layout").await?;
+        ensure(switched == (self.layout == BlobLayout::InPlace), || {
+            "the store has another layout than GATE_LAYOUT says".to_string()
+        })?;
+        if !switched {
+            return Ok(());
+        }
+        let started = Instant::now();
+        loop {
+            let busy = self.store.collector_backlog().await?;
+            if busy.is_empty() {
+                return Ok(());
+            }
+            ensure(started.elapsed() < SETTLE_DEADLINE, || {
+                format!("the collector never came to rest:\n{}", report_keys(&busy))
+            })?;
+            sleep(SETTLE_PAUSE).await;
+        }
+    }
+
+    pub async fn scrub_logged(&self, log_name: &str) -> GateResult<ScrubSummary> {
         let output = self
             .runner
             .run_logged(&["scrub"], &self.state_dir.join(log_name))
@@ -76,7 +126,7 @@ impl GateContext {
         }
     }
 
-    async fn snapshot_to(&self, name: &str) -> GateResult<Snapshot> {
+    pub async fn snapshot_to(&self, name: &str) -> GateResult<Snapshot> {
         let snap = self.store.snapshot().await?;
         write_snapshot(&self.state_dir.join(name), &snap)?;
         Ok(snap)
@@ -87,6 +137,7 @@ impl GateContext {
 /// sweep proofs, real-run byte-identity outside engine prefixes, and a
 /// full-catalog digest audit.
 pub async fn healthy(ctx: &GateContext) -> GateResult<()> {
+    ctx.settle().await?;
     // A healthy store carries no quarantined leftovers: anything under
     // `_lost_and_found/` means an earlier walk met data it could not place
     // and nobody looked.
@@ -175,6 +226,10 @@ pub async fn healthy(ctx: &GateContext) -> GateResult<()> {
 /// within bounded runs, per-artifact end states, blast-radius snapshot diff,
 /// decoy survival, and the prune window pin.
 pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
+    if ctx.layout == BlobLayout::InPlace {
+        return in_place::corruption(ctx).await;
+    }
+    ctx.settle().await?;
     let baseline = ctx.snapshot_to("snap-baseline").await?;
 
     let probes = seed_defects(&ctx.store, &ctx.registry).await?;
@@ -183,7 +238,7 @@ pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
         serde_json::to_vec_pretty(&probes)?,
     )?;
 
-    pin_first_run(ctx).await?;
+    pin_first_run(ctx, EXPECTED_CORRUPT).await?;
     pin_repairs(ctx, &probes, &baseline).await?;
     pin_prune_window(ctx, &probes).await?;
 
@@ -196,26 +251,7 @@ pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
         format!("store did not stay converged after the prune sweeps: {post_cleanup}")
     })?;
 
-    // Audit self-test: the digest audit must actually detect corruption, or
-    // every audit pass in these gates is vacuous. Corrupt one tagged layer in
-    // place, expect the audit to fail, restore, expect it to pass.
-    let layer_key = probes.gate_layer_data();
-    let original = ctx.store.body(&layer_key).await?.ok_or_else(|| {
-        GateError::Failure("gate layer bytes missing before the audit self-test".into())
-    })?;
-    ctx.store
-        .objects
-        .put(&layer_key, Bytes::from_static(b"corrupted layer bytes"))
-        .await?;
-    ensure(ctx.registry.audit_digests(1).await.is_err(), || {
-        "the digest audit failed to detect corrupted layer bytes".to_string()
-    })?;
-    ctx.store
-        .objects
-        .put(&layer_key, Bytes::from(original))
-        .await?;
-
-    ctx.registry.audit_digests(AUDIT_FLOOR).await?;
+    audit_catches(ctx, &probes.gate_layer_data()).await?;
     println!(
         "GATE corruption: PASS (counters pinned, {} end-states verified, blast radius clean, \
          decoys alive, prune sweeps pinned both sides of the window, audit teeth proven)",
@@ -224,9 +260,30 @@ pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
     Ok(())
 }
 
+/// Audit self-test: the digest audit must actually detect corruption, or
+/// every audit pass in these gates is vacuous. Corrupts one tagged layer at
+/// `layer_key`, expects the audit to fail, restores, expects it to pass.
+pub async fn audit_catches(ctx: &GateContext, layer_key: &str) -> GateResult<()> {
+    let original = ctx.store.body(layer_key).await?.ok_or_else(|| {
+        GateError::Failure("gate layer bytes missing before the audit self-test".into())
+    })?;
+    ctx.store
+        .objects
+        .put(layer_key, Bytes::from_static(b"corrupted layer bytes"))
+        .await?;
+    ensure(ctx.registry.audit_digests(1).await.is_err(), || {
+        "the digest audit failed to detect corrupted layer bytes".to_string()
+    })?;
+    ctx.store
+        .objects
+        .put(layer_key, Bytes::from(original))
+        .await?;
+    ctx.registry.audit_digests(AUDIT_FLOOR).await
+}
+
 /// Run 1: every independent defect class must be counted exactly, and the
 /// always-on job sweep must reap exactly the two config orphans.
-async fn pin_first_run(ctx: &GateContext) -> GateResult<()> {
+pub async fn pin_first_run(ctx: &GateContext, expected_corrupt: u64) -> GateResult<()> {
     let run1_log = ctx
         .runner
         .run_logged(&["scrub"], &ctx.state_dir.join("scrub-1.log"))
@@ -235,7 +292,7 @@ async fn pin_first_run(ctx: &GateContext) -> GateResult<()> {
     println!("{run1}");
     for (what, actual, expected) in [
         ("quarantined", run1.quarantined, EXPECTED_QUARANTINED),
-        ("corrupt-deleted", run1.corrupt, EXPECTED_CORRUPT),
+        ("corrupt-deleted", run1.corrupt, expected_corrupt),
         ("failures", run1.failures, EXPECTED_FAILURES_RUN1),
     ] {
         ensure(actual == expected, || {
@@ -288,13 +345,7 @@ async fn pin_repairs(ctx: &GateContext, probes: &Probes, baseline: &Snapshot) ->
             format!("defect artifact survived: {gone}")
         })?;
     }
-    for alien in probes.aliens() {
-        let quarantined = format!("_lost_and_found/{}", alien.key);
-        let body = ctx.store.body(&quarantined).await?;
-        ensure(body.as_deref() == Some(alien.body.as_bytes()), || {
-            format!("quarantined bytes wrong for {}", alien.key)
-        })?;
-    }
+    pin_quarantine(ctx, probes).await?;
     // Gate2's pin on the shared config blob is its per-referrer reference
     // entry, which a repair run must leave in place.
     ensure(
@@ -317,17 +368,10 @@ async fn pin_repairs(ctx: &GateContext, probes: &Probes, baseline: &Snapshot) ->
     // Blast radius: the diff against the pre-seed baseline may only touch
     // the seeded prefixes; anything else means scrub damaged innocent data.
     let after_repair = ctx.snapshot_to("snap-after-repair").await?;
-    let prefixes = probes.blast_prefixes();
-    let out_of_radius: Vec<String> = snapshot_diff(baseline, &after_repair)
-        .into_iter()
-        .filter(|key| !prefixes.iter().any(|prefix| key.starts_with(prefix)))
-        .collect();
-    ensure(out_of_radius.is_empty(), || {
-        format!(
-            "repairs touched keys outside the blast radius:\n{}",
-            report_keys(&out_of_radius)
-        )
-    })?;
+    ensure_within(
+        snapshot_diff(baseline, &after_repair),
+        &probes.blast_prefixes(),
+    )?;
 
     // Decoy survival: the fresh in-flight upload session must still be alive.
     let decoy = ctx
@@ -338,7 +382,34 @@ async fn pin_repairs(ctx: &GateContext, probes: &Probes, baseline: &Snapshot) ->
         format!("decoy in-flight upload was damaged (status {decoy})")
     })?;
 
-    // Both gate images must be fully pullable, content-verified.
+    pin_served(ctx, probes).await
+}
+
+/// Every alien key moved to the quarantine with its bytes.
+pub async fn pin_quarantine(ctx: &GateContext, probes: &Probes) -> GateResult<()> {
+    for alien in probes.aliens() {
+        let quarantined = format!("_lost_and_found/{}", alien.key);
+        let body = ctx.store.body(&quarantined).await?;
+        ensure(body.as_deref() == Some(alien.body.as_bytes()), || {
+            format!("quarantined bytes wrong for {}", alien.key)
+        })?;
+    }
+    Ok(())
+}
+
+/// Fails if any of the `touched` keys is below none of the `prefixes`.
+pub fn ensure_within(mut touched: Vec<String>, prefixes: &[String]) -> GateResult<()> {
+    touched.retain(|key| !prefixes.iter().any(|prefix| key.starts_with(prefix)));
+    ensure(touched.is_empty(), || {
+        format!(
+            "repairs touched keys outside the blast radius:\n{}",
+            report_keys(&touched)
+        )
+    })
+}
+
+/// Both gate images are fully pullable, content-verified.
+pub async fn pin_served(ctx: &GateContext, probes: &Probes) -> GateResult<()> {
     for (ns, layer_digest) in [
         (GATE_NS, &probes.gate_layer_digest),
         (GATE2_NS, &probes.gate2_layer_digest),
@@ -353,11 +424,9 @@ async fn pin_repairs(ctx: &GateContext, probes: &Probes, baseline: &Snapshot) ->
     Ok(())
 }
 
-/// The prune window pinned on both sides, then the collector reclaiming the
-/// bytes prune revoked.
-async fn pin_prune_window(ctx: &GateContext, probes: &Probes) -> GateResult<()> {
-    // Prune window pin: a session backdated past the window is reaped, the
-    // fresh decoy survives.
+/// Seeds an upload of the former layout that nobody went on with for longer
+/// than the default window of prune, and returns the key of its session.
+pub async fn seed_aged_session(ctx: &GateContext) -> GateResult<String> {
     let old_ts = (Utc::now() - TimeDelta::hours(2))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
@@ -379,6 +448,15 @@ async fn pin_prune_window(ctx: &GateContext, probes: &Probes) -> GateResult<()> 
             Bytes::from_static(b"stale upload bytes"),
         )
         .await?;
+    Ok(session_json)
+}
+
+/// The prune window pinned on both sides, then the collector reclaiming the
+/// bytes prune revoked.
+async fn pin_prune_window(ctx: &GateContext, probes: &Probes) -> GateResult<()> {
+    // Prune window pin: a session backdated past the window is reaped, the
+    // fresh decoy survives.
+    let session_json = seed_aged_session(ctx).await?;
     ctx.runner
         .run_logged(&["prune"], &ctx.state_dir.join("prune.log"))
         .await?;
@@ -462,6 +540,7 @@ async fn pin_prune_window(ctx: &GateContext, probes: &Probes) -> GateResult<()> 
 /// SIGKILL mid-scrub three times, then require convergence and full content
 /// integrity.
 pub async fn chaos(ctx: &GateContext) -> GateResult<()> {
+    ctx.settle().await?;
     let mut backlog = CHAOS_BACKLOG;
     for round in 1..=CHAOS_ROUNDS {
         while !kill_mid_scrub(ctx, round, backlog).await? {
@@ -533,7 +612,7 @@ pub async fn populate(ctx: &GateContext, images: usize) -> GateResult<()> {
 /// repository: prune retains grant-only blobs by design when no policy is
 /// configured, so gating the retention-grant sweep needs one to enforce.
 /// Written under the state dir; absolute so the docker mode can mount it.
-fn write_retention_config(ctx: &GateContext) -> GateResult<String> {
+pub fn write_retention_config(ctx: &GateContext) -> GateResult<String> {
     let mut config = read_to_string(ctx.runner.config_path())?;
     config.push_str(
         "\n[repository.\"conformance\".retention_policy]\nrules = ['image.tag != null']\n",
@@ -544,7 +623,7 @@ fn write_retention_config(ctx: &GateContext) -> GateResult<String> {
     Ok(absolute.to_string_lossy().into_owned())
 }
 
-fn report_keys(keys: &[String]) -> String {
+pub fn report_keys(keys: &[String]) -> String {
     let mut lines: Vec<&str> = keys
         .iter()
         .take(DIFF_REPORT_LIMIT)

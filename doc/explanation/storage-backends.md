@@ -52,7 +52,7 @@ Angos separates storage into two logical stores:
 | Store              | Contents                                | Size       | Access Pattern          |
 |--------------------|-----------------------------------------|------------|-------------------------|
 | **Blob Store**     | Layers, configs, manifest bodies        | Large (GB) | Sequential read/write   |
-| **Metadata Store** | Manifest links, tags, blob-index reference keys | Small (KB) | Random access, frequent |
+| **Metadata Store** | Manifest bodies and links, tags, blob-index reference keys | Small (KB) | Random access, frequent |
 
 By default, both use the same backend. You can configure them independently:
 
@@ -109,7 +109,7 @@ root_dir = "/var/registry/data"  # Can be same as blob store
 - Single-instance only: no multi-replica support without a shared storage
 - No built-in redundancy or high availability
 - Shared filesystem (NFS, EFS) not recommended for production (see below)
-- Completing a blob upload copies its bytes into place, a reflink on XFS or btrfs but a full second write on ext4
+- Completing a blob upload copies its bytes into place, a reflink on XFS or btrfs but a full second write on ext4, unless the store keeps [blobs in place](#blobs-in-place)
 
 ### Durability Options
 
@@ -207,6 +207,19 @@ Shared filesystems (NFS, EFS) defeat Angos's stateless design and are not recomm
 - **Scaling issues**: metadata round-trips worsen as replicas increase
 
 For multi-replica deployments, use S3 instead: conditional writes give the queue its atomic claim keys with no additional infrastructure.
+
+---
+
+## Blobs in Place
+
+By default, an upload collects its bytes at a key of its own, and completing it
+copies them to the blob's digest. With
+[`[global] in_place_blobs`](../reference/configuration.md#in_place_blobs), an upload
+writes them once, where they stay, on either backend. Completing an upload copies
+nothing, and the servers reclaim unused blobs while they serve instead of leaving
+them to `angos scrub`. The switch is permanent for the store and rules out going
+back to 1.14; see [Switching to Blobs in Place](../how-to/upgrade.md#switching-to-blobs-in-place)
+for the steps and [Architecture](architecture.md#blobs-in-place) for how it works.
 
 ---
 
@@ -319,7 +332,8 @@ During S3 upload completion, Angos copies the assembled upload object into the
 content-addressed blob path. Objects at or below `multipart_copy_threshold` use a
 single S3 `CopyObject`; larger objects use S3 multipart copy with ranged
 `UploadPartCopy` requests. This keeps large blob completion inside S3's supported
-copy limits without proxying blob bytes through Angos.
+copy limits without proxying blob bytes through Angos. A store that keeps
+[blobs in place](#blobs-in-place) needs no such copy.
 
 ---
 
@@ -390,6 +404,8 @@ Blob indexes separate metadata cleanup from blob data deletion. Manifest deletio
 links and may reclaim the manifest body itself, but config and layer blobs are retained while they
 are still owned by a namespace. Explicit blob deletion refuses digests that are still referenced by
 manifests; once the remaining references are gone, the final delete removes the shared blob data.
+A store that keeps [blobs in place](#blobs-in-place) records its blobs under `v2/own/` and `v2/use/`
+instead, and frees a layer once no manifest uses it, without an explicit delete.
 
 **Benefits:**
 
@@ -493,7 +509,9 @@ references the collector ages out, or a revision with no tag, which is the
 push-by-digest state.
 
 The one place a writer and a collector must agree is blob reclamation, and it
-is a marker protocol rather than a lock. A collector about to delete blob
+is a marker protocol rather than a lock. What follows describes the default
+layout; [Architecture](architecture.md#blobs-in-place) describes the protocol of a
+store that keeps blobs in place. A collector about to delete blob
 data publishes a run marker under `v2/gc/` whose key names the digest range
 it is working on, re-reads its own marker before the irreversible delete, and
 deletes the marker a few seconds afterwards rather than at once, so a writer
@@ -526,7 +544,13 @@ put-settle-verify sequence (with a logged warning) when it is not. A blob upload
 hasher checkpoint) under `v2/repositories/<namespace>/_uploads/<uuid>/`. Each
 chunk first takes a `chunk/<offset>` claim with the same create-if-absent, so of
 two `PATCH` requests at one offset only the first writes and the other answers
-`416 Range Not Satisfiable`;
+`416 Range Not Satisfiable`. A request renews its claim every few seconds, and
+gives it back when it fails. When a connection breaks or a server dies in the
+middle of a chunk, the client goes on at the offset the upload status gives, on
+any server. Its request takes the claim `takeover/<offset>.<n>`: at once when the
+first one was given back, else after it saw for about 20 seconds that nobody
+renews it. What the first request still writes may land late, so `complete` reads
+such an upload back and refuses bytes that do not match the digest;
 `complete` publishes exactly the verified bytes at its content-addressed key as
 an idempotent effect, and a crash mid-promotion leaves a re-drivable state that the caller's
 retry or scrub reconciles. A session with no `session.json` cannot complete, so

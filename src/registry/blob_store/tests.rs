@@ -9,8 +9,10 @@ use angos_storage::test_util::frame;
 
 use super::*;
 use crate::registry::Error;
-use crate::registry::keys::{DigestExt, NamespaceExt};
-use crate::registry::test_utils::{FSRegistryTestCase, RegistryTestCase, for_each_backend};
+use crate::registry::keys::{BlobId, DigestExt, LOST_AND_FOUND_PREFIX, NamespaceExt, UniqueId};
+use crate::registry::test_utils::{
+    BlobLayout, FSRegistryTestCase, RegistryTestCase, for_each_backend, for_each_backend_in,
+};
 
 /// Open a session in `namespace` and write `content` to it, hashed under
 /// `algorithm`, without completing it.
@@ -41,12 +43,18 @@ async fn stage(
 /// Seed `content` at its canonical blob path by driving the whole upload
 /// workflow, as production does.
 async fn seed_blob(store: &BlobStore, content: &[u8], algorithm: Algorithm) -> Digest {
-    let namespace = Namespace::new("test/setup").unwrap();
+    let namespace = Namespace::try_new("test/setup").unwrap();
     let session_id = UploadSessionId::generate();
     stage(store, &namespace, &session_id, content, algorithm).await;
     let expected = Digest::from_bytes(algorithm, content);
     store
-        .complete_upload(&namespace, &session_id, &expected, content.len() as u64)
+        .complete_upload(
+            &namespace,
+            &session_id,
+            &expected,
+            content.len() as u64,
+            Placement::Digest,
+        )
         .await
         .unwrap();
     expected
@@ -57,7 +65,7 @@ async fn stream_uploads() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
 
         let upload_ids: Vec<UploadSessionId> =
             (0..3).map(|_| UploadSessionId::generate()).collect();
@@ -82,6 +90,7 @@ async fn stream_uploads() {
                 upload_to_complete,
                 &completed_digest,
                 format!("Content for upload {upload_to_complete}").len() as u64,
+                Placement::Digest,
             )
             .await
             .unwrap();
@@ -101,7 +110,7 @@ async fn stream_uploads_skips_a_non_session_name() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::new("test-raw-upload").unwrap();
+        let namespace = &Namespace::try_new("test-raw-upload").unwrap();
         let session = UploadSessionId::generate();
         store
             .create_upload(namespace, &session, None)
@@ -163,7 +172,10 @@ async fn blob_reads() {
             test_content.len() as u64
         );
         for offset in [None, Some(10)] {
-            let (mut reader, size) = store.reader(&digest, offset).await.unwrap();
+            let (mut reader, size) = store
+                .reader_at(&digest, Placement::Digest, None, offset)
+                .await
+                .unwrap();
             assert_eq!(
                 size,
                 test_content.len() as u64,
@@ -186,7 +198,7 @@ async fn upload_operations() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::new("test-namespace").unwrap();
+        let namespace = &Namespace::try_new("test-namespace").unwrap();
         let session_id = UploadSessionId::generate();
         let test_content = b"Test upload content";
         let digest = Digest::sha256_of_bytes(test_content);
@@ -205,14 +217,14 @@ async fn upload_operations() {
         assert!(Utc::now().signed_duration_since(summary.started_at) < Duration::hours(1));
 
         store
-            .complete_upload(namespace, &session_id, &digest, len)
+            .complete_upload(namespace, &session_id, &digest, len, Placement::Digest)
             .await
             .unwrap();
         assert_eq!(store.read(&digest).await.unwrap(), test_content);
         assert!(store.upload_summary(namespace, &session_id).await.is_err());
 
         let rerun = store
-            .complete_upload(namespace, &session_id, &digest, len)
+            .complete_upload(namespace, &session_id, &digest, len, Placement::Digest)
             .await;
         assert!(
             matches!(rerun, Err(Error::BlobUploadUnknown)),
@@ -241,7 +253,7 @@ async fn repeated_promotion_converges() {
         assert_eq!(first, second, "identical content must map to one blob");
         assert_eq!(store.read(&first).await.unwrap(), content);
 
-        let namespace = Namespace::new("test/setup").unwrap();
+        let namespace = Namespace::try_new("test/setup").unwrap();
         let uploads: Vec<UploadSessionId> = store
             .stream_uploads(&namespace)
             .try_collect()
@@ -263,7 +275,7 @@ async fn session_state_is_one_json_record() {
     let tc = FSRegistryTestCase::new();
     let store = tc.blob_store();
     let store = store.as_ref();
-    let namespace = &Namespace::new("session-single-record").unwrap();
+    let namespace = &Namespace::try_new("session-single-record").unwrap();
     let session_id = &UploadSessionId::generate();
     store
         .create_upload(namespace, session_id, None)
@@ -300,7 +312,13 @@ async fn session_state_is_one_json_record() {
     let content = b"onetwothreefour";
     let digest = Digest::sha256_of_bytes(content);
     store
-        .complete_upload(namespace, session_id, &digest, content.len() as u64)
+        .complete_upload(
+            namespace,
+            session_id,
+            &digest,
+            content.len() as u64,
+            Placement::Digest,
+        )
         .await
         .unwrap();
     assert_eq!(store.read(&digest).await.unwrap(), content);
@@ -314,6 +332,50 @@ async fn session_state_is_one_json_record() {
         leftover.is_empty(),
         "completion must leave no session keys: {leftover:?}"
     );
+}
+
+/// A scrub of 1.14 does not know the claims of the chunks and moves them away
+/// while the upload is open.
+#[tokio::test]
+async fn an_upload_finishes_without_the_claims_of_its_chunks() {
+    for_each_backend_in(&[BlobLayout::Former], async |tc| {
+        let store = tc.blob_store();
+        let namespace = &Namespace::try_new("test/claims").unwrap();
+        let session_id = &UploadSessionId::generate();
+        let created = store.create_upload(namespace, session_id, None).await;
+        let mut record = created.unwrap();
+        let claims = format!("{}/chunk", namespace.upload_container_path(session_id));
+        let mut content = Vec::new();
+        for chunk in [&b"one"[..], b"two", b"three"] {
+            let body = Box::new(Cursor::new(chunk.to_vec()));
+            store
+                .append_upload(namespace, session_id, record, body, None)
+                .await
+                .unwrap();
+            let claim = format!("{claims}/{}", content.len());
+            store
+                .object
+                .move_object(&claim, &format!("{LOST_AND_FOUND_PREFIX}/{claim}"))
+                .await
+                .unwrap();
+            content.extend_from_slice(chunk);
+            record = store.read_session(namespace, session_id).await.unwrap();
+        }
+
+        let digest = Digest::sha256_of_bytes(&content);
+        store
+            .complete_upload(
+                namespace,
+                session_id,
+                &digest,
+                content.len() as u64,
+                Placement::Digest,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.read(&digest).await.unwrap(), content);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -330,7 +392,9 @@ async fn a_truncated_blob_reads_as_unknown() {
         assert!(matches!(store.size(&digest).await, Err(Error::BlobUnknown)));
         assert!(matches!(store.read(&digest).await, Err(Error::BlobUnknown)));
         assert!(matches!(
-            store.reader(&digest, None).await,
+            store
+                .reader_at(&digest, Placement::Digest, None, None)
+                .await,
             Err(Error::BlobUnknown)
         ));
     })
@@ -379,7 +443,7 @@ async fn complete_upload_rejects_size_divergence() {
         let store = tc.blob_store();
         let store = store.as_ref();
         let tail = b"orphaned tail".to_vec();
-        let namespace = Namespace::new("test/divergence").unwrap();
+        let namespace = Namespace::try_new("test/divergence").unwrap();
         let session_id = UploadSessionId::generate();
         let content = b"hashed prefix";
         stage(store, &namespace, &session_id, content, Algorithm::Sha256).await;
@@ -394,7 +458,13 @@ async fn complete_upload_rejects_size_divergence() {
 
         let digest = Digest::sha256_of_bytes(content);
         let result = store
-            .complete_upload(&namespace, &session_id, &digest, content.len() as u64)
+            .complete_upload(
+                &namespace,
+                &session_id,
+                &digest,
+                content.len() as u64,
+                Placement::Digest,
+            )
             .await;
 
         assert!(
@@ -417,7 +487,7 @@ async fn append_fails_closed_on_size_divergence() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::new("test/append-divergence").unwrap();
+        let namespace = &Namespace::try_new("test/append-divergence").unwrap();
         let session_id = &UploadSessionId::generate();
         store
             .create_upload(namespace, session_id, None)
@@ -463,6 +533,39 @@ async fn append_fails_closed_on_size_divergence() {
             ),
             "the failed session must be gone"
         );
+    })
+    .await;
+}
+
+/// A failed append may leave more bytes than the upload wrote.
+#[tokio::test]
+async fn a_placed_blob_reads_at_its_recorded_size() {
+    for_each_backend(async |tc| {
+        let store = tc.blob_store();
+        let digest = Digest::sha256_of_bytes(b"layer");
+        let placement = Placement::Id(BlobId::from(UniqueId::generate()));
+        store
+            .object_store()
+            .put(&placement.path(&digest), Bytes::from_static(b"layer, junk"))
+            .await
+            .unwrap();
+
+        for (start, expected) in [(None, "layer"), (Some(2), "yer")] {
+            let (mut reader, size) = store
+                .reader_at(&digest, placement, Some(5), start)
+                .await
+                .unwrap();
+            let mut body = String::new();
+            reader.read_to_string(&mut body).await.unwrap();
+            assert_eq!((body.as_str(), size), (expected, 5));
+        }
+        let missing = store.reader_at(&digest, placement, Some(12), None).await;
+        let missing = missing.err();
+        assert!(matches!(missing, Some(Error::BlobUnknown)), "{missing:?}");
+
+        store.delete_at(&digest, placement).await.unwrap();
+        let size = store.size_at(&digest, placement).await;
+        assert!(matches!(size, Err(Error::BlobUnknown)), "{size:?}");
     })
     .await;
 }

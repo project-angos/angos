@@ -3,7 +3,7 @@
 //! a file holds once decoded. All read under the blob's ownership check, since
 //! a listing tells what the bytes hold.
 
-use std::io::{self, Cursor, Read, Write};
+use std::io::{Cursor, Error as IoError, ErrorKind, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +29,7 @@ use angos_oci::{Digest, Namespace};
 
 use crate::jobs::Queue;
 use crate::layer::{self, IndexLayerPayload, Indexed, Listing, elf, pem};
+use crate::registry::holding::Hold;
 use crate::registry::{Error, Registry};
 
 /// The boxed reader a layer file streams through. The gzip decode path is
@@ -69,19 +70,19 @@ impl Registry {
         // Any reader can name any layer the upstream has, so without an index
         // policy a request starts neither a fetch nor a job.
         let indexes = upstream.is_none_or(|repository| repository.index.is_some());
-        if !self.can_read_local(&namespace, &digest).await? {
+        let Some(hold) = self.local_hold(&namespace, &digest).await? else {
             // A pull-through namespace reads only what it fetched; the upstream
             // decides the rest, as it does for a blob GET.
             let upstream = upstream.filter(|_| indexes).ok_or(Error::BlobUnknown)?;
             upstream.head_blob(&[], &namespace, &digest).await?;
             self.dispatch_cache_fill(&namespace, &digest).await;
             return Ok(LayerEntries::Indexing);
-        }
+        };
         let Some(listing) = self.metadata_store.read_listing(&digest).await? else {
             if !indexes {
                 return Err(Error::BlobUnknown);
             }
-            match self.blob_store.size(&digest).await {
+            match self.blob_store.size_at(&digest, hold.placement()).await {
                 Ok(_) => {}
                 // Owned but the bytes are gone: fetch them again, and a later
                 // poll indexes them.
@@ -105,62 +106,88 @@ impl Registry {
         };
         let listing = match listing {
             Indexed::Listing(listing) => listing,
-            Indexed::Unindexable { reason } => return Err(Error::Unindexable(reason)),
+            Indexed::Unindexable { reason, .. } => return Err(Error::Unindexable(reason)),
         };
-        // An older version's listing serves as it is while a job walks the layer
-        // again, unless another did first.
-        if listing.is_outdated() && indexes {
-            self.dispatch_index(&namespace, &digest).await;
-        }
+        let known = |tag: &str| if_none_match.iter().any(|seen| seen == tag || seen == "*");
         // A digest's listing changes only with the version that indexed it.
-        let tag = format!("\"{digest}-{}\"", listing.version);
-        let etag = format!("W/{tag}");
-        if if_none_match.iter().any(|seen| *seen == tag || seen == "*") {
-            return Ok(LayerEntries::NotModified { etag });
+        let mut tag = format!("\"{digest}-{}\"", listing.version);
+        let mut stored = None;
+        if !listing.is_outdated() {
+            if known(&tag) {
+                return Ok(LayerEntries::NotModified {
+                    etag: format!("W/{tag}"),
+                });
+            }
+            stored = self.metadata_store.read_listing_body(&digest).await?;
+            if stored.is_none() {
+                // The answer made from the chunks says that it is being refreshed,
+                // so it must not share the tag of the body the job stores next.
+                tag = format!("\"{digest}-chunks\"");
+            }
         }
+        let etag = format!("W/{tag}");
         // Megabytes to serialize, compress or inflate: off the async threads.
-        let body = if listing.is_outdated() {
-            // Every chunk: the web UI merges whole layers.
-            let entries: Vec<LayerEntry> = stream::iter(0..listing.chunks.len())
-                .map(|chunk| self.metadata_store.read_entries(&digest, chunk))
-                .buffered(self.config.listing_read_concurrency.get())
-                .try_concat()
-                .await?;
-            let listing = LayerListing {
-                refreshing: indexes,
-                compressed: listing.compressed,
-                uncompressed_size: listing.uncompressed_size,
-                entries,
-            };
-            spawn_blocking(move || encode(&listing, gzip))
-                .await
-                .map_err(|e| Error::Internal(e.to_string()))??
-        } else if gzip {
-            let (reader, size) = self.metadata_store.read_listing_body(&digest).await?;
-            return Ok(LayerEntries::Ready {
-                body: Box::pin(reader),
-                size,
-                gzip,
-                etag,
-            });
-        } else {
+        let body = match stored {
+            // An older version's listing serves as it is while a job walks the
+            // layer again, unless another did first, and so does one whose body
+            // is gone.
+            None => {
+                if indexes {
+                    self.dispatch_index(&namespace, &digest).await;
+                }
+                if known(&tag) {
+                    return Ok(LayerEntries::NotModified { etag });
+                }
+                let listing = self.merged_chunks(&digest, &listing, indexes).await?;
+                spawn_blocking(move || encode(&listing, gzip))
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))??
+            }
+            Some((reader, size)) if gzip => {
+                return Ok(LayerEntries::Ready {
+                    body: Box::pin(reader),
+                    size,
+                    gzip,
+                    etag,
+                });
+            }
             // Inflates the JSON whole in memory, for a client refusing gzip,
             // which no browser is.
-            let (reader, _) = self.metadata_store.read_listing_body(&digest).await?;
-            spawn_blocking(move || {
+            Some((reader, _)) => spawn_blocking(move || {
                 let mut json = Vec::new();
                 GzDecoder::new(SyncIoBridge::new(reader))
                     .read_to_end(&mut json)
                     .map(|_| json)
             })
             .await
-            .map_err(|e| Error::Internal(e.to_string()))??
+            .map_err(|e| Error::Internal(e.to_string()))??,
         };
         Ok(LayerEntries::Ready {
             size: body.len() as u64,
             body: Box::pin(Cursor::new(body)),
             gzip,
             etag,
+        })
+    }
+
+    /// What to serve for want of a body. Every chunk: the web UI merges whole
+    /// layers.
+    async fn merged_chunks(
+        &self,
+        digest: &Digest,
+        listing: &Listing,
+        refreshing: bool,
+    ) -> Result<LayerListing, Error> {
+        let entries: Vec<LayerEntry> = stream::iter(0..listing.chunks.len())
+            .map(|chunk| self.metadata_store.read_entries(digest, chunk))
+            .buffered(self.config.listing_read_concurrency.get())
+            .try_concat()
+            .await?;
+        Ok(LayerListing {
+            refreshing,
+            compressed: listing.compressed,
+            uncompressed_size: listing.uncompressed_size,
+            entries,
         })
     }
 
@@ -177,7 +204,7 @@ impl Registry {
             download,
             range,
         } = request;
-        let (listing, entry) = self.file_entry(&namespace, &digest, &path).await?;
+        let (hold, listing, entry) = self.file_entry(&namespace, &digest, &path).await?;
         let range = match range {
             Some(range) => range.resolve(entry.size)?,
             None => None,
@@ -204,7 +231,9 @@ impl Registry {
                 content_type
             };
 
-        let reader = self.stream_reader(&digest, &listing, offset, size).await?;
+        let reader = self
+            .stream_reader(&digest, hold, &listing, offset, size)
+            .await?;
         Ok(LayerFile {
             path,
             content_type,
@@ -228,14 +257,14 @@ impl Registry {
             digest,
             path,
         } = request;
-        let (listing, entry) = self.file_entry(&namespace, &digest, &path).await?;
+        let (hold, listing, entry) = self.file_entry(&namespace, &digest, &path).await?;
         let read = |offset: u64, length: u64| {
             // As many bytes as the file holds past `offset`, at most `length`.
             let size = length.min(entry.size.saturating_sub(offset));
             let (digest, listing) = (&digest, &listing);
             async move {
                 let mut bytes = Vec::new();
-                self.stream_reader(digest, listing, entry.offset + offset, size)
+                self.stream_reader(digest, hold, listing, entry.offset + offset, size)
                     .await?
                     .read_to_end(&mut bytes)
                     .await?;
@@ -263,17 +292,16 @@ impl Registry {
         Ok(LayerFileDetails::default())
     }
 
-    /// The layer's listing and the entry whose bytes `path` names: a file, or
-    /// the file a hard link points at.
+    /// How the namespace holds the layer, its listing, and the entry whose
+    /// bytes `path` names: a file, or the file a hard link points at.
     async fn file_entry(
         &self,
         namespace: &Namespace,
         digest: &Digest,
         path: &str,
-    ) -> Result<(Listing, LayerEntry), Error> {
-        if !self.can_read_local(namespace, digest).await? {
-            return Err(Error::BlobUnknown);
-        }
+    ) -> Result<(Hold, Listing, LayerEntry), Error> {
+        let hold = self.local_hold(namespace, digest).await?;
+        let hold = hold.ok_or(Error::BlobUnknown)?;
         let Some(Indexed::Listing(listing)) = self.metadata_store.read_listing(digest).await?
         else {
             return Err(Error::NotFound);
@@ -293,7 +321,7 @@ impl Registry {
             }
             _ => None,
         };
-        Ok((listing, entry.ok_or(Error::NotFound)?))
+        Ok((hold, listing, entry.ok_or(Error::NotFound)?))
     }
 
     /// The last entry at `path` that `wanted` takes, read out of the one chunk
@@ -322,6 +350,7 @@ impl Registry {
     async fn stream_reader(
         &self,
         digest: &Digest,
+        hold: Hold,
         listing: &Listing,
         offset: u64,
         size: u64,
@@ -329,8 +358,12 @@ impl Registry {
         if size == 0 {
             return Ok(Box::pin(empty()));
         }
+        let read = |start| {
+            self.blob_store
+                .reader_at(digest, hold.placement(), hold.size(), Some(start))
+        };
         if !listing.compressed {
-            let (reader, _) = self.blob_store.reader(digest, Some(offset)).await?;
+            let (reader, _) = read(offset).await?;
             return Ok(Box::pin(reader.take(size)));
         }
         // Only the chunk of checkpoints holding the one nearest `offset` is read.
@@ -354,19 +387,19 @@ impl Registry {
             .acquire_owned()
             .await
             .map_err(|e| Error::Internal(e.to_string()))?;
-        let (reader, _) = self.blob_store.reader(digest, Some(start)).await?;
+        let (reader, _) = read(start).await?;
         // The inflater is blocking; its output crosses to the response
         // through a bounded channel, so a slow client holds the decode back
         // rather than filling memory, and a gone or stalled client ends it.
-        let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(4);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(4);
         let runtime = Handle::current();
         spawn_blocking(move || {
             // Held here so a dropped request keeps its permit until the decode ends.
             let _permit = permit;
             let send = |chunk| match runtime.block_on(timeout(DECODE_STALL, tx.send(chunk))) {
-                Ok(sent) => sent.map_err(|_| io::Error::other("the client went away")),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
+                Ok(sent) => sent.map_err(|_| IoError::other("the client went away")),
+                Err(_) => Err(IoError::new(
+                    ErrorKind::TimedOut,
                     "the client stopped reading",
                 )),
             };

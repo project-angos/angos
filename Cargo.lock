@@ -284,6 +284,8 @@ dependencies = [
  "bytesize",
  "chrono",
  "futures-util",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -751,6 +753,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
 ]

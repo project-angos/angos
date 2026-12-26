@@ -9,21 +9,22 @@
 //! [`MetadataStore::can_read`] serve the callers that read absence as
 //! "nothing references it".
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::ready;
 use std::ops::ControlFlow;
 use std::time::Instant;
 
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::future::try_join;
-use futures_util::stream::{self, TryStreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tracing::instrument;
 
 use angos_oci::{Digest, Namespace, namespace_belongs_to};
 use angos_storage::Error as StorageError;
 
 use crate::registry::Error;
-use crate::registry::keys::DigestExt;
+use crate::registry::keys::{DigestExt, OwnEntry, parse_holder_key};
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 
 /// The reference keys a bounded namespace lookup lists per page: a namespace
@@ -36,12 +37,12 @@ pub type BlobIndex = HashMap<Namespace, HashSet<LinkKind>>;
 
 impl MetadataStore {
     /// `namespace`'s `!r/` reference entries for `digest`.
-    async fn listed_ref_entries(
+    pub async fn listed_ref_entries(
         &self,
         namespace: &Namespace,
         digest: &Digest,
-    ) -> Result<HashSet<LinkKind>, Error> {
-        let mut links = HashSet::new();
+    ) -> Result<Vec<LinkKind>, Error> {
+        let mut links = Vec::new();
         let dir = digest.blob_ref_namespace_dir(namespace);
         let mut entries = self.object_store().list_all(&dir);
         while let Some(entry) = entries.try_next().await? {
@@ -172,65 +173,102 @@ impl MetadataStore {
     /// counts only while [`Self::reference_backed`] vouches for it, or a stale
     /// manifest reference would resurrect a blob the namespace deleted.
     pub async fn can_read(&self, namespace: &Namespace, digest: &Digest) -> Result<bool, Error> {
-        if self.owns(namespace, digest).await? {
-            return Ok(true);
-        }
-        for entry in &self.listed_ref_entries(namespace, digest).await? {
-            if self.reference_backed(namespace, entry, digest).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.owns(namespace, digest).await?
+            || self.has_backed_reference(namespace, digest).await?)
     }
 
-    /// The first `limit` local namespaces referencing `digest`, in name order;
-    /// empty when none do.
+    /// Whether [`Self::reference_backed`] vouches for one of `namespace`'s
+    /// reference entries for `digest`, its `own` key aside.
+    pub async fn has_backed_reference(
+        &self,
+        namespace: &Namespace,
+        digest: &Digest,
+    ) -> Result<bool, Error> {
+        let entries = self.listed_ref_entries(namespace, digest).await?;
+        let looks: Vec<_> = entries
+            .iter()
+            .map(|entry| self.reference_backed(namespace, entry, digest))
+            .collect();
+        stream::iter(looks)
+            .buffer_unordered(self.settings.reference_write_concurrency.get())
+            .try_any(ready)
+            .await
+    }
+
+    /// The first `limit` local namespaces referencing `digest`, or holding it by
+    /// a grant, in name order; empty when none do.
     pub async fn referencing_namespaces(
         &self,
         digest: &Digest,
         limit: usize,
     ) -> Result<Vec<Namespace>, Error> {
-        let mut namespaces: Vec<Namespace> = Vec::new();
+        let mut namespaces = BTreeSet::new();
         self.visit_referencing_namespaces(digest, None, |namespace| {
-            if namespaces.last() != Some(&namespace) {
-                namespaces.push(namespace);
+            namespaces.insert(namespace.clone());
+            if namespaces.len() > limit {
+                namespaces.pop_last();
             }
-            if namespaces.len() == limit {
+            // The rest of this walk sorts after every name kept so far.
+            if namespaces.len() == limit && namespaces.last() <= Some(&namespace) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
             }
         })
         .await?;
-        Ok(namespaces)
+        Ok(namespaces.into_iter().collect())
     }
 
     /// Passes the namespace of each reference key on `digest` to `visit`, in
-    /// name order from `after`, until it breaks. Keys list in namespace order,
-    /// since the `!` ending a namespace sorts below every character one holds,
-    /// so each page resumes past the last namespace it reached: one
-    /// referencing the blob through thousands of manifests costs a page, not a
-    /// read through.
+    /// name order from `after`, until it breaks. On a store that has switched,
+    /// the holders by a grant follow in a second walk, in name order again,
+    /// which a break in the first one does not prevent.
     async fn visit_referencing_namespaces(
         &self,
         digest: &Digest,
-        mut after: Option<String>,
+        after: Option<String>,
         mut visit: impl FnMut(Namespace) -> ControlFlow<()>,
     ) -> Result<(), Error> {
-        let dir = digest.blob_ref_dir();
+        let referencing = |key: &str| Namespace::try_new(&digest.parse_blob_ref(key)?.0).ok();
+        self.visit_namespaces_below(
+            &digest.blob_ref_dir(),
+            referencing,
+            after.clone(),
+            &mut visit,
+        )
+        .await?;
+        if self.switched().await {
+            let granted = |key: &str| match parse_holder_key(key)? {
+                (namespace, OwnEntry::Grant { .. }) => Some(namespace),
+                _ => None,
+            };
+            self.visit_namespaces_below(&digest.own_dir(), granted, after, &mut visit)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Passes the namespaces `parse` reads in the keys of `dir` to `visit`.
+    /// They list in namespace order, since the `!` ending a namespace sorts
+    /// below every character one holds, so each page resumes past the last
+    /// namespace it reached: one referencing the blob through thousands of
+    /// manifests costs a page, not a read through.
+    async fn visit_namespaces_below(
+        &self,
+        dir: &str,
+        parse: impl Fn(&str) -> Option<Namespace>,
+        mut after: Option<String>,
+        visit: &mut impl FnMut(Namespace) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
         loop {
             let page = self
                 .object_store()
-                .list_after(&dir, REF_PAGE, None, after.take())
+                .list_after(dir, REF_PAGE, None, after.take())
                 .await?;
             for key in &page.items {
-                let Some((raw, _)) = digest.parse_blob_ref(key) else {
-                    continue;
-                };
-                let Ok(namespace) = Namespace::new(&raw) else {
-                    continue;
-                };
-                if visit(namespace).is_break() {
+                if let Some(namespace) = parse(key)
+                    && visit(namespace).is_break()
+                {
                     return Ok(());
                 }
             }
@@ -247,7 +285,7 @@ impl MetadataStore {
     }
 
     /// The first namespace `accepts` keeps, in name order, among `repository`
-    /// and those under it referencing `digest`.
+    /// and those under it referencing `digest`, or holding it by a grant.
     pub async fn referencing_namespace_in(
         &self,
         digest: &Digest,
@@ -258,7 +296,7 @@ impl MetadataStore {
         let end = format!("{repository}0");
         let mut found = None;
         self.visit_referencing_namespaces(digest, Some(repository.to_string()), |namespace| {
-            if namespace.as_ref() >= end.as_str() {
+            if found.is_some() || namespace.as_ref() >= end.as_str() {
                 return ControlFlow::Break(());
             }
             if namespace_belongs_to(&namespace, repository) && accepts(&namespace) {
@@ -283,7 +321,7 @@ impl MetadataStore {
             let Some((raw, link)) = digest.parse_blob_ref(&key) else {
                 continue;
             };
-            let Ok(namespace) = Namespace::new(&raw) else {
+            let Ok(namespace) = Namespace::try_new(&raw) else {
                 continue;
             };
             index.entry(namespace).or_default().insert(link);
@@ -310,7 +348,8 @@ impl MetadataStore {
                     .await?,
             )
         };
-        let (owned, mut links) = try_join(own, self.listed_ref_entries(namespace, digest)).await?;
+        let (owned, links) = try_join(own, self.listed_ref_entries(namespace, digest)).await?;
+        let mut links = HashSet::from_iter(links);
         if owned {
             links.insert(LinkKind::Blob(digest.clone()));
         }
@@ -329,18 +368,19 @@ impl MetadataStore {
         link: &LinkKind,
         blob: &Digest,
     ) -> Result<bool, Error> {
-        let backing = match link {
-            LinkKind::Tag(_) | LinkKind::Digest(_) | LinkKind::Referrer { .. } => link.clone(),
-            LinkKind::ReferencedBy(referrer) => LinkKind::Digest(referrer.clone()),
+        match link {
             // Ownership is answered before this, so an `own` key never
             // reaches here.
             LinkKind::Blob(_) => return Ok(false),
-        };
-        match self.read_link(namespace, &backing).await {
-            // The referring revision resolving is all a per-referrer entry needs.
-            Ok(metadata) => {
-                Ok(matches!(link, LinkKind::ReferencedBy(_)) || &metadata.target == blob)
+            // Asked of every manifest that ever named the blob, whose record
+            // holds its body.
+            LinkKind::ReferencedBy(referrer) => {
+                return self.revision_exists(namespace, referrer).await;
             }
+            LinkKind::Tag(_) | LinkKind::Digest(_) | LinkKind::Referrer { .. } => {}
+        }
+        match self.read_link(namespace, link).await {
+            Ok(metadata) => Ok(&metadata.target == blob),
             Err(Error::NotFound) => Ok(false),
             Err(e) => Err(e),
         }
@@ -388,7 +428,7 @@ impl MetadataStore {
                 Some(false) => {}
                 None => continue,
             }
-            let Ok(namespace) = Namespace::new(&raw) else {
+            let Ok(namespace) = Namespace::try_new(&raw) else {
                 // A key angos cannot address is left to quarantine, and
                 // pins until then.
                 return Ok(true);
@@ -458,10 +498,11 @@ mod tests {
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
     use crate::registry::Error;
+    use crate::registry::keys::{OwnEntry, Placement, ReclaimEntry, UniqueId};
     use crate::registry::metadata_store::{DEFAULT_REFERENCE_WRITE_CONCURRENCY, LinkKind};
     use crate::registry::test_utils::{
-        counting_metadata_store, create_link, drop_links, for_each_backend, fs_test_stack,
-        metadata_store_over, put_blob_direct,
+        BlobLayout, counting_metadata_store, create_link, drop_links, for_each_backend,
+        for_each_backend_in, fs_test_stack, metadata_store_over, put_blob_direct,
     };
 
     /// Records the most PUTs ever in flight at once.
@@ -504,7 +545,7 @@ mod tests {
             })
             .collect();
 
-        m.pin_references(&Namespace::new("pin-wave").unwrap(), &pins)
+        m.pin_references(&Namespace::try_new("pin-wave").unwrap(), &pins)
             .await
             .unwrap();
 
@@ -525,7 +566,7 @@ mod tests {
                     matches!(op, StoreOp::List { .. })
                 });
             let digest = Digest::sha256_of_bytes(b"a popular base layer");
-            let heavy = Namespace::new("ref-heavy").unwrap();
+            let heavy = Namespace::try_new("ref-heavy").unwrap();
             try_join_all((0..300).map(|i| {
                 let manifest = Digest::sha256_of_bytes(format!("manifest {i}").as_bytes());
                 let (m, heavy, digest) = (&m, &heavy, &digest);
@@ -538,7 +579,7 @@ mod tests {
             .unwrap();
             let names = ["ref-heavy", "ref-heavy-b", "ref-heavy/b", "ref-light"];
             for name in &names[1..] {
-                m.grant(&Namespace::new(name).unwrap(), &digest)
+                m.grant(&Namespace::try_new(name).unwrap(), &digest)
                     .await
                     .unwrap();
             }
@@ -546,22 +587,25 @@ mod tests {
                 namespaces.iter().map(ToString::to_string).collect()
             };
 
+            // Learning the layout lists too, once per process. A switched store
+            // has the grants to list as well.
+            let grants = usize::from(m.switched().await);
             lists.store(0, Ordering::SeqCst);
             let all = m.referencing_namespaces(&digest, 10).await.unwrap();
             assert_eq!(listed(all), names);
             assert_eq!(
                 lists.load(Ordering::SeqCst),
-                2,
+                2 + grants,
                 "the heavy namespace costs one page"
             );
             let first = m.referencing_namespaces(&digest, 2).await.unwrap();
             assert_eq!(listed(first), names[..2]);
-            let (heavy, heavy_b) = (&heavy, &Namespace::new("ref-heavy-b").unwrap());
+            let (heavy, heavy_b) = (&heavy, &Namespace::try_new("ref-heavy-b").unwrap());
             assert_eq!(
                 m.referencing_namespace_in(&digest, heavy, |namespace| namespace != heavy)
                     .await
                     .unwrap(),
-                Some(Namespace::new("ref-heavy/b").unwrap()),
+                Some(Namespace::try_new("ref-heavy/b").unwrap()),
                 "a name sharing only the prefix is no part of the repository"
             );
             assert_eq!(
@@ -574,18 +618,66 @@ mod tests {
         .await;
     }
 
+    /// The holders by a grant are found among those by a reference, in name
+    /// order. A mount still being checked holds nothing.
+    #[tokio::test]
+    async fn referencing_namespaces_count_those_holding_a_grant() {
+        for_each_backend_in(&[BlobLayout::InPlace], async |test_case| {
+            let m = test_case.metadata_store();
+            let digest = &Digest::sha256_of_bytes(b"a layer of either layout");
+            let repo = |name: &str| Namespace::try_new(name).unwrap();
+            let (placement, size) = (Placement::Id(UniqueId::generate().into()), 4);
+            for name in ["app/b", "app/d"] {
+                m.grant(&repo(name), digest).await.unwrap();
+            }
+            for name in ["app/a", "app/b", "app/c"] {
+                m.put_grant(&repo(name), digest, placement, size)
+                    .await
+                    .unwrap();
+            }
+            let id = UniqueId::generate();
+            let pending = OwnEntry::Pending {
+                id,
+                placement,
+                size,
+            };
+            m.put_own(&repo("app/0"), digest, &pending).await.unwrap();
+            let nonce = UniqueId::generate();
+            m.put_reclaim(digest, &ReclaimEntry { nonce, placement })
+                .await
+                .unwrap();
+
+            let holders = ["app/a", "app/b", "app/c", "app/d"].map(repo);
+            for limit in 1..6 {
+                assert_eq!(
+                    m.referencing_namespaces(digest, limit).await.unwrap(),
+                    holders[..limit.min(4)],
+                    "the first {limit}"
+                );
+            }
+            let app = &repo("app");
+            assert_eq!(
+                m.referencing_namespace_in(digest, app, |namespace| *namespace == holders[0])
+                    .await
+                    .unwrap(),
+                Some(holders[0].clone())
+            );
+        })
+        .await;
+    }
+
     /// A dropped tag stops resolving while its reference key stays for the
     /// collector, and the tags around it are untouched.
     #[tokio::test]
     async fn a_dropped_tag_goes_but_its_reference_key_stays() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("parallel-mixed-ns").unwrap();
+            let namespace = &Namespace::try_new("parallel-mixed-ns").unwrap();
             let digest_a = put_blob_direct(&test_case.blob_store(), b"content-a").await;
             let digest_b = put_blob_direct(&test_case.blob_store(), b"content-b").await;
             let (v1, v2) = (
-                LinkKind::Tag(Tag::new("v1").unwrap()),
-                LinkKind::Tag(Tag::new("v2").unwrap()),
+                LinkKind::Tag(Tag::try_new("v1").unwrap()),
+                LinkKind::Tag(Tag::try_new("v2").unwrap()),
             );
             create_link(&m, namespace, &v1, &digest_a).await;
             create_link(&m, namespace, &v2, &digest_b).await;
@@ -614,7 +706,7 @@ mod tests {
     async fn test_duplicated_layer_keeps_other_referrers() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("tracked-duplicate-layer-ns").unwrap();
+            let namespace = &Namespace::try_new("tracked-duplicate-layer-ns").unwrap();
 
             let layer_digest =
                 put_blob_direct(&test_case.blob_store(), b"layer listed twice").await;
@@ -660,7 +752,7 @@ mod tests {
     async fn test_shared_blob_pin_survives_other_manifest_delete() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("shared-config-delete-ns").unwrap();
+            let namespace = &Namespace::try_new("shared-config-delete-ns").unwrap();
 
             let config_digest =
                 put_blob_direct(&test_case.blob_store(), b"shared config bytes").await;
@@ -679,7 +771,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                m.put_revision(namespace, manifest, None, None)
+                m.put_revision(namespace, manifest, None, None, None)
                     .await
                     .unwrap();
             }
@@ -727,8 +819,8 @@ mod tests {
                 });
             let digest = Digest::sha256_of_bytes(b"a blob only one namespace owns");
             let (owner, other) = (
-                Namespace::new("can-read-owner").unwrap(),
-                Namespace::new("can-read-other").unwrap(),
+                Namespace::try_new("can-read-owner").unwrap(),
+                Namespace::try_new("can-read-other").unwrap(),
             );
             m.grant(&owner, &digest).await.unwrap();
 
@@ -753,13 +845,13 @@ mod tests {
     async fn two_namespaces_pin_one_blob_independently() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let other_ns = &Namespace::new("other-ns").unwrap();
-            let my_ns = &Namespace::new("my-ns").unwrap();
+            let other_ns = &Namespace::try_new("other-ns").unwrap();
+            let my_ns = &Namespace::try_new("my-ns").unwrap();
             let digest = put_blob_direct(&test_case.blob_store(), b"shared content").await;
 
-            let other_tag = LinkKind::Tag(Tag::new("stable").unwrap());
+            let other_tag = LinkKind::Tag(Tag::try_new("stable").unwrap());
             create_link(&m, other_ns, &other_tag, &digest).await;
-            let my_tag = LinkKind::Tag(Tag::new("latest").unwrap());
+            let my_tag = LinkKind::Tag(Tag::try_new("latest").unwrap());
             create_link(&m, my_ns, &my_tag, &digest).await;
 
             let blob_index = m.read_blob_index(&digest).await.unwrap();

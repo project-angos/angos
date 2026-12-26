@@ -12,6 +12,7 @@ use angos_cache::Cache;
 
 use crate::cache_fill::CacheFillJobHandler;
 use crate::command::bootstrap::{self, StoreContext};
+use crate::command::server::command::upkeep::Upkeep;
 use crate::command::server::error::Error;
 use crate::configuration::{Configuration, GlobalConfig, RegistryStorageConfig};
 use crate::event_webhook::dispatcher::EventDispatcher;
@@ -22,6 +23,7 @@ use crate::jobs::store::{
 };
 use crate::layer::handler::IndexLayerJobHandler;
 use crate::registry::blob_store::{BlobStore, BlobStoreConfig};
+use crate::registry::collector::Collector;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::registry::{Registry, RegistryConfig};
@@ -35,6 +37,7 @@ pub struct BuiltRegistry {
     pub registry: Arc<Registry>,
     pub depth_refresh: Option<QueueDepthRefresh>,
     pub claim_pools: Vec<ClaimPool>,
+    pub upkeep: Upkeep,
 }
 
 /// The claim loops one queue gets, built apart from spawning them so a reload
@@ -46,8 +49,9 @@ pub struct ClaimPool {
     count: NonZeroUsize,
 }
 
-/// The claim loops draining the server's own job queue. Dropping them stops
-/// their claiming, so a displaced generation finishes only what it holds.
+/// The claim loops draining the server's own job queue, and the upkeep of its
+/// store. Dropping them stops their claiming, so a displaced generation
+/// finishes only what it holds.
 #[derive(Default)]
 pub struct InProcessLoops {
     shutdown: CancellationToken,
@@ -55,8 +59,9 @@ pub struct InProcessLoops {
 }
 
 impl InProcessLoops {
-    pub fn spawn(pools: Vec<ClaimPool>) -> Self {
+    pub fn spawn(pools: Vec<ClaimPool>, upkeep: Upkeep) -> Self {
         let loops = Self::default();
+        loops.tracker.spawn(upkeep.run(loops.shutdown.clone()));
         for pool in pools {
             for handler in repeat_n(pool.handler, pool.count.get()) {
                 loops.tracker.spawn(claim_loop(
@@ -119,8 +124,11 @@ fn in_process_pools(
         pool(
             Arc::new(CacheFillJobHandler::new(
                 resolver.clone(),
-                blob_store.clone(),
-                metadata_store.clone(),
+                Collector::new(
+                    blob_store.clone(),
+                    metadata_store.clone(),
+                    job_store.clone(),
+                ),
                 event_dispatcher,
                 global.max_blob_size.as_u64(),
             )),
@@ -167,7 +175,7 @@ pub async fn build_registry(
         blob_store: blob_backend,
         metadata_store,
         repositories,
-    } = bootstrap::build_context(config, auth_cache).await?;
+    } = bootstrap::build_context(config, auth_cache, config.global.in_place_blobs).await?;
 
     let event_dispatcher = EventDispatcher::from_config(config)?;
 
@@ -183,11 +191,7 @@ pub async fn build_registry(
                 claim_mode,
                 jq_config,
             ));
-            let refresh = QueueDepthRefresh {
-                store: job_store.clone(),
-                period: Duration::from_secs(jq_config.pending_refresh_interval_secs),
-                ready_horizon_secs: jq_config.pending_ready_horizon_secs,
-            };
+            let refresh = QueueDepthRefresh::new(job_store.clone(), jq_config);
             (job_store, Some(refresh), Vec::new())
         } else {
             // Atomic mode: in-process draining runs no startup probe to pick one.
@@ -206,6 +210,18 @@ pub async fn build_registry(
             );
             (job_store, None, pools)
         };
+
+    let upkeep = Upkeep {
+        collector: Arc::new(Collector::new(
+            blob_backend.clone(),
+            metadata_store.clone(),
+            job_store.clone(),
+        )),
+        depth_refresh: QueueDepthRefresh::new(
+            job_store.clone(),
+            &config.global.job_queue.clone().unwrap_or_default(),
+        ),
+    };
 
     let registry_config = RegistryConfig {
         update_pull_time: config.global.update_pull_time,
@@ -235,7 +251,7 @@ pub async fn build_registry(
     {
         claim_pools.push(ClaimPool {
             job_store,
-            handler: Arc::new(ScanJobHandler::new(
+            handler: Arc::new(ScanJobHandler::try_new(
                 registry.clone(),
                 blob_backend,
                 metadata_store,
@@ -250,6 +266,7 @@ pub async fn build_registry(
         registry,
         depth_refresh,
         claim_pools,
+        upkeep,
     })
 }
 
@@ -268,11 +285,13 @@ mod tests {
     use angos_oci_client::RegistryClient;
 
     use super::{InProcessLoops, in_process_pools};
+    use crate::command::server::command::upkeep::Upkeep;
     use crate::configuration::GlobalConfig;
     use crate::jobs::Queue;
-    use crate::jobs::store::{ClaimMode, JobEnvelope, JobStore};
+    use crate::jobs::store::{ClaimMode, JobEnvelope, JobQueueConfig, JobStore, QueueDepthRefresh};
     use crate::metrics_provider::initialize_metrics;
     use crate::registry::blob_store::BlobStore;
+    use crate::registry::collector::Collector;
     use crate::registry::manifest::DispatchTarget;
     use crate::registry::metadata_store::MetadataStore;
     use crate::registry::test_utils::{
@@ -310,14 +329,23 @@ mod tests {
             "in-process",
             ClaimMode::Atomic,
         ));
-        let loops = InProcessLoops::spawn(in_process_pools(
+        let pools = in_process_pools(
             &job_store,
             &resolver,
             &blob_store,
             &metadata_store,
             None,
             &GlobalConfig::default(),
-        ));
+        );
+        let upkeep = Upkeep {
+            collector: Arc::new(Collector::new(
+                blob_store.clone(),
+                metadata_store.clone(),
+                job_store.clone(),
+            )),
+            depth_refresh: QueueDepthRefresh::new(job_store.clone(), &JobQueueConfig::default()),
+        };
+        let loops = InProcessLoops::spawn(pools, upkeep);
         let registry = Registry::new(
             blob_store.clone(),
             metadata_store.clone(),
@@ -341,7 +369,7 @@ mod tests {
         let mock_server = MockServer::start().await;
         let client: Arc<RegistryClient> = downstream_client(&mock_server.uri());
         let stack = build_stack(repository_with_downstream(REPO, client));
-        let namespace = Namespace::new(NAMESPACE).unwrap();
+        let namespace = Namespace::try_new(NAMESPACE).unwrap();
 
         let (manifest_digest, config_digest, layer_digest) =
             seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
@@ -358,7 +386,7 @@ mod tests {
             .await;
 
         let repository = stack.registry.repository_for_namespace(&namespace);
-        let tag = Tag::new("v1").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         stack
             .registry
             .dispatch_replication(
@@ -430,7 +458,7 @@ mod tests {
         stack
             .job_store
             .enqueue(
-                JobEnvelope::new(
+                JobEnvelope::try_new(
                     Queue::Replication,
                     REPLICATION_PUSH_MANIFEST_KIND,
                     &format!("{}.eu:nginx:v1", Queue::Replication),

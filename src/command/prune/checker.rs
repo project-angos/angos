@@ -72,6 +72,9 @@ impl RetentionChecker {
     /// ownership before it links the manifest, so neither bytes nor a grant
     /// younger than the window is considered. The executor re-checks the
     /// references and the own key's age at apply time before revoking.
+    ///
+    /// A store that keeps blobs in place needs no such sweep: the servers'
+    /// collector takes back what nothing uses.
     pub async fn sweep_orphan_grants(
         &self,
         orphans: OrphanNamespaces,
@@ -79,6 +82,9 @@ impl RetentionChecker {
         sink: &dyn ActionSink,
         concurrency: usize,
     ) -> Result<(), Error> {
+        if self.metadata_store.switched_now().await? {
+            return Ok(());
+        }
         let ctx = GrantSweep {
             blob_store: &self.blob_store,
             metadata_store: &self.metadata_store,
@@ -382,7 +388,9 @@ impl RetentionChecker {
 
         // Read before the delete reclaims the body naming them: an index's
         // children and a subject lose the pin it held.
-        let mut unpinned: Vec<Digest> = match read_manifest(&self.blob_store, digest).await? {
+        let manifest =
+            read_manifest(&self.metadata_store, &self.blob_store, namespace, digest).await?;
+        let mut unpinned: Vec<Digest> = match manifest {
             Some(manifest) => {
                 let children = match &manifest.content {
                     Content::Index { manifests } => manifests.as_slice(),
@@ -420,7 +428,9 @@ impl RetentionChecker {
         let mut parents: HashMap<Digest, Vec<Digest>> = HashMap::new();
         let mut revisions = pin!(self.metadata_store.stream_revisions(namespace));
         while let Some(index) = revisions.try_next().await? {
-            let Some(manifest) = read_manifest(&self.blob_store, &index).await? else {
+            let Some(manifest) =
+                read_manifest(&self.metadata_store, &self.blob_store, namespace, &index).await?
+            else {
                 continue;
             };
             let Content::Index { manifests } = manifest.content else {
@@ -572,8 +582,8 @@ mod tests {
     use crate::registry::metadata_store::LinkMetadata;
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
-        self, FSRegistryTestCase, RegistryTestCase, angos_report, drop_links, for_each_backend,
-        metadata_store_over, put_blob_direct, seed_links,
+        self, BlobLayout, FSRegistryTestCase, RegistryTestCase, angos_report, drop_links,
+        for_each_backend, for_each_backend_in, metadata_store_over, put_blob_direct, seed_links,
     };
     use crate::registry::{Registry, RegistryConfig};
 
@@ -588,7 +598,7 @@ mod tests {
         pulled: Option<DateTime<Utc>>,
     ) -> TagWithMetadata {
         TagWithMetadata {
-            name: Tag::new(name).unwrap(),
+            name: Tag::try_new(name).unwrap(),
             metadata: LinkMetadata {
                 target: dummy_digest(),
                 created_at: created,
@@ -612,7 +622,7 @@ mod tests {
                 (LinkKind::Digest(child_digest.clone()), child_digest.clone()),
                 (LinkKind::Digest(index_digest.clone()), index_digest.clone()),
                 (
-                    LinkKind::Tag(Tag::new("latest").unwrap()),
+                    LinkKind::Tag(Tag::try_new("latest").unwrap()),
                     index_digest.clone(),
                 ),
             ],
@@ -640,7 +650,7 @@ mod tests {
             metadata_store,
             namespace,
             &[
-                LinkKind::Tag(Tag::new("latest").unwrap()),
+                LinkKind::Tag(Tag::try_new("latest").unwrap()),
                 LinkKind::ReferencedBy(index_digest.clone()),
                 LinkKind::Digest(index_digest),
             ],
@@ -693,7 +703,7 @@ mod tests {
     }
 
     fn resolver() -> Arc<RepositoryResolver> {
-        Arc::new(RepositoryResolver::new(test_utils::create_test_repositories()).unwrap())
+        Arc::new(RepositoryResolver::try_new(test_utils::create_test_repositories()).unwrap())
     }
 
     /// A checker over the test repositories with `rule` as its global policy.
@@ -718,12 +728,12 @@ mod tests {
     #[tokio::test]
     async fn tag_is_retained_by_a_matching_rule_or_no_policy() {
         for_each_backend(async |test_case| {
-            let namespace = &Namespace::new("test-repo/app").unwrap();
+            let namespace = &Namespace::try_new("test-repo/app").unwrap();
             let metadata_store = test_case.metadata_store();
             let (blob_digest, _) =
                 test_utils::create_test_blob(test_case.registry(), namespace, b"test manifest")
                     .await;
-            let tag = LinkKind::Tag(Tag::new("v1.0.0").unwrap());
+            let tag = LinkKind::Tag(Tag::try_new("v1.0.0").unwrap());
             seed_links(&metadata_store, namespace, &[(tag.clone(), blob_digest)])
                 .await
                 .unwrap();
@@ -742,7 +752,7 @@ mod tests {
     #[tokio::test]
     async fn orphan_manifest_is_kept_without_policy_and_deleted_with_one() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let metadata_store = test_case.metadata_store();
             let digest = put_blob_direct(&test_case.blob_store(), TEST_MANIFEST).await;
             let revision = LinkKind::Digest(digest.clone());
@@ -772,7 +782,7 @@ mod tests {
     #[tokio::test]
     async fn test_index_child_manifest_protected() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let metadata_store = test_case.metadata_store();
 
             let child_digest = put_blob_direct(&test_case.blob_store(), TEST_MANIFEST).await;
@@ -797,7 +807,7 @@ mod tests {
     #[tokio::test]
     async fn index_child_pushed_after_its_index_follows_the_index() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let push = async |reference: Reference, body: &[u8]| {
                 test_case
                     .registry()
@@ -817,9 +827,14 @@ mod tests {
                     .await
                     .unwrap()
             };
-            push(Reference::Tag(Tag::new("latest").unwrap()), TEST_INDEX).await;
+            push(Reference::Tag(Tag::try_new("latest").unwrap()), TEST_INDEX).await;
             let child_digest = Digest::sha256_of_bytes(TEST_MANIFEST);
             push(Reference::Digest(child_digest.clone()), TEST_MANIFEST).await;
+            // Only 1.14 needs these copies of the manifests: their records hold the
+            // bodies.
+            for digest in [Digest::sha256_of_bytes(TEST_INDEX), child_digest.clone()] {
+                test_case.blob_store().delete_blob(&digest).await.unwrap();
+            }
             let child = LinkKind::Digest(child_digest);
             let metadata_store = test_case.metadata_store();
 
@@ -843,7 +858,7 @@ mod tests {
     #[tokio::test]
     async fn index_child_collected_in_the_same_pass() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let metadata_store = test_case.metadata_store();
             let blob_store = test_case.blob_store();
 
@@ -881,7 +896,7 @@ mod tests {
     #[tokio::test]
     async fn a_requeued_child_without_a_revision_record_is_skipped() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let blob_store = test_case.blob_store();
             let child_digest = put_blob_direct(&blob_store, TEST_MANIFEST).await;
             let index_digest = put_blob_direct(&blob_store, TEST_INDEX).await;
@@ -954,7 +969,7 @@ mod tests {
             ),
         ];
         if let Some((tag, target)) = tag {
-            ops.push((LinkKind::Tag(Tag::new(tag).unwrap()), target.clone()));
+            ops.push((LinkKind::Tag(Tag::try_new(tag).unwrap()), target.clone()));
         }
         seed_links(metadata_store, namespace, &ops).await.unwrap();
     }
@@ -964,7 +979,7 @@ mod tests {
     #[tokio::test]
     async fn referrer_of_a_tagged_subject_survives_a_keep_tagged_policy() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let metadata_store = test_case.metadata_store();
             let blob_store = test_case.blob_store();
 
@@ -998,7 +1013,7 @@ mod tests {
     #[tokio::test]
     async fn a_superseded_scan_report_is_judged_by_the_rules() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let metadata_store = test_case.metadata_store();
             let blob_store = test_case.blob_store();
 
@@ -1056,7 +1071,7 @@ mod tests {
     #[tokio::test]
     async fn referrer_does_not_pin_its_subject() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let metadata_store = test_case.metadata_store();
             let blob_store = test_case.blob_store();
 
@@ -1097,7 +1112,7 @@ mod tests {
     #[tokio::test]
     async fn subject_and_referrer_collected_in_the_same_pass() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let metadata_store = test_case.metadata_store();
             let blob_store = test_case.blob_store();
 
@@ -1129,11 +1144,11 @@ mod tests {
     #[tokio::test]
     async fn test_delete_tag_action_emitted_without_storage_mutation() {
         let test_case = FSRegistryTestCase::new();
-        let namespace = &Namespace::new("test-repo/app").unwrap();
+        let namespace = &Namespace::try_new("test-repo/app").unwrap();
         let metadata_store = test_case.metadata_store();
         let (blob_digest, _) =
             test_utils::create_test_blob(test_case.registry(), namespace, b"test manifest").await;
-        let tag = LinkKind::Tag(Tag::new("v0.0.1").unwrap());
+        let tag = LinkKind::Tag(Tag::try_new("v0.0.1").unwrap());
         seed_links(&metadata_store, namespace, &[(tag.clone(), blob_digest)])
             .await
             .unwrap();
@@ -1182,11 +1197,11 @@ mod tests {
         let mut webhooks = HashMap::new();
         webhooks.insert("retention-hook".to_string(), webhook);
         let dispatcher =
-            EventDispatcher::new(webhooks, vec!["retention-hook".to_string()], HashMap::new())
+            EventDispatcher::try_new(webhooks, vec!["retention-hook".to_string()], HashMap::new())
                 .expect("dispatcher build");
 
         let test_case = FSRegistryTestCase::new();
-        let namespace = &Namespace::new("test-repo/app").unwrap();
+        let namespace = &Namespace::try_new("test-repo/app").unwrap();
         let metadata_store = test_case.metadata_store();
 
         let (blob_digest, _) =
@@ -1196,7 +1211,7 @@ mod tests {
             &metadata_store,
             namespace,
             &[(
-                LinkKind::Tag(Tag::new("v0.0.1").unwrap()),
+                LinkKind::Tag(Tag::try_new("v0.0.1").unwrap()),
                 blob_digest.clone(),
             )],
         )
@@ -1237,7 +1252,7 @@ mod tests {
 
         assert!(
             metadata_store
-                .read_link(namespace, &LinkKind::Tag(Tag::new("v0.0.1").unwrap()))
+                .read_link(namespace, &LinkKind::Tag(Tag::try_new("v0.0.1").unwrap()))
                 .await
                 .is_err(),
             "the tag must be deleted"
@@ -1268,7 +1283,7 @@ mod tests {
     #[tokio::test]
     async fn retention_checker_continues_after_missing_blob_in_one_revision() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
 
@@ -1310,7 +1325,7 @@ mod tests {
     /// no `created_at` resolves to.
     fn dummy_image() -> ManifestImage {
         ManifestImage::new(
-            &Namespace::new("app").unwrap(),
+            &Namespace::try_new("app").unwrap(),
             None,
             None,
             None,
@@ -1346,7 +1361,7 @@ mod tests {
     #[test]
     fn a_repository_policy_without_rules_has_no_opinion() {
         let repo = Repository {
-            name: Namespace::new("r").unwrap(),
+            name: Namespace::try_new("r").unwrap(),
             namespace: None,
             upstreams: Vec::new(),
             replication: Vec::new(),
@@ -1390,7 +1405,7 @@ mod tests {
     #[tokio::test]
     async fn a_fresh_grant_over_old_bytes_stays_inside_the_in_flight_window() {
         let test_case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo/mounted").unwrap();
+        let namespace = Namespace::try_new("test-repo/mounted").unwrap();
         let metadata_store = test_case.metadata_store();
         let blob = seed_grant_only_blob(&test_case, &namespace).await;
 
@@ -1424,8 +1439,8 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_grant_is_retained_without_policies() {
-        for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/no-rules").unwrap();
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+            let namespace = Namespace::try_new("test-repo/no-rules").unwrap();
             let blob = seed_grant_only_blob(test_case, &namespace).await;
             let metadata_store = test_case.metadata_store();
             let executor = test_executor(test_case.blob_store(), metadata_store.clone());
@@ -1446,10 +1461,28 @@ mod tests {
         .await;
     }
 
+    /// Its servers take back what nothing uses, whatever the policies say.
+    #[tokio::test]
+    async fn a_store_with_blobs_in_place_leaves_its_grants_to_the_collector() {
+        for_each_backend_in(&[BlobLayout::InPlace], async |test_case| {
+            let namespace = Namespace::try_new("ghost/app").unwrap();
+            seed_grant_only_blob(test_case, &namespace).await;
+
+            let sink = Mutex::new(Vec::new());
+            checker(test_case, Some(KEEP_NOTHING))
+                .sweep_orphan_grants(OrphanNamespaces::Cleared, Duration::zero(), &sink, 4)
+                .await
+                .unwrap();
+
+            assert!(sink.lock().unwrap().is_empty());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn unowned_namespace_grant_is_revoked_only_while_orphans_are_cleared() {
-        for_each_backend(async |test_case| {
-            let namespace = Namespace::new("ghost/app").unwrap();
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+            let namespace = Namespace::try_new("ghost/app").unwrap();
             let blob = seed_grant_only_blob(test_case, &namespace).await;
             let metadata_store = test_case.metadata_store();
             let executor = test_executor(test_case.blob_store(), metadata_store.clone());
@@ -1484,8 +1517,8 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_grant_is_revoked_when_no_rule_retains_it() {
-        for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/dropped").unwrap();
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+            let namespace = Namespace::try_new("test-repo/dropped").unwrap();
             let blob = seed_grant_only_blob(test_case, &namespace).await;
             let metadata_store = test_case.metadata_store();
             let executor = test_executor(test_case.blob_store(), metadata_store.clone());
@@ -1525,15 +1558,15 @@ mod tests {
     /// second prune.
     #[tokio::test]
     async fn only_a_live_manifest_reference_keeps_a_grant_from_the_sweep() {
-        for_each_backend(async |test_case| {
-            let live = Namespace::new("test-repo/live-ref").unwrap();
-            let stale = Namespace::new("test-repo/stale-ref").unwrap();
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+            let live = Namespace::try_new("test-repo/live-ref").unwrap();
+            let stale = Namespace::try_new("test-repo/stale-ref").unwrap();
             let blob = seed_grant_only_blob(test_case, &live).await;
             let metadata_store = test_case.metadata_store();
             let grant = LinkKind::Blob(blob.clone());
             let manifest = Digest::sha256_of_bytes(b"live-manifest");
             metadata_store
-                .put_revision(&live, &manifest, None, None)
+                .put_revision(&live, &manifest, None, None, None)
                 .await
                 .unwrap();
             let pins = [
@@ -1580,7 +1613,7 @@ mod tests {
     #[tokio::test]
     async fn orphan_grant_is_retained_by_a_matching_time_rule() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/kept").unwrap();
+            let namespace = Namespace::try_new("test-repo/kept").unwrap();
             let blob = seed_grant_only_blob(test_case, &namespace).await;
             let metadata_store = test_case.metadata_store();
             let executor = test_executor(test_case.blob_store(), metadata_store.clone());
@@ -1635,11 +1668,11 @@ mod tests {
     #[tokio::test]
     async fn tag_metadata_reads_stay_within_the_fixed_fan_out() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo/fanout").unwrap();
+        let namespace = Namespace::try_new("test-repo/fanout").unwrap();
         let links: Vec<(LinkKind, Digest)> = (0..TAG_METADATA_CONCURRENCY * 3)
             .map(|i| {
                 (
-                    LinkKind::Tag(Tag::new(&format!("v{i}")).unwrap()),
+                    LinkKind::Tag(Tag::try_new(&format!("v{i}")).unwrap()),
                     dummy_digest(),
                 )
             })
@@ -1702,13 +1735,13 @@ mod tests {
     #[tokio::test]
     async fn deletes_within_a_namespace_overlap_within_the_fixed_fan_out() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo/fanout").unwrap();
+        let namespace = Namespace::try_new("test-repo/fanout").unwrap();
         let links: Vec<(LinkKind, Digest)> = (0..NAMESPACE_CONCURRENCY * 3)
             .flat_map(|i| {
                 let revision = Digest::sha256_of_bytes(format!("revision {i}").as_bytes());
                 [
                     (
-                        LinkKind::Tag(Tag::new(&format!("v{i}")).unwrap()),
+                        LinkKind::Tag(Tag::try_new(&format!("v{i}")).unwrap()),
                         dummy_digest(),
                     ),
                     (LinkKind::Digest(revision.clone()), revision),

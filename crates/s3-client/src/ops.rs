@@ -1,7 +1,7 @@
 //! Object, multipart, listing and presign operations. Every network operation
 //! runs inside [`Backend::guarded`]; presigning signs locally and stays outside.
 
-use std::io;
+use std::io::Error as IoError;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -132,7 +132,7 @@ impl Backend {
             S3Request::new(Method::HEAD, self.full_key(path)),
             |response| {
                 Ok(ObjectHead {
-                    size: parse_content_length(&response.headers).map_err(io::Error::other)?,
+                    size: parse_content_length(&response.headers).map_err(IoError::other)?,
                     last_modified: last_modified(&response.headers),
                 })
             },
@@ -161,7 +161,7 @@ impl Backend {
 
         let content_length =
             parse_content_length(response.headers()).map_err(|e| Error::Io(e.to_string()))?;
-        let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
+        let reader = StreamReader::new(response.bytes_stream().map_err(IoError::other));
 
         Ok(GetObjectResult {
             body: Box::new(reader),
@@ -524,7 +524,7 @@ impl Backend {
         body: S,
     ) -> Result<String, Error>
     where
-        S: Stream<Item = Result<Bytes, io::Error>> + Send + Unpin + 'static,
+        S: Stream<Item = Result<Bytes, IoError>> + Send + Unpin + 'static,
     {
         let key = self.full_key(path);
         self.guarded(async {
@@ -785,7 +785,9 @@ fn classify_error(error: &S3Error) -> Error {
     if error.is_not_found() {
         Error::NotFound(error.to_string())
     } else if error.is_conditional_conflict() {
-        Error::PreconditionFailed
+        Error::PreconditionFailed {
+            replayed: error.replayed,
+        }
     } else if error.is_client_refusal() {
         Error::Rejected(error.to_string())
     } else {
@@ -816,6 +818,7 @@ fn ensure_trailing_slash(mut s: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -856,11 +859,11 @@ mod tests {
     }
 
     fn mock_backend(server: &MockServer) -> Backend {
-        Backend::new(&test_config(server.uri())).unwrap()
+        Backend::try_new(&test_config(server.uri())).unwrap()
     }
 
     fn fast_retry_backend(server: &MockServer) -> Backend {
-        Backend::new(&fast_retry_config(server.uri())).unwrap()
+        Backend::try_new(&fast_retry_config(server.uri())).unwrap()
     }
 
     async fn assert_attempts(server: &MockServer, expected: usize, msg: &str) {
@@ -1033,8 +1036,8 @@ mod tests {
 
         let backend = mock_backend(&server);
         let body = stream::iter([
-            Ok::<Bytes, io::Error>(Bytes::from_static(b"hello ")),
-            Ok::<Bytes, io::Error>(Bytes::from_static(b"world")),
+            Ok::<Bytes, IoError>(Bytes::from_static(b"hello ")),
+            Ok::<Bytes, IoError>(Bytes::from_static(b"world")),
         ]);
 
         let etag = backend
@@ -1064,7 +1067,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let body = stream::iter([Ok::<Bytes, io::Error>(Bytes::from_static(b"hello"))]);
+            let body = stream::iter([Ok::<Bytes, IoError>(Bytes::from_static(b"hello"))]);
             let error = mock_backend(&server)
                 .upload_part_streaming("test/file.txt", "upload-id", 4, 5, body)
                 .await
@@ -1152,6 +1155,32 @@ mod tests {
         .await;
     }
 
+    /// A proxy may answer 503 for a write it let through, whose replay then
+    /// meets its own object: only the caller can tell that from another's.
+    #[tokio::test]
+    async fn a_failed_precondition_tells_whether_the_request_was_replayed() {
+        for replayed in [false, true] {
+            let server = MockServer::start().await;
+            if replayed {
+                Mock::given(method("PUT"))
+                    .respond_with(ResponseTemplate::new(503))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(412))
+                .mount(&server)
+                .await;
+
+            let error = fast_retry_backend(&server)
+                .put_object_if_not_exists("object", Bytes::from_static(b"body"))
+                .await
+                .unwrap_err();
+            assert_eq!(error, Error::PreconditionFailed { replayed });
+        }
+    }
+
     /// A 500, 502 or 504 can come from a proxy after the write landed, so a
     /// conditional PUT answered with one is not replayed into a false 412.
     #[tokio::test]
@@ -1221,7 +1250,7 @@ mod tests {
         }
 
         assert!(backend.create_multipart_upload("object").await.is_err());
-        let body = stream::iter([Ok::<Bytes, io::Error>(Bytes::from_static(b"x"))]);
+        let body = stream::iter([Ok::<Bytes, IoError>(Bytes::from_static(b"x"))]);
         assert!(
             backend
                 .upload_part_streaming("object", "id", 1, 1, body)
@@ -1275,13 +1304,13 @@ mod tests {
             max_attempts: 1,
             ..test_config(server.uri())
         };
-        let backend = Backend::new(&config).unwrap();
+        let backend = Backend::try_new(&config).unwrap();
 
         for _ in 0..100 {
             if backend.circuit_breaker.check().is_err() {
                 break;
             }
-            let body = stream::iter([Ok::<Bytes, io::Error>(Bytes::from_static(b"x"))]);
+            let body = stream::iter([Ok::<Bytes, IoError>(Bytes::from_static(b"x"))]);
             let _ = backend
                 .upload_part_streaming("object", "id", 1, 1, body)
                 .await;
@@ -1344,7 +1373,7 @@ mod tests {
     async fn a_slow_streaming_download_outlives_the_attempt_timeout() {
         let body: &[u8] = b"0123456789";
         let addr = trickling_body_server(body).await;
-        let backend = Backend::new(&fast_retry_config(format!("http://{addr}"))).unwrap();
+        let backend = Backend::try_new(&fast_retry_config(format!("http://{addr}"))).unwrap();
 
         let mut result = backend
             .get_object("slow/blob", None)
@@ -1380,7 +1409,7 @@ mod tests {
             sleep(Duration::from_mins(1)).await;
         });
 
-        let backend = Backend::new(&fast_retry_config(format!("http://{addr}"))).unwrap();
+        let backend = Backend::try_new(&fast_retry_config(format!("http://{addr}"))).unwrap();
         let mut result = backend
             .get_object("stalled/blob", None)
             .await
@@ -1392,7 +1421,7 @@ mod tests {
             .await
             .expect_err("a stalled body must not hang forever");
 
-        assert_eq!(error.kind(), io::ErrorKind::Other, "got: {error:?}");
+        assert_eq!(error.kind(), ErrorKind::Other, "got: {error:?}");
     }
 
     /// The collected body is bounded by the length the response declares, so
@@ -1420,7 +1449,7 @@ mod tests {
             max_attempts: 1,
             ..fast_retry_config(format!("http://{addr}"))
         };
-        let backend = Backend::new(&config).unwrap();
+        let backend = Backend::try_new(&config).unwrap();
         let body = backend.read("overlong/blob").await.expect("read");
 
         assert_eq!(
@@ -1445,7 +1474,7 @@ mod tests {
             max_attempts: 1,
             ..test_config(server.uri())
         };
-        let backend = Backend::new(&config).unwrap();
+        let backend = Backend::try_new(&config).unwrap();
 
         for _ in 0..(config.circuit_breaker_threshold * 2) {
             let error = backend
@@ -1479,7 +1508,7 @@ mod tests {
             .expect_err("a conflict that outlasts the retries must surface");
 
         assert!(
-            !matches!(error, Error::PreconditionFailed),
+            !matches!(error, Error::PreconditionFailed { .. }),
             "a 409 does not mean the object exists, got {error:?}"
         );
         assert_retried(&server, "S3 defines a conditional conflict as retry-worthy").await;
@@ -1503,7 +1532,7 @@ mod tests {
             }
         });
 
-        let backend = Backend::new(&fast_retry_config(format!("http://{addr}"))).unwrap();
+        let backend = Backend::try_new(&fast_retry_config(format!("http://{addr}"))).unwrap();
         backend
             .create_multipart_upload("object")
             .await
@@ -1557,7 +1586,7 @@ mod tests {
             key_prefix: "tenant".to_string(),
             ..test_config(server.uri())
         };
-        Backend::new(&config)
+        Backend::try_new(&config)
             .unwrap()
             .list_multipart_uploads("", None, None)
             .await
@@ -1579,7 +1608,7 @@ mod tests {
         // over.
         let body = stream::iter(0..4).then(|_| async {
             sleep(Duration::from_millis(600)).await;
-            Ok::<Bytes, io::Error>(Bytes::from_static(b"0123"))
+            Ok::<Bytes, IoError>(Bytes::from_static(b"0123"))
         });
 
         let etag = fast_retry_backend(&server)
@@ -1606,7 +1635,7 @@ mod tests {
             .await;
 
         let started = Instant::now();
-        let body = stream::iter([Ok::<Bytes, io::Error>(Bytes::from_static(b"0123"))]);
+        let body = stream::iter([Ok::<Bytes, IoError>(Bytes::from_static(b"0123"))]);
         let error = fast_retry_backend(&server)
             .upload_part_streaming("late/part", "upload-id", 1, 4, body)
             .await
@@ -1631,7 +1660,7 @@ mod tests {
         for _ in 0..10 {
             let body = stream::iter([
                 Ok(Bytes::from_static(b"01")),
-                Err(io::Error::other("the pushing client went away")),
+                Err(IoError::other("the pushing client went away")),
             ]);
             let error = backend
                 .upload_part_streaming("cut/part", "upload-id", 1, 4, body)

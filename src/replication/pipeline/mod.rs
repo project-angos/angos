@@ -7,12 +7,12 @@
 //! and a re-run of a converged manifest costs one no-op HEAD.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join;
 use futures_util::stream::{self, StreamExt};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, info, instrument, warn};
 
 use angos_oci::manifest_accept_types;
@@ -26,6 +26,8 @@ use angos_oci_client::{RegistryClient, UploadSession};
 
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::holding::{Access, local_blob, readable};
+use crate::registry::manifest::read_manifest_body;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::replication::{Error, ReplicationDownstream};
 
@@ -272,19 +274,35 @@ async fn push_child_once(
 ) -> Result<(), Error> {
     let cell = pushed
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+        .await
         .entry(child.clone())
         .or_default()
         .clone();
     cell.get_or_try_init(|| async {
         // A manifest PUT only checks that a child's bytes exist, never that
         // they parse, so a child may name a layer of any size.
-        let child_body = ctx.blob_store.read(child).await.map_err(|e| match e {
-            RegistryError::ManifestBodyTooLarge { limit } => Error::InvalidManifest(format!(
-                "index child '{child}' is over the {limit}-byte manifest limit"
-            )),
-            e => Error::Internal(format!("failed to read local manifest blob '{child}': {e}")),
-        })?;
+        let (metadata_store, blob_store) = (ctx.metadata_store, ctx.blob_store);
+        let body = read_manifest_body(metadata_store, blob_store, ctx.namespace, child).await;
+        let child_body = match body {
+            Ok(body) => body,
+            Err(RegistryError::ManifestBodyTooLarge { limit }) => {
+                return Err(Error::InvalidManifest(format!(
+                    "index child '{child}' is over the {limit}-byte manifest limit"
+                )));
+            }
+            Err(e) => {
+                // One of a `BuildKit` cache, which no retry makes a manifest.
+                let held = readable(metadata_store, ctx.namespace, child, Access::Granted).await;
+                if let (RegistryError::BlobUnknown, Ok(Some(_))) = (&e, held) {
+                    return Err(Error::InvalidManifest(format!(
+                        "index child '{child}' is a blob"
+                    )));
+                }
+                return Err(Error::Internal(format!(
+                    "failed to read local manifest blob '{child}': {e}"
+                )));
+            }
+        };
         Box::pin(push_reached(ctx, pushed, child, None, child_body)).await?;
         Ok::<_, Error>(())
     })
@@ -400,11 +418,11 @@ async fn upload_into_session(
     session: &UploadSession,
 ) -> Result<(), Error> {
     let client = &ctx.downstream.registry_client;
+    let opened = local_blob(ctx.blob_store, ctx.metadata_store, ctx.namespace, digest);
     let upload = async {
-        let (reader, content_length) =
-            ctx.blob_store.reader(digest, None).await.map_err(|e| {
-                Error::Internal(format!("failed to open local blob '{digest}': {e}"))
-            })?;
+        let (reader, content_length) = opened
+            .await
+            .map_err(|e| Error::Internal(format!("failed to open local blob '{digest}': {e}")))?;
         client
             .put_upload(
                 &session.url,

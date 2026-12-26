@@ -2,9 +2,6 @@
 //! link backing it. Runs after the link pass, so every grant a manifest implies
 //! has been re-issued before entries are pruned against the links.
 
-use std::hash::BuildHasher;
-use std::sync::PoisonError;
-
 use tracing::{debug, warn};
 
 use angos_oci::{Digest, Namespace};
@@ -25,18 +22,19 @@ impl Validator {
         namespace_raw: &str,
         link: LinkKind,
     ) -> Result<(), Error> {
-        let Ok(namespace) = Namespace::new(namespace_raw) else {
+        let Ok(namespace) = Namespace::try_new(namespace_raw) else {
             warn!("scrub: reference key '{key}' names invalid namespace '{namespace_raw}'");
             return Ok(());
         };
+        if matches!(link, LinkKind::Blob(_)) && self.metadata_store.switched().await {
+            self.witness(digest).await;
+            return self.validate_holds(&namespace, digest).await;
+        }
         let dangling = self.ref_dangling(key, digest, &namespace, &link).await;
         // Witness for blob GC, an enumeration independent of the per-blob
         // listing, of every key this walk leaves in place.
         if !matches!(dangling, Ok(true)) {
-            self.seen_refs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.hasher.hash_one(digest));
+            self.witness(digest).await;
             return dangling.map(|_| ());
         }
         self.emit(Action::RemoveBlobIndexLink {
@@ -58,6 +56,10 @@ impl Validator {
     ) -> Result<bool, Error> {
         match self.blob_store.size(digest).await {
             Ok(_) => {}
+            // Usual in a store that keeps blobs in place: the collector deletes
+            // bytes and leaves their references. Whether a manifest backs the key
+            // decides.
+            Err(RegistryError::BlobUnknown) if self.metadata_store.switched().await => {}
             Err(RegistryError::BlobUnknown | RegistryError::NotFound) => {
                 // Normal for an in-flight upload or a lazily filled cache
                 // entry; the age-gated purge is prune's job.

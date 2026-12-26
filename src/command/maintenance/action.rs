@@ -7,13 +7,9 @@ use angos_oci::{Digest, Namespace, Tag, UploadSessionId};
 use crate::jobs::{JobState, Queue};
 use crate::layer::IndexLayerPayload;
 use crate::registry::blob_store::OrphanMultipartUpload;
+use crate::registry::collector::GcJob;
 use crate::registry::metadata_store::LinkKind;
 use crate::scan::ScanImagePayload;
-
-/// Root prefix quarantined keys are moved under, preserving their original
-/// path below it. The walk knows the prefix, so quarantined objects are never
-/// re-processed; emptying it is the operator's job.
-pub const LOST_AND_FOUND_PREFIX: &str = "_lost_and_found";
 
 /// Which physical object store a walked key was found in. The two stores may
 /// be distinct buckets, so a raw-key action must name the one it targets.
@@ -53,6 +49,13 @@ pub enum Action {
         namespace: Namespace,
         blob: Digest,
         link: LinkKind,
+    },
+    InPlace(InPlaceAction),
+    /// Write the body of a manifest, which its record holds, back to where
+    /// versions before 1.15 read it.
+    RestoreManifestBody {
+        namespace: Namespace,
+        digest: Digest,
     },
     /// Re-add a blob-index grant missing for a manifest that still references
     /// the blob; re-inserting a present link is a no-op.
@@ -144,6 +147,22 @@ pub enum Action {
     CompactAtime(AtimeCompaction),
 }
 
+/// A maintenance action on what only a store that keeps blobs in place has.
+#[derive(Debug)]
+pub enum InPlaceAction {
+    /// Queue a step for its collector.
+    Collect(GcJob),
+    /// Delete a key that says nothing any more. It carries an id of its own, so
+    /// nobody can have written it anew, or whoever found it checked its age.
+    DeleteLeftover { key: String, reason: &'static str },
+    /// Write the missing key that says that a stored manifest uses a blob.
+    RecordUse {
+        namespace: Namespace,
+        blob: Digest,
+        manifest: Digest,
+    },
+}
+
 /// A maintenance action that enqueues or deletes a job.
 #[derive(Debug)]
 pub enum JobAction {
@@ -199,6 +218,11 @@ impl fmt::Display for Action {
             } => write!(
                 f,
                 "remove invalid link from blob index '{namespace}/{blob}': '{link}'"
+            ),
+            Action::InPlace(action) => action.fmt(f),
+            Action::RestoreManifestBody { namespace, digest } => write!(
+                f,
+                "write the body of manifest '{namespace}@{digest}' back to the blob store"
             ),
             Action::GrantBlobIndexLink {
                 namespace,
@@ -282,6 +306,25 @@ impl fmt::Display for Action {
                 "write {} access chunks and retire {} access-time keys",
                 chunks.len(),
                 retired.len()
+            ),
+        }
+    }
+}
+
+impl fmt::Display for InPlaceAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InPlaceAction::Collect(step) => write!(f, "have the collector {step}"),
+            InPlaceAction::DeleteLeftover { key, reason } => {
+                write!(f, "delete leftover key '{key}': {reason}")
+            }
+            InPlaceAction::RecordUse {
+                namespace,
+                blob,
+                manifest,
+            } => write!(
+                f,
+                "record that manifest '{namespace}@{manifest}' uses blob '{blob}'"
             ),
         }
     }

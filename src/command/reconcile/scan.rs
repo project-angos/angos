@@ -78,7 +78,9 @@ impl NamespaceChecker for ScanChecker {
         let mut revisions = pin!(self.metadata_store.stream_revisions(namespace));
         while let Some(digest) = revisions.next().await {
             let digest = digest?;
-            let Some(manifest) = read_manifest(&self.blob_store, &digest).await? else {
+            let Some(manifest) =
+                read_manifest(&self.metadata_store, &self.blob_store, namespace, &digest).await?
+            else {
                 continue;
             };
             if !manifest.is_plain_image() {
@@ -124,7 +126,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         blob_store,
         metadata_store,
         repositories,
-    } = bootstrap::maintenance_context(config).await?;
+    } = bootstrap::maintenance_context(config, options.dry_run).await?;
     let checker = ScanChecker {
         blob_store: blob_store.clone(),
         metadata_store: metadata_store.clone(),
@@ -166,10 +168,9 @@ mod tests {
     use crate::jobs::store::{ClaimMode, JobStore};
     use crate::policy::{CelRule, ImagePolicy, PolicyConfig};
     use crate::registry::Repository;
-    use crate::registry::metadata_store::LinkKind;
     use crate::registry::test_utils::{
-        FsTestStack, angos_report, fs_test_stack, repository_with_replication, seed_links,
-        seed_manifest, single_repo_resolver,
+        EVERY_LAYOUT, FsTestStack, angos_report, fs_test_stack, fs_test_stack_in,
+        repository_with_replication, seed_manifest, single_repo_resolver,
     };
     use crate::scan::{ScanAction, ScanImagePayload};
 
@@ -200,17 +201,12 @@ mod tests {
         descriptor.digest
     }
 
-    /// An image with a revision record, which the walk is over.
+    /// An image without the copy of its manifest that only 1.14 needs.
     async fn seed_image(stack: &FsTestStack, namespace: &Namespace) -> Digest {
         let (image, _, _) =
             seed_manifest(&stack.blob_store, &stack.metadata_store, namespace).await;
-        seed_links(
-            &stack.metadata_store,
-            namespace,
-            &[(LinkKind::Digest(image.clone()), image.clone())],
-        )
-        .await
-        .unwrap();
+        // Only 1.14 needs this copy of the manifest: its record holds the body.
+        stack.blob_store.delete_blob(&image).await.unwrap();
         image
     }
 
@@ -240,33 +236,35 @@ mod tests {
     /// repository without a scan policy enqueues nothing even forced.
     #[tokio::test]
     async fn the_default_decides_an_unreported_image() {
-        let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
-        let image = seed_image(&stack, &namespace).await;
+        for layout in EVERY_LAYOUT {
+            let stack = fs_test_stack_in(*layout).await;
+            let namespace = Namespace::try_new("apps/web").unwrap();
+            let image = seed_image(&stack, &namespace).await;
 
-        let checker = build_checker(
-            &stack,
-            scanning_repository(Some(ScanAction::Scan), &[]),
-            false,
-        );
-        let scans = enqueued(&checker, &namespace).await;
-        assert_eq!(scans.len(), 1);
-        assert_eq!(scans[0].digest, image);
-        assert!(!scans[0].force);
-        assert_eq!(scans[0].reported_before, None);
+            let checker = build_checker(
+                &stack,
+                scanning_repository(Some(ScanAction::Scan), &[]),
+                false,
+            );
+            let scans = enqueued(&checker, &namespace).await;
+            assert_eq!(scans.len(), 1);
+            assert_eq!(scans[0].digest, image);
+            assert!(!scans[0].force);
+            assert_eq!(scans[0].reported_before, None);
 
-        let checker = build_checker(&stack, scanning_repository(None, &[]), false);
-        assert!(
-            enqueued(&checker, &namespace).await.is_empty(),
-            "no default is skip"
-        );
-        let checker = build_checker(
-            &stack,
-            repository_with_replication("apps", Vec::new()),
-            true,
-        );
-        let jobs = enqueued(&checker, &namespace).await;
-        assert!(jobs.is_empty(), "{jobs:?}");
+            let checker = build_checker(&stack, scanning_repository(None, &[]), false);
+            assert!(
+                enqueued(&checker, &namespace).await.is_empty(),
+                "no default is skip"
+            );
+            let checker = build_checker(
+                &stack,
+                repository_with_replication("apps", Vec::new()),
+                true,
+            );
+            let jobs = enqueued(&checker, &namespace).await;
+            assert!(jobs.is_empty(), "{jobs:?}");
+        }
     }
 
     /// A reported image is enqueued when the rules find its newest report
@@ -275,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn the_rules_decide_when_a_reported_image_is_scanned_again() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let image = seed_image(&stack, &namespace).await;
         seed_report(&stack, &namespace, &image, Utc::now() - TimeDelta::hours(3)).await;
         let due = || scanning_repository(None, &["image.scanned_at < now() - hours(2)"]);
@@ -317,7 +315,7 @@ mod tests {
     #[tokio::test]
     async fn rules_select_by_tag() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let image = seed_image(&stack, &namespace).await;
         seed_report(&stack, &namespace, &image, Utc::now() - TimeDelta::days(2)).await;
 
@@ -337,7 +335,7 @@ mod tests {
     #[tokio::test]
     async fn a_walk_enqueues_the_due_scans_once() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let image = seed_image(&stack, &namespace).await;
         stack.metadata_store.index_namespace(&namespace).await;
         seed_report(&stack, &namespace, &image, Utc::now() - TimeDelta::days(2)).await;

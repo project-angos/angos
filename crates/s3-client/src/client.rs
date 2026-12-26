@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::future::Future;
-use std::io;
+use std::io::Error;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,6 +80,8 @@ pub struct S3Error {
     pub status: Option<StatusCode>,
     pub code: Option<String>,
     pub message: String,
+    /// Whether it answers a request that was sent more than once.
+    pub replayed: bool,
 }
 
 impl S3Error {
@@ -88,6 +90,7 @@ impl S3Error {
             status: error.status(),
             code: None,
             message: error.to_string(),
+            replayed: false,
         }
     }
 
@@ -96,6 +99,7 @@ impl S3Error {
             status: None,
             code: Some("Timeout".to_string()),
             message: format!("S3 operation exceeded {}s timeout", duration.as_secs()),
+            replayed: false,
         }
     }
 
@@ -104,6 +108,7 @@ impl S3Error {
             status: None,
             code: Some("Configuration".to_string()),
             message,
+            replayed: false,
         }
     }
 
@@ -126,6 +131,7 @@ impl S3Error {
                 || format!("S3 returned HTTP status {status}"),
                 str::to_string,
             ),
+            replayed: false,
         })
     }
 
@@ -145,6 +151,7 @@ impl S3Error {
                     str::to_string,
                 )
             }),
+            replayed: false,
         })
     }
 
@@ -201,7 +208,7 @@ pub enum RequestBody<S> {
     Stream { content_length: u64, stream: S },
 }
 
-pub type ByteStream = Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send + Unpin + 'static>;
+pub type ByteStream = Box<dyn Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'static>;
 
 #[derive(Clone, Copy, Default)]
 pub struct SendOpts {
@@ -216,7 +223,8 @@ pub struct SendOpts {
     /// throttle or a conditional conflict. A transport error, or a 500, 502 or
     /// 504 a proxy can answer after the write landed, is returned instead, so
     /// a replay never observes a false `PreconditionFailed` or opens a second
-    /// multipart upload.
+    /// multipart upload. A proxy may answer 503 to one it let through as well,
+    /// so a failure tells whether the request was sent before.
     pub non_idempotent: bool,
 }
 
@@ -285,7 +293,7 @@ struct RequestTarget {
 }
 
 impl S3Client {
-    pub fn new(config: &BackendConfig) -> Result<Self, S3Error> {
+    pub fn try_new(config: &BackendConfig) -> Result<Self, S3Error> {
         let endpoint_url = Url::parse(&config.endpoint)
             .map_err(|e| S3Error::configuration(format!("invalid S3 endpoint: {e}")))?;
         let host = endpoint_url
@@ -379,7 +387,7 @@ impl S3Client {
         stream: S,
     ) -> Result<S3Response, StreamedFailure>
     where
-        S: Stream<Item = Result<Bytes, io::Error>> + Send + Unpin + 'static,
+        S: Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'static,
     {
         let (sent_tx, mut sent_rx) = watch::channel(content_length == 0);
         let mut unsent = content_length;
@@ -524,7 +532,12 @@ impl S3Client {
                         sleep(self.retry_backoff.delay(attempt - 1)).await;
                         attempt += 1;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return Err(S3Error {
+                            replayed: attempt > 1,
+                            ..error
+                        });
+                    }
                 }
             }
         };
@@ -543,7 +556,7 @@ impl S3Client {
         request_timeout: Option<Duration>,
     ) -> Result<Response, S3Error>
     where
-        S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+        S: Stream<Item = Result<Bytes, Error>> + Send + 'static,
     {
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -940,7 +953,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let client = S3Client::new(&mock_config(server.uri())).unwrap();
+        let client = S3Client::try_new(&mock_config(server.uri())).unwrap();
         let signed = Bytes::from(vec![0u8; MAX_SIGNED_PAYLOAD]);
         let unsigned = Bytes::from(vec![0u8; MAX_SIGNED_PAYLOAD + 1]);
 
@@ -1004,7 +1017,7 @@ mod tests {
     }
 
     fn test_client() -> S3Client {
-        S3Client::new(&BackendConfig {
+        S3Client::try_new(&BackendConfig {
             access_key_id: "AKIDEXAMPLE".to_string(),
             secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
             endpoint: "https://s3.amazonaws.com".to_string(),
@@ -1055,7 +1068,7 @@ mod tests {
 
     #[test]
     fn request_target_preserves_endpoint_base_path_once() {
-        let client = S3Client::new(&BackendConfig {
+        let client = S3Client::try_new(&BackendConfig {
             access_key_id: "key".to_string(),
             secret_key: "secret".to_string(),
             endpoint: "https://object.example.com/base/".to_string(),

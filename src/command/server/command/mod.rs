@@ -21,6 +21,7 @@ use crate::jobs::Queue;
 use crate::jobs::store::{QueueDepthRefresh, queue_depth_refresh_loop};
 
 pub mod setup;
+mod upkeep;
 
 pub enum ServiceListener {
     Insecure(InsecureListener),
@@ -64,27 +65,29 @@ pub struct Command {
     listener: ServiceListener,
     /// `None` when `[global.job_queue]` is not configured.
     pending_refresh: Option<PendingRefreshTask>,
-    /// The claim loops draining the in-process queue. A reload swaps in the
-    /// generation it built and stops the one it displaces.
+    /// The claim loops draining the in-process queue, and the upkeep of the
+    /// store. A reload swaps in the generation it built and stops the one it
+    /// displaces.
     in_process_loops: ArcSwap<InProcessLoops>,
 }
 
 impl Command {
-    pub async fn new(config: &Configuration) -> Result<Command, Error> {
+    pub async fn try_new(config: &Configuration) -> Result<Command, Error> {
         let auth_cache = config.cache.to_backend().map_err(bootstrap::Error::Cache)?;
         let BuiltRegistry {
             registry,
             depth_refresh,
             claim_pools,
+            upkeep,
         } = setup::build_registry(config, &auth_cache).await?;
-        let context = ServerContext::new(config, registry)?;
+        let context = ServerContext::try_new(config, registry)?;
 
         let listener = match &config.server {
             ServerConfig::Insecure(server_config) => {
                 ServiceListener::Insecure(InsecureListener::new(server_config, context))
             }
             ServerConfig::Tls(server_config) => {
-                ServiceListener::Secure(TlsListener::new(server_config, context)?)
+                ServiceListener::Secure(TlsListener::try_new(server_config, context)?)
             }
         };
 
@@ -94,6 +97,7 @@ impl Command {
             let tracker = TaskTracker::new();
             // Queue depth is read off the shared store, so the replication
             // gauges are published here even though `angos worker` drains it.
+            // The upkeep of the store publishes those of the gc queue.
             for queue in [Queue::Cache, Queue::Replication, Queue::Scan, Queue::Index] {
                 tracker.spawn(queue_depth_refresh_loop(
                     Arc::clone(&refresh),
@@ -111,7 +115,7 @@ impl Command {
         Ok(Command {
             listener,
             pending_refresh,
-            in_process_loops: ArcSwap::from_pointee(InProcessLoops::spawn(claim_pools)),
+            in_process_loops: ArcSwap::from_pointee(InProcessLoops::spawn(claim_pools, upkeep)),
         })
     }
 
@@ -121,8 +125,9 @@ impl Command {
             registry,
             depth_refresh,
             claim_pools,
+            upkeep,
         } = setup::build_registry(config, &auth_cache).await?;
-        let context = ServerContext::new(config, registry)?;
+        let context = ServerContext::try_new(config, registry)?;
 
         // The TLS reload is the last step that can fail, and it fails before
         // swapping anything, so a refused configuration changes nothing.
@@ -165,7 +170,7 @@ impl Command {
         // The displaced loops stop claiming and finish what they hold. Both
         // generations share the store's keys, so nothing enqueued is lost.
         self.in_process_loops
-            .store(Arc::new(InProcessLoops::spawn(claim_pools)));
+            .store(Arc::new(InProcessLoops::spawn(claim_pools, upkeep)));
 
         Ok(())
     }

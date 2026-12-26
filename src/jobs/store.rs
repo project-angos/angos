@@ -6,10 +6,10 @@
 //! put-settle-verify claims where the backend cannot enforce it), and each
 //! crash window re-runs work instead of losing it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -21,7 +21,7 @@ use serde::de::{DeserializeOwned, Error as DeError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior, interval, sleep};
 use tokio::{select, spawn};
@@ -164,6 +164,7 @@ impl From<StorageError> for Error {
         match error {
             StorageError::NotFound => Error::NotFound,
             StorageError::Backend(msg) => Error::Storage(msg),
+            conflict @ StorageError::UploadConflict => Error::Storage(conflict.to_string()),
         }
     }
 }
@@ -320,7 +321,7 @@ impl JobEnvelope {
     ///
     /// Returns an [`Error`] when `lock_key` is invalid or the payload cannot be
     /// serialized.
-    pub fn new<P: Serialize>(
+    pub fn try_new<P: Serialize>(
         queue: Queue,
         kind: &str,
         lock_key: &str,
@@ -336,6 +337,31 @@ impl JobEnvelope {
             max_attempts: None,
             payload: serde_json::to_value(payload).map_err(|e| Error::Execution(e.to_string()))?,
         })
+    }
+
+    /// [`Self::try_new`] for a job that never coalesces into another. Its id is its
+    /// lock key, so it needs no dedup index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when the payload cannot be serialized.
+    pub fn try_new_standalone<P: Serialize>(
+        queue: Queue,
+        kind: &str,
+        payload: &P,
+    ) -> Result<Self, Error> {
+        let id = Uuid::new_v4().to_string();
+        Ok(Self {
+            id: id.clone(),
+            ..Self::try_new(queue, kind, &id, payload)?
+        })
+    }
+
+    /// Whether another job may carry the same lock key, which the dedup index
+    /// then tells of.
+    #[must_use]
+    pub fn is_indexed(&self) -> bool {
+        self.lock_key.as_str() != self.id
     }
 
     /// The payload, for a handler accepting `kinds`. Neither a foreign kind nor
@@ -479,31 +505,15 @@ fn claim_body(instance: &str, claim_ttl_secs: i64) -> Result<(DateTime<Utc>, Byt
     Ok((record.expires_at, Bytes::from(body)))
 }
 
-/// A pending key reserved in [`JobStore::in_flight`] until dropped, so sibling
-/// claim loops skip it without touching the store.
-struct Reservation {
-    in_flight: Arc<Mutex<HashSet<String>>>,
-    storage_key: String,
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.storage_key);
-    }
-}
-
 /// A held claim: the key, the instance token proving ownership, the token the
 /// refresh task raises when the claim is lost, the refresh task itself, and the
-/// local reservation of the job's pending key.
+/// local reservation of the job's pending key, see [`JobStore::in_flight`].
 pub struct JobClaim {
     key: String,
     instance: String,
     lost: CancellationToken,
     refresher: JoinHandle<()>,
-    _reservation: Reservation,
+    _reservation: Arc<()>,
     /// Won over a lapsed holder's record, whose run never finished.
     taken_over: bool,
 }
@@ -584,9 +594,10 @@ pub struct JobStore {
     /// Claim-lease seconds, clamped at construction so chrono arithmetic on it
     /// cannot overflow.
     claim_ttl_secs: i64,
-    /// Without it every local loop walks the same queue head, paying a body
-    /// read and a failed claim per job a sibling already holds.
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    /// The pending keys that a local loop holds, each for as long as the `Arc`
+    /// of its reservation lives. Without it every loop walks the same queue
+    /// head, paying a body read and a failed claim per job a sibling holds.
+    in_flight: Mutex<HashMap<String, Weak<()>>>,
     wakers: QueueWakers,
 }
 
@@ -599,6 +610,7 @@ struct QueueWakers {
     replication: Notify,
     scan: Notify,
     index: Notify,
+    gc: Notify,
 }
 
 impl JobStore {
@@ -636,7 +648,7 @@ impl JobStore {
             claim_ttl_secs: i64::try_from(retry.claim_ttl_secs)
                 .unwrap_or(i64::MAX)
                 .clamp(1, 86_400),
-            in_flight: Arc::default(),
+            in_flight: Mutex::default(),
             wakers: QueueWakers::default(),
         }
     }
@@ -649,6 +661,7 @@ impl JobStore {
             Queue::Replication => &self.wakers.replication,
             Queue::Scan => &self.wakers.scan,
             Queue::Index => &self.wakers.index,
+            Queue::Gc => &self.wakers.gc,
         }
     }
 
@@ -821,11 +834,13 @@ impl JobStore {
     /// files are claimed off the scan and not off the index.
     async fn cleanup_index_if_ours(
         &self,
-        queue: Queue,
-        lock_key: &LockKey,
+        envelope: &JobEnvelope,
         storage_key: &str,
     ) -> Result<(), Error> {
-        let index_path = job_lock_key_index_path(queue.as_str(), lock_key);
+        if !envelope.is_indexed() {
+            return Ok(());
+        }
+        let index_path = job_lock_key_index_path(envelope.queue.as_str(), &envelope.lock_key);
         let ours = match self.store.get(&index_path).await {
             Ok(body) => {
                 parse_lock_key_index(&body).map_or(true, |index| index.storage_key == storage_key)
@@ -840,24 +855,29 @@ impl JobStore {
     }
 
     /// Try to claim `lock_key`: a held unexpired claim yields `None`, a lapsed
-    /// one is deleted, re-created and marked taken over. The takeover is
+    /// one is deleted, re-created and marked taken over, and one its holder
+    /// released meanwhile leaves the key free. The takeover is
     /// deliberately unfenced, so racing claimants may both execute until each
     /// loser's refresher notices, costing a duplicate run of an idempotent
     /// handler and never a lost job.
     async fn try_claim(
         &self,
         lock_key: &LockKey,
-        reservation: Reservation,
+        reservation: Arc<()>,
     ) -> Result<Option<JobClaim>, Error> {
         let key = job_claim_path(lock_key);
         let instance = Uuid::new_v4().to_string();
+        let mut taken_over = false;
         let mut stamped_until = self.acquire_claim(&key, &instance).await?;
-        let taken_over = stamped_until.is_none();
-        if taken_over {
-            if !self.claim_is_stale(&key).await? {
-                return Ok(None);
+        if stamped_until.is_none() {
+            match self.held_claim(&key).await? {
+                HeldClaim::Live => return Ok(None),
+                HeldClaim::Released => {}
+                HeldClaim::Lapsed => {
+                    self.store.delete(&key).await?;
+                    taken_over = true;
+                }
             }
-            self.store.delete(&key).await?;
             stamped_until = self.acquire_claim(&key, &instance).await?;
         }
         let Some(stamped_until) = stamped_until else {
@@ -882,17 +902,17 @@ impl JobStore {
         }))
     }
 
-    /// Reserve `storage_key` for the calling loop, `None` when a sibling loop of
-    /// this process already holds it.
-    fn reserve(&self, storage_key: &str) -> Option<Reservation> {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(storage_key.to_string())
-            .then(|| Reservation {
-                in_flight: self.in_flight.clone(),
-                storage_key: storage_key.to_string(),
-            })
+    /// Reserve `storage_key` for the calling loop until it drops the answer,
+    /// `None` when a sibling loop of this process already holds it.
+    async fn reserve(&self, storage_key: &str) -> Option<Arc<()>> {
+        let mut in_flight = self.in_flight.lock().await;
+        in_flight.retain(|_, held| held.strong_count() > 0);
+        if in_flight.contains_key(storage_key) {
+            return None;
+        }
+        let reservation = Arc::new(());
+        in_flight.insert(storage_key.to_string(), Arc::downgrade(&reservation));
+        Some(reservation)
     }
 
     /// Acquire the claim record per the probed [`ClaimMode`]. Advisory
@@ -944,30 +964,34 @@ impl JobStore {
         }
     }
 
-    /// Whether the claim at `key` is safe to take over: its lease lapsed, or
-    /// it is unreadable and old enough that no live refresher can own it.
-    async fn claim_is_stale(&self, key: &str) -> Result<bool, Error> {
-        match self.store.get(key).await {
-            Ok(raw) => {
-                if let Ok(record) = serde_json::from_slice::<ClaimRecord>(&raw) {
-                    return Ok(record.expires_at < Utc::now());
-                }
-            }
-            Err(StorageError::NotFound) => return Ok(true),
-            Err(e) => return Err(Error::from(e)),
-        }
-        // Unreadable: age it on its mtime, with double the lease as the margin,
-        // so a corrupt claim cannot wedge the lock key forever.
-        let meta = match self.store.head(key).await {
-            Ok(meta) => meta,
-            Err(StorageError::NotFound) => return Ok(true),
+    /// What became of the claim at `key`, which another claimant held.
+    async fn held_claim(&self, key: &str) -> Result<HeldClaim, Error> {
+        let record = match self.store.get(key).await {
+            Ok(raw) => serde_json::from_slice::<ClaimRecord>(&raw),
+            Err(StorageError::NotFound) => return Ok(HeldClaim::Released),
             Err(e) => return Err(Error::from(e)),
         };
-        // With no timestamp there is nothing to age against, so read it as
-        // stale: duplicate execution is tolerated, a wedged lock key is not.
-        Ok(meta.last_modified.is_none_or(|modified| {
-            Utc::now().signed_duration_since(modified).num_seconds() > self.claim_ttl_secs * 2
-        }))
+        let lapsed = if let Ok(record) = record {
+            record.expires_at < Utc::now()
+        } else {
+            // Unreadable: age it on its mtime, with double the lease as the
+            // margin, so a corrupt claim cannot wedge the lock key forever.
+            let meta = match self.store.head(key).await {
+                Ok(meta) => meta,
+                Err(StorageError::NotFound) => return Ok(HeldClaim::Released),
+                Err(e) => return Err(Error::from(e)),
+            };
+            // With no timestamp there is nothing to age against, so read it as
+            // lapsed: duplicate execution is tolerated, a wedged lock key is not.
+            meta.last_modified.is_none_or(|modified| {
+                Utc::now().signed_duration_since(modified).num_seconds() > self.claim_ttl_secs * 2
+            })
+        };
+        Ok(if lapsed {
+            HeldClaim::Lapsed
+        } else {
+            HeldClaim::Live
+        })
     }
 
     /// Release a claim the holder still owns; a lost or taken-over claim is
@@ -998,15 +1022,27 @@ impl JobStore {
     /// first, then created atomically ahead of the pending file. When two
     /// replicas race and both see absence, only one create wins and the loser is
     /// a dedup hit.
-    pub async fn enqueue(&self, mut envelope: JobEnvelope) -> Result<(), Error> {
+    pub async fn enqueue(&self, envelope: JobEnvelope) -> Result<(), Error> {
+        self.enqueue_at(envelope, Utc::now()).await
+    }
+
+    /// [`Self::enqueue`] a job no worker claims before `not_before`. A job
+    /// already pending under the same `lock_key` keeps its own time. One that
+    /// never coalesces costs the create of its pending file and nothing else.
+    pub async fn enqueue_at(
+        &self,
+        mut envelope: JobEnvelope,
+        not_before: DateTime<Utc>,
+    ) -> Result<(), Error> {
         envelope.max_attempts.get_or_insert(self.max_attempts);
 
         // A lookup error (including a failed orphan self-heal) is propagated
         // rather than read as a miss, so a lingering orphan index cannot make
         // the slow path coalesce this distinct job away.
-        if self
-            .find_pending_with_lock_key(envelope.queue, &envelope.lock_key)
-            .await?
+        if envelope.is_indexed()
+            && self
+                .find_pending_with_lock_key(envelope.queue, &envelope.lock_key)
+                .await?
         {
             metrics_provider()
                 .job_queue_enqueued_total
@@ -1015,18 +1051,23 @@ impl JobStore {
             return Ok(());
         }
 
-        let storage_key = make_storage_key(Utc::now(), &envelope.id);
+        let storage_key = make_storage_key(not_before, &envelope.id);
         let pending_path = job_pending_path(envelope.queue.as_str(), &storage_key);
         let index_path = job_lock_key_index_path(envelope.queue.as_str(), &envelope.lock_key);
 
         let pending_body = envelope_body(&envelope)?;
         let index_body = serialize_lock_key_index(&storage_key)?;
 
-        let outcome = if self.store.create_if_absent(&index_path, index_body).await? {
+        let outcome = if !envelope.is_indexed()
+            || self.store.create_if_absent(&index_path, index_body).await?
+        {
             self.store
                 .create_if_absent(&pending_path, pending_body)
                 .await?;
-            self.waker(envelope.queue).notify_one();
+            // A loop would list the queue and find nothing to do.
+            if not_before <= Utc::now() {
+                self.waker(envelope.queue).notify_one();
+            }
             "miss"
         } else {
             "hit"
@@ -1059,9 +1100,9 @@ impl JobStore {
 
     /// A pending envelope to claim, `None` when it is gone or will not parse.
     /// An unparseable one is dropped: the scan walks keys in ascending time
-    /// order, so leaving it would strand every job queued after it. Both queues
-    /// converge without it, since a cache fill re-enqueues on the next
-    /// pull-through and a replication push on the next write or sweep.
+    /// order, so leaving it would strand every job queued after it. A later
+    /// request or `angos reconcile` queues the lost work again; for a gc step
+    /// only `angos scrub` does.
     async fn read_claimable(
         &self,
         queue: Queue,
@@ -1107,7 +1148,7 @@ impl JobStore {
         let offset = usize::try_from(jitter_below(spread as u64)).unwrap_or(0);
         keys[..spread].rotate_left(offset);
         for storage_key in keys {
-            let Some(reservation) = self.reserve(&storage_key) else {
+            let Some(reservation) = self.reserve(&storage_key).await else {
                 continue;
             };
             let Some(envelope) = self.read_claimable(queue, &storage_key).await? else {
@@ -1128,10 +1169,7 @@ impl JobStore {
                 // Claiming while the index still points here would coalesce every
                 // same-`lock_key` enqueue into this job for the whole execution
                 // and drop its write, so leave the job for the next scan.
-                if let Err(e) = self
-                    .cleanup_index_if_ours(queue, &envelope.lock_key, &storage_key)
-                    .await
-                {
+                if let Err(e) = self.cleanup_index_if_ours(&envelope, &storage_key).await {
                     warn!(
                         lock_key = %envelope.lock_key,
                         error = %e,
@@ -1159,11 +1197,14 @@ impl JobStore {
                     .await?;
                     continue;
                 }
-                debug!(
-                    lock_key = envelope.lock_key.as_str(),
-                    worker_id = self.worker_id.as_str(),
-                    "Claimed job"
-                );
+                // The collector tells of its many jobs itself, in a line each.
+                if queue != Queue::Gc {
+                    debug!(
+                        lock_key = envelope.lock_key.as_str(),
+                        worker_id = self.worker_id.as_str(),
+                        "Claimed job"
+                    );
+                }
                 if ready > 1 {
                     self.waker(queue).notify_one();
                 }
@@ -1202,8 +1243,7 @@ impl JobStore {
         let pending_path = job_pending_path(envelope.queue.as_str(), &storage_key);
         let cleanup = async {
             self.store.delete(&pending_path).await?;
-            self.cleanup_index_if_ours(envelope.queue, &envelope.lock_key, &storage_key)
-                .await
+            self.cleanup_index_if_ours(&envelope, &storage_key).await
         };
         match cleanup.await {
             Ok(()) => {
@@ -1290,7 +1330,9 @@ impl JobStore {
             // producer that indexed a fresh job meanwhile keeps its entry, since
             // a missed dedup costs a duplicate job while clobbering the entry
             // would strand that producer's pending file.
-            let _ = self.store.create_if_absent(&index_path, index_body).await?;
+            if updated.is_indexed() {
+                let _ = self.store.create_if_absent(&index_path, index_body).await?;
+            }
             Ok::<_, StorageError>(())
         };
         let result = rewrite.await;
@@ -1339,8 +1381,7 @@ impl JobStore {
         let bury = async {
             self.store.put(&failed_path, failed_body).await?;
             self.store.delete(&pending_path).await?;
-            self.cleanup_index_if_ours(envelope.queue, &envelope.lock_key, &storage_key)
-                .await
+            self.cleanup_index_if_ours(envelope, &storage_key).await
         };
         let result = bury.await;
         self.release_claim(claim).await;
@@ -1405,8 +1446,8 @@ impl JobStore {
         // Only the `lock_key` needs the body, so a record that will not parse is
         // still deletable: retiring it is the one recovery path, and its index
         // entry is reclaimed by the orphan-job sweep.
-        let lock_key = match self.read_pending(queue, storage_key).await {
-            Ok(envelope) => Some(envelope.lock_key),
+        let envelope = match self.read_pending(queue, storage_key).await {
+            Ok(envelope) => Some(envelope),
             Err(Error::Corrupt(e)) => {
                 warn!("job queue: deleting unreadable pending job '{storage_key}': {e}");
                 None
@@ -1416,12 +1457,21 @@ impl JobStore {
         // Surface a stale key as `NotFound` before the idempotent delete.
         self.store.head(&pending_path).await?;
         self.store.delete(&pending_path).await?;
-        if let Some(lock_key) = lock_key {
-            self.cleanup_index_if_ours(queue, &lock_key, storage_key)
-                .await?;
+        if let Some(envelope) = envelope {
+            self.cleanup_index_if_ours(&envelope, storage_key).await?;
         }
         Ok(())
     }
+}
+
+/// What reading a claim that another claimant held concluded.
+enum HeldClaim {
+    Live,
+    /// Gone: its holder ended normally.
+    Released,
+    /// Its lease ran out, or it is unreadable and old enough that no live
+    /// refresher can own it.
+    Lapsed,
 }
 
 /// What one refresh-tick read of the claim key concluded.
@@ -1503,10 +1553,21 @@ async fn refresh_claim_loop(
 /// often to read it, and how far ahead an envelope still counts as pending.
 /// A configuration reload replaces it wholesale, the way a reload replaces the
 /// listener's server context.
+#[derive(Clone)]
 pub struct QueueDepthRefresh {
     pub store: Arc<JobStore>,
     pub period: Duration,
     pub ready_horizon_secs: u64,
+}
+
+impl QueueDepthRefresh {
+    pub fn new(store: Arc<JobStore>, config: &JobQueueConfig) -> Self {
+        Self {
+            store,
+            period: Duration::from_secs(config.pending_refresh_interval_secs),
+            ready_horizon_secs: config.pending_ready_horizon_secs,
+        }
+    }
 }
 
 /// A ticker firing every `period`, its immediate first tick consumed so the

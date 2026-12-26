@@ -4,27 +4,32 @@
 //! service's to decide.
 
 use std::fmt::{self, Display, Formatter};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer};
+use tokio::time::Instant;
 use tracing::instrument;
 
 use angos_oci::{Descriptor, Digest, MediaType, Namespace, Reference, Tag};
 use angos_storage::ObjectStore;
 
 use crate::registry::keys::REPOS_ROOT;
+use crate::registry::metadata_store::layout::{LayoutAccess, Switch};
 use crate::registry::{Error, pagination};
 
 pub mod access_time;
 mod blob_index;
 mod catalog;
 mod gc;
+pub mod grants;
+pub mod layout;
 mod listing;
-mod record;
+pub mod record;
 pub mod tag;
+pub mod uses;
 
 pub use access_time::AccessEntry;
 pub use blob_index::BlobIndex;
@@ -128,6 +133,7 @@ impl LinkMetadata {
 pub struct MetadataStore {
     object: Arc<dyn ObjectStore>,
     pub settings: Settings,
+    switch: Arc<Switch>,
 }
 
 /// Keys fetched per page when the store walks a directory it does not bound
@@ -137,6 +143,12 @@ pub const LIST_PAGE: u16 = 1000;
 /// Default reclamation grace period, which only has to exceed the widest
 /// adjacent-request gap on a write path plus clock skew.
 pub const DEFAULT_GC_GRACE_SECS: u64 = 300;
+
+/// How long a request may run under the default listener configuration.
+const DEFAULT_REQUEST_WINDOW_SECS: NonZeroU64 = NonZeroU64::MIN.saturating_add(3660 - 1);
+
+/// Default time an unused blob is kept in place, a day.
+pub const DEFAULT_GC_WINDOW_SECS: NonZeroU64 = NonZeroU64::MIN.saturating_add(86_400 - 1);
 
 /// Default count of reference keys a manifest push or pull-through fill writes
 /// at once: a manifest can list tens of thousands of digests.
@@ -204,6 +216,45 @@ pub struct Settings {
     pub pull_history: PullHistoryConfig,
     /// How long a released reclamation marker keeps blocking writers.
     pub release_linger_ms: i64,
+    /// The longest a request lasts, and the most two replicas' clocks differ.
+    /// The in-place layout's collector rests on it.
+    pub request_window_secs: NonZeroU64,
+    /// How long that collector keeps an unused blob after a client was last
+    /// told that it is there. Never less than a request may last.
+    pub gc_window_secs: NonZeroU64,
+    pub layout: LayoutAccess,
+}
+
+/// `secs` as a delta no arithmetic on a present date overflows with.
+fn seconds(secs: u64) -> TimeDelta {
+    TimeDelta::seconds(i64::from(u32::try_from(secs).unwrap_or(u32::MAX)))
+}
+
+impl Settings {
+    #[must_use]
+    pub fn request_window(&self) -> TimeDelta {
+        seconds(self.request_window_secs.get())
+    }
+
+    #[must_use]
+    pub fn gc_window(&self) -> TimeDelta {
+        seconds(self.gc_window_secs.get())
+    }
+
+    /// Whether the request that started at `since` may still be running: one
+    /// window for the request, one for the clocks.
+    #[must_use]
+    pub fn may_be_in_flight(&self, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        now.signed_duration_since(since) < self.request_window() * 2
+    }
+
+    /// Whether a step that began at `started`, bounded by no request, took
+    /// longer than one may: others then take what it wrote first for the
+    /// leftover of a crash.
+    #[must_use]
+    pub fn outlasts_a_request(&self, started: Instant) -> bool {
+        started.elapsed().as_secs() >= self.request_window_secs.get()
+    }
 }
 
 impl Default for Settings {
@@ -214,6 +265,9 @@ impl Default for Settings {
             gc_grace_secs: DEFAULT_GC_GRACE_SECS,
             pull_history: PullHistoryConfig::default(),
             release_linger_ms: DEFAULT_RELEASE_LINGER_MS,
+            request_window_secs: DEFAULT_REQUEST_WINDOW_SECS,
+            gc_window_secs: DEFAULT_GC_WINDOW_SECS,
+            layout: LayoutAccess::default(),
         }
     }
 }
@@ -221,7 +275,11 @@ impl Default for Settings {
 impl MetadataStore {
     #[must_use]
     pub fn new(object: Arc<dyn ObjectStore>, settings: Settings) -> Self {
-        Self { object, settings }
+        Self {
+            object,
+            settings,
+            switch: Arc::default(),
+        }
     }
 
     pub fn object_store(&self) -> &Arc<dyn ObjectStore> {
@@ -244,7 +302,8 @@ impl MetadataStore {
                 self.put_tag_entry(namespace, tag, target, None).await?;
             }
             LinkKind::Digest(digest) => {
-                self.put_revision(namespace, digest, None, None).await?;
+                self.put_revision(namespace, digest, None, None, None)
+                    .await?;
             }
             LinkKind::Referrer { subject, referrer } => {
                 self.put_referrer(namespace, subject, referrer, None)
@@ -300,11 +359,11 @@ mod tests {
     async fn a_written_link_reads_back_and_stops_resolving_once_dropped() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("test-update-links").unwrap();
+            let namespace = &Namespace::try_new("test-update-links").unwrap();
             let digest1 = put_blob_direct(&test_case.blob_store(), b"content1").await;
             let digest2 = put_blob_direct(&test_case.blob_store(), b"content2").await;
 
-            let tag = LinkKind::Tag(Tag::new("v1").unwrap());
+            let tag = LinkKind::Tag(Tag::try_new("v1").unwrap());
             let revision = LinkKind::Digest(digest2.clone());
 
             seed_links(
@@ -345,12 +404,12 @@ mod tests {
     async fn a_revision_keeps_its_recorded_media_type() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = Namespace::new("media-type-test").unwrap();
+            let namespace = Namespace::try_new("media-type-test").unwrap();
             let digest = Digest::sha256_of_bytes(b"test content");
             let recorded =
-                MediaType::new("application/vnd.docker.distribution.manifest.v2+json").unwrap();
+                MediaType::try_new("application/vnd.docker.distribution.manifest.v2+json").unwrap();
 
-            m.put_revision(&namespace, &digest, Some(recorded.clone()), None)
+            m.put_revision(&namespace, &digest, Some(recorded.clone()), None, None)
                 .await
                 .unwrap();
             let revision = m
@@ -370,7 +429,7 @@ mod tests {
         let revision: RevisionRecord = serde_json::from_slice(body).unwrap();
         assert_eq!(
             revision.media_type,
-            Some(MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap())
+            Some(MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap())
         );
     }
 }

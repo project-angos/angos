@@ -51,6 +51,7 @@ mod tests {
     use std::sync::Arc;
 
     use tracing::Level;
+    use tracing::subscriber::with_default;
 
     use super::*;
     use crate::test_fixtures::logging::LogCapture;
@@ -76,7 +77,7 @@ mod tests {
             .with_ansi(false)
             .finish();
 
-        let certificate = tracing::subscriber::with_default(subscriber, || {
+        let certificate = with_default(subscriber, || {
             authenticate(&parts_with_certificate(vec![0u8; 100]))
         });
 

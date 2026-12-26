@@ -491,7 +491,7 @@ kubectl get secret -n registry registry-tls -o yaml > tls-backup.yaml
 
 **Recovery Plan:**
 
-- **Bucket loss:** Restore from cross-region replication or versioning
+- **Bucket loss:** Restore from cross-region replication or versioning. If the blob store and the metadata store use two buckets, restore both to the same moment, then [run scrub](run-storage-maintenance.md#after-restoring-a-backup)
 - **Configuration loss:** Reapply from version control or backup files
 - **Complete failure:** Redeploy Deployment manifests, reapply Secrets, data is intact in S3
 

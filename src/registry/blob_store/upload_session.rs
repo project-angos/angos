@@ -3,8 +3,11 @@
 //! Everything an upload must survive a crash with lives under the container
 //! `v2/repositories/<namespace>/_uploads/<session_id>/`: the `session.json`
 //! record (last activity, committed offset, hasher checkpoint), the assembled
-//! `data` bytes, the S3-only `staged/<offset>` remainder, and one empty
-//! `chunk/<offset>` claim per chunk written.
+//! `data` bytes, the S3-only `staged/<offset>` remainder, and one
+//! `chunk/<offset>` claim per chunk written. A chunk that takes the place of one
+//! that failed or whose server died has a claim `takeover/<offset>.<n>`: what
+//! the first one still writes may land in the bytes, which both share, so the
+//! blob is read back before it is published.
 //!
 //! The backend owns the upload mechanics behind its keyed `ObjectStore`
 //! methods, so nothing about them is persisted here.
@@ -16,22 +19,27 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
+use futures_util::FutureExt;
+use futures_util::stream::{self, FuturesUnordered, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, copy, sink};
+use tokio_util::io::ReaderStream;
 use tracing::{instrument, warn};
 
 use angos_oci::{Algorithm, Digest, Namespace, UploadSessionId};
-use angos_storage::{Error as StorageError, Page, paginated};
+use angos_storage::{Claim, Error as StorageError, Page, paginated};
 
 use crate::registry::Error;
 use crate::registry::blob_store::hashing::{Hasher, HashingReader, hashing_stream};
 use crate::registry::blob_store::{BlobStore, UploadSummary};
-use crate::registry::keys::{DigestExt, NamespaceExt, REPOS_ROOT};
+use crate::registry::keys::{NamespaceExt, Placement, REPOS_ROOT};
 
 /// Bytes peeked from a chunked (`None`) body to tell an empty finalize from
 /// one carrying data.
 const PEEK_FRAME_SIZE: usize = 8 * 1024;
+
+/// The directory of the claims that took the place of another.
+const TAKEOVERS: &str = "takeover";
 
 /// The durable `session.json`: an upload's progress as of its last write.
 #[derive(Serialize, Deserialize)]
@@ -172,7 +180,8 @@ impl BlobStore {
             // surfaced, as the tag walk does for tags: scrub reports and
             // reclaims such directories, so the drop is silent.
             if is_namespace
-                && let Ok(namespace) = Namespace::new(prefix.strip_suffix('/').unwrap_or(&prefix))
+                && let Ok(namespace) =
+                    Namespace::try_new(prefix.strip_suffix('/').unwrap_or(&prefix))
             {
                 namespaces.push(namespace);
             }
@@ -304,21 +313,40 @@ impl BlobStore {
         };
 
         // Two appends resuming one offset would store one's bytes under the
-        // other's checkpoint, so only the first to claim the offset writes.
-        let claim = format!(
-            "{}/chunk/{}",
-            namespace.upload_container_path(session_id),
-            record.committed_offset
-        );
-        if !self.object.create_if_absent(&claim, Bytes::new()).await? {
-            return Err(Error::RangeNotSatisfiable);
-        }
+        // other's checkpoint, so only the holder of the last claim writes.
+        let committed = record.committed_offset;
+        let container = namespace.upload_container_path(session_id);
+        let name = |number| match number {
+            0 => format!("{container}/chunk/{committed}"),
+            number => format!("{container}/{TAKEOVERS}/{committed}.{number}"),
+        };
+        let current = || {
+            async {
+                match self
+                    .object
+                    .get(&namespace.upload_session_path(session_id))
+                    .await
+                {
+                    Ok(raw) => Ok(SessionFile::decode(&raw)
+                        .is_ok_and(|session| session.committed_offset == committed)),
+                    Err(StorageError::NotFound) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
+            .boxed()
+        };
+        let store = &self.object;
+        let mut claim = Claim::take(store.as_ref(), name, 0, Some(&current)).await?;
+        let upload_path = namespace.upload_path(session_id);
 
-        let appended = async {
+        let takes_over = claim.number > 0;
+        let append = async {
+            if takes_over {
+                self.restage(&upload_path, committed).await?;
+            }
             let hashing_reader = HashingReader::new(stream, hasher);
             let (body_stream, finish) = hashing_stream(hashing_reader, content_length);
 
-            let upload_path = namespace.upload_path(session_id);
             let write_result = self
                 .object
                 .write_upload(&upload_path, body_stream, content_length)
@@ -344,7 +372,6 @@ impl BlobStore {
                 warn!(
                     "Upload session staged {backend_total} bytes but hashed {hashed_total}, failing closed"
                 );
-                let _ = self.delete_upload(namespace, session_id).await;
                 return Err(Error::DigestInvalid);
             }
 
@@ -355,13 +382,43 @@ impl BlobStore {
             self.write_session(namespace, session_id, &record).await?;
 
             Ok((hasher, hashed_total))
-        }
-        .await;
-        // Best-effort, so a failed chunk can be retried at the same offset.
-        if appended.is_err() {
-            let _ = self.object.delete(&claim).await;
+        };
+        let appended = claim.hold(store.as_ref(), Box::pin(append)).await;
+        match &appended {
+            Ok(_) => {}
+            // It can never complete.
+            Err(Error::DigestInvalid) => {
+                let _ = self.delete_upload(namespace, session_id).await;
+            }
+            // Best-effort, so a failed chunk can be retried at the same offset.
+            Err(_) => claim.release(store.as_ref()).await,
         }
         appended
+    }
+
+    /// Have the upload at `key` hold its first `committed` bytes alone, without
+    /// those of a chunk that no session tells of.
+    async fn restage(&self, key: &str, committed: u64) -> Result<(), Error> {
+        let nothing = Box::pin(stream::empty());
+        let held = self.object.write_upload(key, nothing, Some(0)).await?;
+        if held == committed {
+            return Ok(());
+        }
+        if committed == 0 {
+            return Ok(self.object.abort_upload(key).await?);
+        }
+        // A backend may keep the bytes elsewhere until then.
+        self.object.complete_upload(key).await?;
+        let (staged, held) = self.object.get_stream(key, None).await?;
+        if held < committed {
+            warn!("Upload session staged {held} of its {committed} bytes, failing closed");
+            return Err(Error::DigestInvalid);
+        }
+        // What a request that is not dead yet writes from now on is to what is gone.
+        self.object.abort_upload(key).await?;
+        let body = Box::pin(ReaderStream::new(staged.take(committed)));
+        self.object.write_upload(key, body, Some(committed)).await?;
+        Ok(())
     }
 
     #[instrument(skip(self))]
@@ -377,8 +434,8 @@ impl BlobStore {
         })
     }
 
-    /// Finish the upload and promote the assembled data to its canonical blob
-    /// path.
+    /// Finish the upload and promote the assembled data to where the blob is to
+    /// be.
     ///
     /// The session record is consumed up front, so a re-run returns
     /// [`Error::BlobUploadUnknown`] instead of re-finalizing an already
@@ -394,10 +451,15 @@ impl BlobStore {
         session_id: &UploadSessionId,
         digest: &Digest,
         hashed_size: u64,
+        placement: Placement,
     ) -> Result<(), Error> {
-        // The record's existence alone answers liveness, so a HEAD suffices.
+        // Tells whether the record exists, and whether a request may have
+        // written what no session tells of.
+        let container = namespace.upload_container_path(session_id);
+        let found = self.object.list_all_children(&container).await?;
         let session_key = namespace.upload_session_path(session_id);
-        if !self.object.exists(&session_key).await? {
+        let is_session = |name: &String| format!("{container}/{name}") == session_key;
+        if !found.objects.iter().any(is_session) {
             return Err(Error::BlobUploadUnknown);
         }
         self.object.delete(&session_key).await?;
@@ -414,17 +476,32 @@ impl BlobStore {
             let _ = self.delete_upload(namespace, session_id).await;
             return Err(Error::DigestInvalid);
         }
+        if found.sub_prefixes.iter().any(|name| name == TAKEOVERS)
+            && !self.hashes_to(&upload_key, digest, hashed_size).await?
+        {
+            warn!("Staged other bytes than those hashed, refusing to promote");
+            let _ = self.delete_upload(namespace, session_id).await;
+            return Err(Error::DigestInvalid);
+        }
 
-        let blob_key = digest.blob_path();
+        let blob_key = placement.path(digest);
         self.object
             .promote_upload(&upload_key, &blob_key, hashed_size)
             .await?;
 
         // Best-effort sweep; scrub reclaims whatever is left.
-        let container = namespace.upload_container_path(session_id);
         let _ = self.object.delete_prefix(&container).await;
 
         Ok(())
+    }
+
+    /// Whether the first `size` bytes at `key` hash to `digest`.
+    async fn hashes_to(&self, key: &str, digest: &Digest, size: u64) -> Result<bool, Error> {
+        let (staged, _) = self.object.get_stream(key, None).await?;
+        let hasher = Hasher::for_algorithm(digest.algorithm());
+        let mut reader = HashingReader::new(staged.take(size), hasher);
+        copy(&mut reader, &mut sink()).await?;
+        Ok(reader.into_hasher().digest(digest.algorithm())? == *digest)
     }
 
     /// Abort the upload and delete the session artifacts plus any staged

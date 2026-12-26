@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use futures_util::stream::{self, TryStreamExt};
 use tracing::{debug, info};
 use uuid::Uuid;
 
-use angos_oci::{Digest, Namespace, Reference, Tag};
+use angos_oci::{Digest, Manifest, Namespace, Reference, Tag};
 use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::command::bootstrap;
 use crate::command::maintenance::action::{
-    ATIME_CONCURRENCY, Action, AtimeCompaction, JobAction, LOST_AND_FOUND_PREFIX, WalkedStore,
+    ATIME_CONCURRENCY, Action, AtimeCompaction, InPlaceAction, JobAction, WalkedStore,
 };
 use crate::command::maintenance::error::Error;
 use crate::configuration::Configuration;
@@ -22,7 +23,9 @@ use crate::jobs::store::{
 };
 use crate::layer;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::{DigestExt, NamespaceExt};
+use crate::registry::collector::{Collector, GcJob};
+use crate::registry::keys::{DigestExt, LOST_AND_FOUND_PREFIX, NamespaceExt, Placement};
+use crate::registry::manifest::referenced_digests;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::registry::{Error as RegistryError, Registry};
@@ -106,6 +109,7 @@ pub struct Executor {
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
     job_store: Arc<JobStore>,
+    collector: Collector,
     /// The registry the retention deletions run through, so they take the
     /// standard delete path (locking, blob reclaim, events, replication).
     registry: Option<Arc<Registry>>,
@@ -120,6 +124,11 @@ impl Executor {
         registry: Option<Arc<Registry>>,
     ) -> Self {
         Self {
+            collector: Collector::new(
+                blob_store.clone(),
+                metadata_store.clone(),
+                job_store.clone(),
+            ),
             blob_store,
             metadata_store,
             job_store,
@@ -195,12 +204,27 @@ impl Executor {
             .map_err(|e| Error::from(RegistryError::from(e)))
     }
 
+    /// Queue a step for the collector, which the servers run. It checks again
+    /// what this run found, and waits while a request of the former layout may
+    /// still be running.
+    async fn enqueue_gc(&self, step: &GcJob) -> Result<(), Error> {
+        self.collector
+            .run_at(step, Utc::now())
+            .await
+            .map_err(|e| Error::JobQueue(format!("failed to enqueue gc job: {e}")))
+    }
+
     /// The collector's only irreversible action, fenced by the marker protocol
     /// rather than a lock: age-gate, check liveness, publish a run covering the
     /// digest, re-verify under a refreshed marker, then delete. A writer either
     /// landed its reference before the re-verification or saw the marker in its
-    /// own check and backed off.
+    /// own check and backed off. In a store that keeps blobs in place, this only
+    /// queues a step for the collector of the servers.
     async fn delete_orphan_blob(&self, digest: Digest) -> Result<(), Error> {
+        if self.metadata_store.switched_now().await? {
+            let placement = Placement::Digest;
+            return self.enqueue_gc(&GcJob::Bytes { digest, placement }).await;
+        }
         // Fresh bytes are unconditionally live: an upload's `own` key or a
         // push's reference may still be in flight.
         let Some(fresh) = self
@@ -223,6 +247,12 @@ impl Executor {
                     info!("skipping orphan blob deletion: '{digest}' became live under the marker");
                     return Ok(());
                 }
+                // Asked last: in a store that switched since, a grant this
+                // listing knows nothing of may hold the bytes.
+                if self.metadata_store.switched_now().await? {
+                    info!("skipping orphan blob deletion: the store now keeps blobs in place");
+                    return Ok(());
+                }
                 match self.blob_store.delete_blob(&digest).await {
                     Ok(()) | Err(RegistryError::BlobUnknown | RegistryError::NotFound) => {}
                     Err(e) => return Err(e),
@@ -237,7 +267,9 @@ impl Executor {
 
     /// Remove a blob-index entry, re-checking at apply time that the removal
     /// is still justified. An entry re-legitimized since classification, by an
-    /// upload landing the bytes or a push recreating the link, is kept.
+    /// upload landing the bytes or a push recreating the link, is kept. So is
+    /// one a stored manifest backs in a store that keeps blobs in place, where
+    /// the bytes may be elsewhere.
     async fn remove_blob_index_link(
         &self,
         namespace: Namespace,
@@ -250,13 +282,16 @@ impl Executor {
             Err(e) => return Err(Error::from(e)),
         };
         // A blob self-grant is its own record.
-        if bytes_exist
-            && (matches!(link, LinkKind::Blob(_))
-                || self
+        let live = if matches!(link, LinkKind::Blob(_)) {
+            bytes_exist
+        } else {
+            (bytes_exist || self.metadata_store.switched_or_fail().await?)
+                && self
                     .metadata_store
                     .reference_backed(&namespace, &link, &blob)
-                    .await?)
-        {
+                    .await?
+        };
+        if live {
             info!("skipping blob-index removal: entry for '{namespace}/{blob}' is live again");
             return Ok(());
         }
@@ -303,6 +338,64 @@ impl Executor {
             .insert_reference(&namespace, &blob, &link)
             .await?;
         Ok(())
+    }
+
+    /// Recreate the record of a manifest whose body is still there. It names no
+    /// push, so in a store that keeps blobs in place the uses of the manifest are
+    /// written too, or the collector could take its blobs for unused.
+    async fn recreate_revision(&self, namespace: Namespace, digest: Digest) -> Result<(), Error> {
+        let body = match self.blob_store.read(&digest).await {
+            Ok(body) => body,
+            Err(RegistryError::BlobUnknown) => {
+                info!("skipping record repair: the body of '{namespace}@{digest}' is gone");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let store = &self.metadata_store;
+        let manifest =
+            Manifest::from_slice(&body).map_err(|e| RegistryError::manifest_invalid(&e))?;
+        store
+            .pin_references(
+                &namespace,
+                &[(digest.clone(), LinkKind::Digest(digest.clone()))],
+            )
+            .await?;
+        if store.switched_or_fail().await? {
+            for blob in referenced_digests(&manifest) {
+                store
+                    .recover_use(&namespace, &blob, &digest, Utc::now())
+                    .await?;
+            }
+        }
+        let body = String::from_utf8(body).ok();
+        store
+            .put_revision(&namespace, &digest, None, None, body)
+            .await?;
+        Ok(())
+    }
+
+    /// Write a manifest's body back from its record, if the record is there
+    /// still and holds what the digest names.
+    async fn restore_manifest_body(
+        &self,
+        namespace: Namespace,
+        digest: Digest,
+    ) -> Result<(), Error> {
+        let record = self
+            .metadata_store
+            .revision_record(&namespace, &digest)
+            .await?;
+        let Some(body) = record.and_then(|record| record.body) else {
+            return Ok(());
+        };
+        if Digest::from_bytes(digest.algorithm(), &body) != digest {
+            return Err(RegistryError::Corrupt(format!(
+                "the record of '{namespace}@{digest}' holds another manifest"
+            ))
+            .into());
+        }
+        Ok(self.blob_store.put_blob(&digest, Bytes::from(body)).await?)
     }
 
     async fn remove_orphan_blob_grant(
@@ -443,6 +536,11 @@ impl Executor {
             return Ok(());
         }
 
+        if self.used_by_a_push(&namespace, &digest).await? {
+            info!("skipping orphan manifest deletion: a push uses '{namespace}@{digest}'");
+            return Ok(());
+        }
+
         // Under a marker, a push pinning the digest after the re-check backs
         // off instead of landing a reference the delete then strands.
         let registry = self.retention_registry()?;
@@ -470,6 +568,23 @@ impl Executor {
             })
             .await
             .map_err(Error::from)
+    }
+
+    /// Whether a push still running, or that just ended, stored an index naming
+    /// the manifest. In a store that keeps blobs in place, its use says so
+    /// before any reference does.
+    async fn used_by_a_push(&self, namespace: &Namespace, digest: &Digest) -> Result<bool, Error> {
+        let store = &self.metadata_store;
+        if !store.switched_or_fail().await? {
+            return Ok(false);
+        }
+        let now = Utc::now();
+        let uses = store.list_uses(namespace, digest).await?;
+        Ok(uses.iter().any(|entry| {
+            store
+                .settings
+                .may_be_in_flight(entry.nonce.created_at(), now)
+        }))
     }
 
     async fn apply_job(&self, job: JobAction) -> Result<(), Error> {
@@ -558,17 +673,35 @@ impl Executor {
         }
     }
 
+    async fn apply_in_place(&self, action: InPlaceAction) -> Result<(), Error> {
+        let store = &self.metadata_store;
+        match action {
+            InPlaceAction::Collect(step) => self.enqueue_gc(&step).await,
+            InPlaceAction::DeleteLeftover { key, .. } => {
+                let objects = store.object_store();
+                Ok(objects.delete(&key).await.map_err(RegistryError::from)?)
+            }
+            InPlaceAction::RecordUse {
+                namespace,
+                blob,
+                manifest,
+            } => Ok(store
+                .recover_use(&namespace, &blob, &manifest, Utc::now())
+                .await?),
+        }
+    }
+
     /// A key already gone is the outcome wanted, not a failure.
     async fn reap_catalog_index(&self, namespace: Namespace) -> Result<(), Error> {
-        match self
-            .metadata_store
-            .object_store()
-            .delete(&namespace.catalog_index_path())
-            .await
-        {
-            Ok(()) | Err(StorageError::NotFound) => Ok(()),
-            Err(e) => Err(Error::from(RegistryError::from(e))),
+        // Deleting the second one while a push runs costs only another walk of
+        // the namespace by the collector.
+        for key in [namespace.catalog_index_path(), namespace.uses_known_path()] {
+            match self.metadata_store.object_store().delete(&key).await {
+                Ok(()) | Err(StorageError::NotFound) => {}
+                Err(e) => return Err(Error::from(RegistryError::from(e))),
+            }
         }
+        Ok(())
     }
 
     /// Delete a dedup index whose pending job never landed, re-checking both
@@ -667,6 +800,15 @@ impl ActionSink for Executor {
             Action::RemoveOrphanBlobGrant { namespace, blob } => {
                 self.remove_orphan_blob_grant(namespace, blob).await
             }
+            Action::InPlace(action) => self.apply_in_place(action).await,
+            Action::RestoreManifestBody { namespace, digest } => {
+                self.restore_manifest_body(namespace, digest).await
+            }
+            Action::RecreateLink {
+                namespace,
+                link: LinkKind::Digest(digest),
+                ..
+            } => self.recreate_revision(namespace, digest).await,
             Action::RecreateLink {
                 namespace,
                 link,
@@ -750,11 +892,13 @@ mod tests {
     use crate::cache_fill::{CACHE_FETCH_BLOB_KIND, CacheFetchBlobPayload};
     use crate::command::maintenance::test_helper::test_executor;
     use crate::jobs::JobState;
+    use crate::jobs::runner::run_once;
     use crate::jobs::store::{ClaimMode, FailOutcome};
+    use crate::registry::keys::{GC_ROOT, UniqueId, UseEntry};
     use crate::registry::metadata_store::{LinkKind, MetadataStore, Settings};
     use crate::registry::test_utils::{
-        FSRegistryTestCase, RegistryTestCase, for_each_backend, metadata_store_over,
-        put_blob_direct, seed_links,
+        BlobLayout, FSRegistryTestCase, RegistryTestCase, for_each_backend, for_each_backend_in,
+        metadata_store_over, put_blob_direct, seed_links, switch_to_in_place_blobs, test_job_store,
     };
     use crate::replication::REPLICATION_DELETE_MANIFEST_KIND;
 
@@ -784,13 +928,22 @@ mod tests {
             let orphan_content = b"executor real-run test";
             let orphan_digest = put_blob_direct(&blob_store, orphan_content).await;
 
-            let executor = test_executor(blob_store.clone(), metadata_store);
+            let executor = test_executor(blob_store.clone(), metadata_store.clone());
 
             executor
                 .apply(Action::DeleteOrphanBlob(orphan_digest.clone()))
                 .await
                 .unwrap();
 
+            if metadata_store.switched().await {
+                assert!(
+                    blob_store.read(&orphan_digest).await.is_ok(),
+                    "the collector alone may delete the blob"
+                );
+                let jobs = test_job_store(&metadata_store);
+                let collector = Collector::new(blob_store.clone(), metadata_store, jobs.clone());
+                assert!(run_once(&jobs, &collector, Queue::Gc).await.unwrap());
+            }
             assert!(
                 blob_store.read(&orphan_digest).await.is_err(),
                 "real-run must delete the blob"
@@ -829,7 +982,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             // Grant first (as an upload does), then the bytes land before the
             // prune-emitted removal is applied.
@@ -866,7 +1019,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             let digest = Digest::sha256_of_bytes(b"never uploaded");
             metadata_store
@@ -902,7 +1055,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             // A pushed layer: its per-referrer entry is backed while the
             // referring manifest's revision resolves.
@@ -951,7 +1104,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             // A reference entry whose referring revision does not resolve:
             // the dangling state scrub confirms before emitting the removal.
@@ -990,7 +1143,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             // Byteless and unbacked, but freshly written.
             let digest = Digest::sha256_of_bytes(b"re-pushed between waves");
@@ -1028,7 +1181,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             let digest = put_blob_direct(&blob_store, b"grant-only blob").await;
             metadata_store
@@ -1094,8 +1247,8 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let blob_store = case.blob_store();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/ci").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("test-repo/ci").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let judged = put_blob_direct(&blob_store, b"what retention judged").await;
         let pushed = put_blob_direct(&blob_store, b"what CI pushed meanwhile").await;
         let judged_at = Utc::now() - TimeDelta::seconds(60);
@@ -1139,8 +1292,8 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let blob_store = case.blob_store();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/ci").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("test-repo/ci").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
 
         let judged = put_blob_direct(&blob_store, b"what retention judged").await;
         let repushed = put_blob_direct(&blob_store, b"what CI just pushed").await;
@@ -1203,7 +1356,7 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let blob_store = case.blob_store();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/mid-push").unwrap();
+        let namespace = Namespace::try_new("test-repo/mid-push").unwrap();
 
         let content = b"a platform manifest whose index has not landed yet";
         let digest = put_blob_direct(&blob_store, content).await;
@@ -1279,9 +1432,9 @@ mod tests {
     async fn executor_keeps_an_old_manifest_tagged_since_it_was_judged() {
         let case = FSRegistryTestCase::new();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/retagged").unwrap();
+        let namespace = Namespace::try_new("test-repo/retagged").unwrap();
         let digest = old_revision(&case, &namespace).await;
-        let tag = LinkKind::Tag(Tag::new("prod").unwrap());
+        let tag = LinkKind::Tag(Tag::try_new("prod").unwrap());
         seed_links(
             &metadata_store,
             &namespace,
@@ -1321,9 +1474,9 @@ mod tests {
     async fn executor_orphan_manifest_delete_spares_a_tag_younger_than_the_grace() {
         let case = FSRegistryTestCase::new();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/raced").unwrap();
+        let namespace = Namespace::try_new("test-repo/raced").unwrap();
         let digest = old_revision(&case, &namespace).await;
-        let tag = LinkKind::Tag(Tag::new("prod").unwrap());
+        let tag = LinkKind::Tag(Tag::try_new("prod").unwrap());
         seed_links(
             &metadata_store,
             &namespace,
@@ -1378,7 +1531,7 @@ mod tests {
             {
                 return Ok(());
             }
-            let tag = Tag::new("prod").unwrap();
+            let tag = Tag::try_new("prod").unwrap();
             // A refused pin fails the push, which the client retries.
             if self
                 .store
@@ -1404,7 +1557,7 @@ mod tests {
     async fn executor_orphan_manifest_delete_fences_a_tag_landing_mid_delete() {
         for_each_backend(async |test_case| {
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/fenced").unwrap();
+            let namespace = Namespace::try_new("test-repo/fenced").unwrap();
             let digest =
                 put_blob_direct(&test_case.blob_store(), b"an orphan being retagged").await;
             let revision = LinkKind::Digest(digest.clone());
@@ -1433,7 +1586,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let tag = LinkKind::Tag(Tag::new("prod").unwrap());
+            let tag = LinkKind::Tag(Tag::try_new("prod").unwrap());
             assert!(
                 metadata_store.read_link(&namespace, &tag).await.is_err()
                     || metadata_store
@@ -1451,10 +1604,10 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let digest = put_blob_direct(&blob_store, b"orphan manifest, missing blob").await;
             let revision = LinkKind::Digest(digest.clone());
-            let tag = LinkKind::Tag(Tag::new("dangling").unwrap());
+            let tag = LinkKind::Tag(Tag::try_new("dangling").unwrap());
             seed_links(
                 &metadata_store,
                 &namespace,
@@ -1497,7 +1650,7 @@ mod tests {
 
             metadata_store
                 .insert_reference(
-                    &Namespace::new("test-repo/app").unwrap(),
+                    &Namespace::try_new("test-repo/app").unwrap(),
                     &digest,
                     &LinkKind::Blob(digest.clone()),
                 )
@@ -1519,13 +1672,121 @@ mod tests {
         .await;
     }
 
+    /// Switches the store right before a deletion publishes its marker.
+    struct SwitchBeforeClaim {
+        store: Arc<MetadataStore>,
+        fired: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StoreHook for SwitchBeforeClaim {
+        async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+            let claim = matches!(op, StoreOp::Put { key } if key.starts_with(GC_ROOT));
+            if claim && !self.fired.swap(true, Ordering::SeqCst) {
+                switch_to_in_place_blobs(&self.store).await;
+            }
+            Ok(())
+        }
+    }
+
+    /// The listing of references says nothing of the grants another process may
+    /// have written since the store switched.
+    #[tokio::test]
+    async fn executor_delete_orphan_blob_skips_once_the_store_keeps_blobs_in_place() {
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+            let blob_store = test_case.blob_store();
+            let metadata_store = test_case.metadata_store();
+            let digest = put_blob_direct(&blob_store, b"held by a new grant alone").await;
+            let hooked = metadata_store_over(Arc::new(HookedStore::new(
+                metadata_store.object_store().clone(),
+                SwitchBeforeClaim {
+                    store: metadata_store.clone(),
+                    fired: AtomicBool::new(false),
+                },
+            )));
+
+            test_executor(blob_store.clone(), hooked)
+                .apply(Action::DeleteOrphanBlob(digest.clone()))
+                .await
+                .unwrap();
+
+            assert!(metadata_store.switched_now().await.unwrap());
+            assert!(blob_store.read(&digest).await.is_ok());
+        })
+        .await;
+    }
+
+    /// A push records that an index uses a manifest before the index is stored.
+    #[tokio::test]
+    async fn executor_keeps_an_orphan_manifest_a_push_just_used() {
+        for_each_backend_in(&[BlobLayout::InPlace], async |test_case| {
+            let metadata_store = test_case.metadata_store();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
+            let digest = put_blob_direct(&test_case.blob_store(), b"platform manifest").await;
+            let revision = LinkKind::Digest(digest.clone());
+            seed_links(
+                &metadata_store,
+                &namespace,
+                &[(revision.clone(), digest.clone())],
+            )
+            .await
+            .unwrap();
+            let entry = UseEntry {
+                manifest: Digest::sha256_of_bytes(b"index"),
+                nonce: UniqueId::at(Utc::now()),
+            };
+            metadata_store
+                .put_use(&namespace, &digest, &entry)
+                .await
+                .unwrap();
+
+            test_executor(test_case.blob_store(), metadata_store.clone())
+                .apply(Action::DeleteOrphanManifest {
+                    namespace: namespace.clone(),
+                    digest,
+                })
+                .await
+                .unwrap();
+
+            let kept = metadata_store.read_link(&namespace, &revision).await;
+            assert!(kept.is_ok());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn executor_restores_no_body_the_digest_does_not_name() {
+        for_each_backend(async |test_case| {
+            let blob_store = test_case.blob_store();
+            let metadata_store = test_case.metadata_store();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
+            let digest = Digest::sha256_of_bytes(b"a manifest");
+            let other = Some("another manifest".to_string());
+            metadata_store
+                .put_revision(&namespace, &digest, None, None, other)
+                .await
+                .unwrap();
+
+            let restored = test_executor(blob_store.clone(), metadata_store)
+                .apply(Action::RestoreManifestBody {
+                    namespace,
+                    digest: digest.clone(),
+                })
+                .await;
+
+            assert!(restored.is_err());
+            assert!(blob_store.read(&digest).await.is_err());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn executor_grant_blob_index_link_inserts_when_bytes_exist() {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
 
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let digest = put_blob_direct(&blob_store, b"granted layer").await;
 
             let executor = test_executor(blob_store.clone(), metadata_store.clone());
@@ -1559,7 +1820,7 @@ mod tests {
             // A digest the reconcile classified for a grant whose bytes a
             // concurrent reclaim deleted before this apply: the under-lock
             // re-check must refuse to resurrect a reference to the absent blob.
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let digest = Digest::from_str(
                 "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             )
@@ -1591,7 +1852,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/referrer-exec").unwrap();
+            let namespace = Namespace::try_new("test-repo/referrer-exec").unwrap();
             let subject = put_blob_direct(&blob_store, b"subject for referrer exec").await;
             let referrer = put_blob_direct(&blob_store, b"referrer for referrer exec").await;
             let link = LinkKind::Referrer {
@@ -1636,8 +1897,8 @@ mod tests {
             executor
                 .apply(Action::Job(JobAction::EnqueueReplicationDelete {
                     downstream: "mirror".to_string(),
-                    namespace: Namespace::new("ns/app").unwrap(),
-                    tag: Tag::new("stray").unwrap(),
+                    namespace: Namespace::try_new("ns/app").unwrap(),
+                    tag: Tag::try_new("stray").unwrap(),
                 }))
                 .await
                 .unwrap();
@@ -1680,8 +1941,8 @@ mod tests {
                 executor
                     .apply(Action::Job(JobAction::EnqueueReplicationDelete {
                         downstream: "mirror".to_string(),
-                        namespace: Namespace::new("ns/app").unwrap(),
-                        tag: Tag::new("stray").unwrap(),
+                        namespace: Namespace::try_new("ns/app").unwrap(),
+                        tag: Tag::try_new("stray").unwrap(),
                     }))
                     .await
                     .unwrap();
@@ -1705,8 +1966,8 @@ mod tests {
         let job = ReplicationJob::Push {
             target: ReplicationTarget {
                 downstream: "removed".to_string(),
-                namespace: Namespace::new("ns/app").unwrap(),
-                tag: Some(Tag::new("v1").unwrap()),
+                namespace: Namespace::try_new("ns/app").unwrap(),
+                tag: Some(Tag::try_new("v1").unwrap()),
                 digest: None,
                 source_ts: None,
             },
@@ -1717,12 +1978,12 @@ mod tests {
     /// Builds an orphan-shaped pull-through cache-fill envelope.
     fn orphan_cache_envelope() -> JobEnvelope {
         let payload = CacheFetchBlobPayload {
-            namespace: Namespace::new("ns/app").unwrap(),
+            namespace: Namespace::try_new("ns/app").unwrap(),
             digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
                 .parse()
                 .unwrap(),
         };
-        JobEnvelope::new(
+        JobEnvelope::try_new(
             Queue::Cache,
             CACHE_FETCH_BLOB_KIND,
             "cache.ns/app",

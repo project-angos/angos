@@ -130,7 +130,7 @@ sequenceDiagram
     HTTP-->>Client: 200 OK + manifest
 ```
 
-With S3 storage, blob GETs and manifest GETs by digest redirect to pre-signed URLs by default, avoiding proxying data through the registry; a manifest GET by tag is served inline.
+With S3 storage, blob GETs redirect to pre-signed URLs by default, avoiding proxying data through the registry; so do GETs by digest of manifests that a version before 1.15 stored. Angos answers a GET by tag, and any GET of a manifest that 1.15 stored, directly from its metadata store.
 This can be disabled per object kind with `enable_blob_redirect = false` and/or `enable_manifest_redirect = false` in `[global]`, in which case the registry proxies the corresponding responses.
 
 **When redirects are enabled** (both flags default to `true`):
@@ -152,8 +152,12 @@ v2/
 │   └── {namespace}/
 │       └── _uploads/
 │           └── {uuid}/
+│               ├── chunk/
+│               │   └── {offset}
 │               ├── data
-│               └── session.json
+│               ├── session.json
+│               └── takeover/
+│                   └── {offset}.{n}
 ├── blobs/
 │   └── {algorithm}/
 │       └── {hash_prefix}/
@@ -197,9 +201,48 @@ The two stores split this tree by content: the blob store holds the blob `data` 
 
 A tag is an ordered set of write-once entries: `{ord}` inverts the author's unix-millisecond timestamp so a listing yields newest first, `set` entries record a push and `del` entries a deletion (still naming the digest the tag held), and the newest entry group decides the tag's current state. Writers only append, so concurrent pushes and replicas never contend; last-writer-wins is a property of the key names. Scrub demotes superseded entries to a per-namespace `!hist/` prefix, and a deleted tag's lone `del` entry once it is older than `gc_grace_secs`, keeping the hot listing at one entry per live tag. The `!` terminator sorts below every character the name grammars admit, which keeps flat listings in true lexical order. `v2/gc/` holds the run markers that fence blob reclamation and orphan-revision deletes (see Write Coordination below).
 
-A stored manifest revision is one immutable record under `{namespace}!rev/`: its existence makes the digest resolvable and its body carries the media type and creation time. A referrer is one record per (subject, referrer) under `{namespace}!sub/`, whose body is the referring manifest's descriptor. Access times are append-only entries under `{namespace}!atime/`, named like tag entries (`{ord}` inverts the stamp's millisecond timestamp, `{suffix}` hashes the client identity) with a body recording who pulled and when, so none of the write-once shapes ever mutate, which is what makes them cacheable without staleness. `v2/cat/` holds one empty key per namespace, written by whoever creates content in it, so the catalog serves ordered pages straight off its listing alone. The `!` terminator lets nested repositories such as `a` and `a/b` coexist on FS.
+A stored manifest revision is one immutable record under `{namespace}!rev/`: its existence makes the digest resolvable and its body carries the media type, the creation time and, since 1.15, the manifest itself. Angos also writes the manifest to the blob store, where 1.14 reads it. A referrer is one record per (subject, referrer) under `{namespace}!sub/`, whose body is the referring manifest's descriptor. Access times are append-only entries under `{namespace}!atime/`, named like tag entries (`{ord}` inverts the stamp's millisecond timestamp, `{suffix}` hashes the client identity) with a body recording who pulled and when, so none of the write-once shapes ever mutate, which is what makes them cacheable without staleness. `v2/cat/` holds one empty key per namespace, written by whoever creates content in it, so the catalog serves ordered pages straight off its listing alone. The `!` terminator lets nested repositories such as `a` and `a/b` coexist on FS.
 
 `v2/repositories/` now holds upload sessions only. The shapes earlier versions kept there, and the other retired layouts, are listed under [Retired Layouts](storage-backends.md#retired-layouts).
+
+### Blobs in Place
+
+A store switched with [`in_place_blobs`](../reference/configuration.md#in_place_blobs) keeps everything above and adds these keys, the first two in the blob store and the others in the metadata store. The key `v2/layout` marks the store as switched, and every process reads it once a minute.
+
+```
+v2/
+├── data/
+│   └── {shard}/
+│       └── {id}
+├── up/
+│   └── {id}/
+│       ├── session
+│       └── scratch/
+├── own/
+│   └── {algorithm}/{hash_prefix}/{hash}/
+│       ├── !/
+│       │   └── {id}.reclaim.{placement}
+│       └── {namespace}!/
+│           ├── {id}.grant.{placement}.{size}
+│           ├── {id}.pending.{placement}.{size}
+│           ├── {id}.condemned.{id}
+│           └── {id}.closing
+├── use/
+│   └── {algorithm}/{hash_prefix}/{hash}/
+│       └── {namespace}!/
+│           └── {m-algorithm}.{m-hash}.{id}
+├── ns/
+│   └── {namespace}!uses
+└── layout
+```
+
+An upload writes the blob once and leaves it under `v2/data/`, at the id of its session, instead of copying it to its digest when it ends. Until then `scratch/` holds what the storage backend needs, such as the numbered claims `chunk.<n>` its requests take in turn, so that only one of them writes. A request renews its claim every few seconds, and one that finds a claim nobody renewed for about 20 seconds takes the next number: that is how an upload goes on after a server dies. A `grant` key then says that the namespace holds the blob and where its bytes are: under `v2/data/`, or at the digest path for what an earlier version stored. A `use` key says that a manifest of the namespace names the blob. Every `{id}` is a UUIDv7 nobody else can draw, so that deleting a key deletes exactly what its writer meant, and its time is the key's age.
+
+Every server runs the collector: a queue of small jobs, `gc`, that no `angos worker` drains. When a manifest goes, or an upload ends without one, a job looks for uses of each blob. It marks an unused grant `condemned`, and one `gc_window_secs` later `closing`, then looks again before it deletes the grant and, after the last grant, the bytes. Each side writes its key before it looks for the other's: a push records its uses and then checks the grants, the collector marks the grant and then checks the uses. So one of the two always sees the other, without a lock and in any order, and any job may stop anywhere or run twice. A client that asks whether a condemned blob is there takes the mark away.
+
+An earlier version did not always record which blobs a manifest names. Before the collector releases anything of a namespace, one job reads the manifests that such a version stored, writes the `use` keys they lack, and then the key `{namespace}!uses`. While it cannot read one of them, it tries again about every hour with the default `query_timeout`, and the collector releases nothing of that namespace; the log and `angos scrub` name the manifest.
+
+A push of a manifest that is already stored rewrites its revision record on such a store, since the record names the uses of the push that wrote it.
 
 ### Content Addressing
 
@@ -241,8 +284,9 @@ Built on Tokio with configurable parallelism:
 ### Write Coordination
 
 Lock-free across any number of replicas: registry metadata is write-once and
-ordered, blob reclamation is fenced by the `v2/gc/` run-marker protocol, and
-the durable job queue serialises workers with atomically created claim keys.
+ordered, blob reclamation is fenced by the `v2/gc/` run-marker protocol, or by
+the marks of [blobs in place](#blobs-in-place), and the durable job queue
+serialises workers with atomically created claim keys.
 
 Tag order is timestamp order, so **replicas sharing a backend need
 synchronized clocks** (NTP or equivalent). A locally authored entry is floored

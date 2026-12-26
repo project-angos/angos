@@ -3,7 +3,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::io;
+use std::io::Error as IoError;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -18,7 +18,7 @@ use serde_json::Error as JsonError;
 use tokio::io::AsyncRead;
 use tokio_util::io::ReaderStream;
 
-type BytesFrameStream = Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, io::Error>> + Send>>;
+type BytesFrameStream = Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, IoError>> + Send>>;
 
 /// An internal fault building a response, which the transport answers `500` for.
 #[derive(Debug)]
@@ -117,7 +117,7 @@ impl fmt::Debug for ResponseBody {
 
 impl Body for ResponseBody {
     type Data = Bytes;
-    type Error = io::Error;
+    type Error = IoError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -125,7 +125,7 @@ impl Body for ResponseBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         match self.get_mut() {
             ResponseBody::Empty => Poll::Ready(None),
-            ResponseBody::Fixed(body) => Pin::new(body).poll_frame(cx).map_err(io::Error::other),
+            ResponseBody::Fixed(body) => Pin::new(body).poll_frame(cx).map_err(IoError::other),
             ResponseBody::Streaming(body) => Pin::new(body).poll_frame(cx),
         }
     }

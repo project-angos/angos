@@ -4,7 +4,7 @@ mod tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use http::request::Parts;
 use serde::{Deserialize, Deserializer, de};
 use sha2::Sha256;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 use tracing::{debug, instrument};
@@ -119,7 +119,7 @@ impl BasicAuthValidator {
     /// # Errors
     ///
     /// Returns [`Error::Initialization`] when two identities share a username.
-    pub fn new(identities: &HashMap<String, Config>) -> Result<Self, Error> {
+    pub fn try_new(identities: &HashMap<String, Config>) -> Result<Self, Error> {
         let mut key = [0; 64];
         for chunk in key.as_chunks_mut::<16>().0 {
             *chunk = Uuid::new_v4().into_bytes();
@@ -156,7 +156,7 @@ impl BasicAuthValidator {
             && self
                 .verified
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .await
                 .get(username)
                 .is_some_and(|login| {
                     login.at.elapsed() < VERIFIED_LOGIN_TTL
@@ -192,16 +192,13 @@ impl BasicAuthValidator {
         };
         match verified {
             Ok(()) => {
-                self.verified
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(
-                        username.to_string(),
-                        VerifiedLogin {
-                            at: Instant::now(),
-                            mac: mac.finalize().into_bytes().to_vec(),
-                        },
-                    );
+                self.verified.lock().await.insert(
+                    username.to_string(),
+                    VerifiedLogin {
+                        at: Instant::now(),
+                        mac: mac.finalize().into_bytes().to_vec(),
+                    },
+                );
                 Ok(Some(user.id.clone()))
             }
             Err(error) => {

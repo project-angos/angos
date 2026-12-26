@@ -9,7 +9,6 @@ use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::join;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 use tracing::{debug, error, instrument, warn};
@@ -17,7 +16,7 @@ use tracing::{debug, error, instrument, warn};
 use angos_oci::request::{
     DeleteManifestRequest, GetManifestRequest, HeadManifestRequest, PutManifestRequest,
 };
-use angos_oci::{Content, Descriptor, Digest, Manifest, MediaType, Namespace, Reference, Tag};
+use angos_oci::{Content, Digest, Manifest, MediaType, Namespace, Reference, Tag};
 use angos_oci_service::{Accepted, ManifestDescriptor, ManifestGet, ManifestWritten};
 
 use crate::cache_fill::CACHE_ACTOR;
@@ -26,7 +25,11 @@ use crate::jobs::Queue;
 use crate::layer;
 use crate::policy::ImagePolicy;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::metadata_store::{LinkKind, LinkMetadata};
+use crate::registry::holding::{Access, readable};
+use crate::registry::keys::Placement;
+use crate::registry::metadata_store::record::RevisionRecord;
+use crate::registry::metadata_store::{LinkKind, MetadataStore};
+use crate::registry::push::{self, PushedManifest, Stored};
 use crate::registry::{Error, Registry, Repository, record_pull_through, repository_name};
 use crate::replication::{
     ReplicationDownstream, ReplicationJob, ReplicationTarget, build_envelope,
@@ -61,21 +64,6 @@ pub enum ReferencePolicy {
     /// only pull-through cache-fill, which fetches that content from the
     /// upstream the namespace mirrors, may use it.
     Trusted,
-}
-
-/// What one push writes besides its reference keys: the revision record's
-/// media type, the subject it back-links to carrying that manifest's
-/// descriptor, the tags to point at it, and the referenced digests whose bytes
-/// must still exist once pinned.
-struct PushedKeys<'a> {
-    stored: &'a [Digest],
-    subject: Option<&'a Digest>,
-    descriptor: Option<&'a Descriptor>,
-    tags: &'a [Tag],
-    /// The immutable ones among `tags`, claimed before their entry is written.
-    claimed: &'a [Tag],
-    media_type: Option<MediaType>,
-    authored_at: Option<DateTime<Utc>>,
 }
 
 /// The validated inputs to [`Registry::store_manifest`]; the manifest bytes are
@@ -132,15 +120,36 @@ where
     Ok(request_body)
 }
 
-/// The manifest stored at `digest`. `Ok(None)` when the blob is absent, too
-/// large to be a manifest, or does not parse; a backend fault propagates
-/// instead, so a caller cascading a delete cannot mistake an outage for a
-/// manifest with no children.
-pub async fn read_manifest(
+/// The bytes of `namespace`'s manifest `digest`: those in its record, or at the
+/// digest path for a manifest that 1.14 stored.
+pub async fn read_manifest_body(
+    metadata_store: &MetadataStore,
     blob_store: &BlobStore,
+    namespace: &Namespace,
+    digest: &Digest,
+) -> Result<Vec<u8>, Error> {
+    let record = metadata_store.revision_record(namespace, digest).await?;
+    let inline = record.and_then(|record| record.body);
+    blob_store.manifest_body(digest, inline).await
+}
+
+/// `namespace`'s manifest `digest`, parsed. `Ok(None)` in the cases that
+/// [`parse_stored`] names.
+pub async fn read_manifest(
+    metadata_store: &MetadataStore,
+    blob_store: &BlobStore,
+    namespace: &Namespace,
     digest: &Digest,
 ) -> Result<Option<Manifest>, Error> {
-    match blob_store.read(digest).await {
+    parse_stored(read_manifest_body(metadata_store, blob_store, namespace, digest).await)
+}
+
+/// The manifest that reading a stored body gave. `Ok(None)` when the body is
+/// absent, too large to be a manifest, or does not parse; a backend fault
+/// propagates instead, so a caller cascading a delete cannot mistake an outage
+/// for a manifest with no children.
+pub fn parse_stored(body: Result<Vec<u8>, Error>) -> Result<Option<Manifest>, Error> {
+    match body {
         Ok(body) => Ok(Manifest::from_slice(&body).ok()),
         Err(Error::BlobUnknown | Error::ManifestBodyTooLarge { .. }) => Ok(None),
         Err(e) => Err(e),
@@ -148,7 +157,7 @@ pub async fn read_manifest(
 }
 
 /// The refusal of a push that would move immutable `tag`.
-fn immutable_overwrite(tag: &Tag) -> Error {
+pub fn immutable_overwrite(tag: &Tag) -> Error {
     Error::Conflict(format!(
         "Tag '{tag}' is immutable and cannot be overwritten"
     ))
@@ -176,7 +185,7 @@ fn pushed_digest(reference: &Reference, body: &[u8]) -> Result<Digest, Error> {
 /// digest, and one per-referrer key per digest it references. Each is written
 /// and never merged, so concurrent pushes sharing a blob cannot clobber each
 /// other's references.
-fn push_pins(
+pub fn push_pins(
     digest: &Digest,
     tags: &[Tag],
     subject: Option<&Digest>,
@@ -200,8 +209,9 @@ fn push_pins(
 }
 
 /// The digests `manifest` references, in manifest order: an image's config
-/// and layers, or an index's child manifests. A subject is not referenced;
-/// it is named by a referrer record of its own.
+/// and layers, or what an index names, which is child manifests, but layers in
+/// a `BuildKit` registry cache. A subject is not referenced; it is named by a
+/// referrer record of its own.
 pub fn referenced_digests(manifest: &Manifest) -> Vec<Digest> {
     match &manifest.content {
         Content::Image { config, layers } => config
@@ -437,52 +447,76 @@ impl Registry {
             .await
     }
 
+    /// The digest `reference` stands for in `namespace`, whose manifest may be
+    /// gone.
+    async fn resolve_reference(
+        &self,
+        namespace: &Namespace,
+        reference: &Reference,
+    ) -> Result<Digest, Error> {
+        match reference {
+            Reference::Digest(digest) => Ok(digest.clone()),
+            Reference::Tag(tag) => Ok(self
+                .metadata_store
+                .resolve_tag(namespace, tag)
+                .await?
+                .target),
+        }
+    }
+
+    /// The record of a manifest `namespace` stores. Without one the manifest is
+    /// gone, even if a tag still points at it or its bytes wait for the
+    /// collector.
+    async fn stored_manifest(
+        &self,
+        namespace: &Namespace,
+        digest: &Digest,
+    ) -> Result<RevisionRecord, Error> {
+        self.metadata_store
+            .revision_record(namespace, digest)
+            .await?
+            .ok_or(Error::ManifestUnknown)
+    }
+
     async fn head_local_manifest(
         &self,
         namespace: &Namespace,
         reference: &Reference,
     ) -> Result<ManifestDescriptor, Error> {
-        let blob_link = LinkKind::from(reference);
-        // Stamped by the caller once the metadata is actually served: a HEAD
-        // that falls through to an upstream refresh is stamped by that path.
-        let link = self.metadata_store.read_link(namespace, &blob_link).await?;
-        let revision = self
-            .probe_revision_for_tag(namespace, reference, &link.target)
-            .await?;
-
-        // A missing body is a genuine 404; a backend fault is not, and must not
-        // reach the client as a deleted manifest.
-        let size = self
-            .blob_store
-            .size(&link.target)
-            .await
-            .map_err(|error| match error {
-                Error::NotFound | Error::BlobUnknown => Error::ManifestUnknown,
-                other => {
-                    error!(
-                        "Failed to read manifest body size for {namespace}:{reference}: {other}"
-                    );
-                    other
-                }
-            })?;
-
+        let digest = self.resolve_reference(namespace, reference).await?;
+        let record = self.stored_manifest(namespace, &digest).await?;
+        let length = match &record.body {
+            Some(body) => body.len() as u64,
+            // A missing body is a genuine 404; a backend fault is not, and must
+            // not reach the client as a deleted manifest.
+            None => self
+                .blob_store
+                .size(&digest)
+                .await
+                .map_err(|error| match error {
+                    Error::NotFound | Error::BlobUnknown => Error::ManifestUnknown,
+                    other => other,
+                })?,
+        };
         Ok(ManifestDescriptor {
-            digest: link.target,
-            media_type: revision.map_or(link.media_type, |r| r.media_type),
-            length: size,
+            digest,
+            media_type: record.media_type,
+            length,
         })
     }
 
     /// GET on a pull-through namespace: the cached manifest while it is
     /// current, else the upstream's, stored on the way out. A mutable tag is
     /// checked against the upstream first, and served as cached when no
-    /// upstream is available to check or refetch it.
+    /// upstream is available to check or refetch it. `may_redirect` is
+    /// [`Self::read_local_manifest`]'s.
     #[instrument(skip(upstream))]
     pub async fn get_cached_manifest(
         &self,
         upstream: &Repository,
         request: &GetManifestRequest,
         is_tag_immutable: bool,
+        may_redirect: bool,
         client: &EventActor,
     ) -> Result<ManifestGet, Error> {
         let GetManifestRequest {
@@ -490,7 +524,9 @@ impl Registry {
             reference,
             ..
         } = request;
-        let local = self.read_local_manifest(namespace, reference).await;
+        let local = self
+            .read_local_manifest(namespace, reference, may_redirect)
+            .await;
         let serveable = serveable_cached(local, async |body| {
             needs_upstream_pull(
                 upstream,
@@ -541,7 +577,10 @@ impl Registry {
             }
         };
         let _turn = timeout(SHARED_FETCH_WAIT, fetch_lock.lock()).await;
-        if let Ok(local) = self.read_local_manifest(namespace, reference).await
+        let local = self
+            .read_local_manifest(namespace, reference, /* may_redirect= */ false)
+            .await;
+        if let Ok(local) = local
             && Some(local.digest()) != replaced
         {
             return Ok(local);
@@ -560,6 +599,16 @@ impl Registry {
                 Reference::Tag(_) => Digest::sha256_of_bytes(&content),
             },
         };
+
+        // Only writes have to know the layout.
+        if let Err(error) = self.metadata_store.switched_or_fail().await {
+            warn!("Serving {namespace}@{digest} without caching it: {error}");
+            return Ok(ManifestGet::Content {
+                digest,
+                media_type,
+                bytes: content,
+            });
+        }
 
         // Best effort: the client operation is the pull, so a delivery failure
         // must not fail it.
@@ -599,64 +648,58 @@ impl Registry {
         })
     }
 
+    /// GET on a hosted namespace.
     pub async fn get_local_manifest(
         &self,
         namespace: &Namespace,
         reference: &Reference,
+        may_redirect: bool,
         client: &EventActor,
     ) -> Result<ManifestGet, Error> {
-        let manifest = self.read_local_manifest(namespace, reference).await?;
+        let manifest = self
+            .read_local_manifest(namespace, reference, may_redirect)
+            .await?;
         self.record_manifest_pull(namespace, &LinkKind::from(reference), client)
             .await?;
         Ok(manifest)
     }
 
-    /// The stored manifest `reference` names, read without recording a pull.
+    /// The stored manifest `reference` names, read from its record without
+    /// recording a pull. Only the body of one that 1.14 stored is read from the
+    /// blob store, or by the client itself where `may_redirect` lets it and the
+    /// record has the media type to serve it by: sending it there for a body
+    /// already read would cost it a round trip, and the copy for 1.14 may be
+    /// missing for a moment while the manifest is pushed.
     async fn read_local_manifest(
         &self,
         namespace: &Namespace,
         reference: &Reference,
+        may_redirect: bool,
     ) -> Result<ManifestGet, Error> {
-        let link = self
-            .metadata_store
-            .read_link(namespace, &LinkKind::from(reference))
-            .await?;
-
-        // A tag entry can outlive its manifest, whose bytes wait for the
-        // collector, so a tag resolving to a deleted revision must read as
-        // gone; the probe runs alongside the body read.
-        let (revision, content) = join!(
-            self.probe_revision_for_tag(namespace, reference, &link.target),
-            self.blob_store.read(&link.target),
-        );
-        Ok(ManifestGet::Content {
-            digest: link.target,
-            media_type: revision?.map_or(link.media_type, |r| r.media_type),
-            bytes: content?,
-        })
-    }
-
-    /// The revision's metadata when `reference` is a tag, which also supplies
-    /// the served media type (tag resolution carries none). `None` for a digest
-    /// reference, `Err(ManifestUnknown)` when the tag's revision is gone.
-    async fn probe_revision_for_tag(
-        &self,
-        namespace: &Namespace,
-        reference: &Reference,
-        target: &Digest,
-    ) -> Result<Option<LinkMetadata>, Error> {
-        if !matches!(reference, Reference::Tag(_)) {
-            return Ok(None);
-        }
-        match self
-            .metadata_store
-            .read_link(namespace, &LinkKind::Digest(target.clone()))
-            .await
+        let digest = self.resolve_reference(namespace, reference).await?;
+        let RevisionRecord {
+            media_type, body, ..
+        } = self.stored_manifest(namespace, &digest).await?;
+        if body.is_none()
+            && may_redirect
+            && let Some(media_type) = &media_type
+            && let Ok(Some(location)) = self
+                .blob_store
+                .presigned_url_at(&digest, Placement::Digest, Some(media_type.as_ref()))
+                .await
         {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(Error::NotFound) => Err(Error::ManifestUnknown),
-            Err(e) => Err(e),
+            return Ok(ManifestGet::Redirect {
+                digest,
+                media_type: Some(media_type.clone()),
+                location,
+            });
         }
+        let bytes = self.blob_store.manifest_body(&digest, body).await?;
+        Ok(ManifestGet::Content {
+            digest,
+            media_type,
+            bytes,
+        })
     }
 
     pub async fn store_manifest(
@@ -704,67 +747,46 @@ impl Registry {
             .cloned()
             .collect();
 
-        // The digests this manifest references, deduped because a manifest may
-        // name one digest as both its config and a layer, and filtered by the
-        // policy: a permissive push keeps the manifest but withholds the pin.
-        let mut referenced: Vec<Digest> = referenced_digests(&manifest);
-        referenced.sort_unstable();
-        referenced.dedup();
-        let referenced = self
-            .enforce_reference_policy(namespace, referenced, reference_policy)
-            .await?;
-
-        // The bytes land before any key that points at them; they sit inside
-        // the collector's grace period, so no lock is needed and a crash in
-        // between leaves at most an orphan blob.
-        self.blob_store
-            .put_blob(&computed_digest, Bytes::copy_from_slice(body))
-            .await?;
-
         // Anyone may push a manifest carrying the report annotations, so only
         // the scan job's own push records them where reports are looked up.
-        let descriptor = subject.as_ref().map(|_| {
+        let referred = subject.clone().map(|subject| {
             let mut descriptor = manifest.take_descriptor(computed_digest.clone(), body_len);
             if actor.and_then(|actor| actor.internal.as_deref()) != Some(SCAN_ACTOR) {
                 descriptor
                     .annotations
                     .retain(|key, _| !key.starts_with(SCAN_ANNOTATION_PREFIX));
             }
-            descriptor
+            (subject, descriptor)
         });
-        let pins = push_pins(
-            &computed_digest,
-            &written_tags,
-            subject.as_ref(),
-            &referenced,
-        );
-        let (digest_moved, tag_moved) = self
-            .write_pushed_keys(
-                namespace,
-                &computed_digest,
-                &pins,
-                PushedKeys {
-                    // A pull-through fill refetches whatever bytes go missing.
-                    stored: if reference_policy == ReferencePolicy::Trusted {
-                        &[]
-                    } else {
-                        &referenced
-                    },
-                    subject: subject.as_ref(),
-                    descriptor: descriptor.as_ref(),
-                    tags: &written_tags,
-                    claimed: &claimed_tags,
-                    media_type: effective_media_type,
-                    authored_at: created_at,
-                },
-            )
-            .await?;
+        let pushed = PushedManifest {
+            namespace,
+            digest: &computed_digest,
+            manifest: &manifest,
+            body,
+            media_type: effective_media_type,
+            subject: referred,
+            tags: &written_tags,
+            claimed: &claimed_tags,
+            policy: reference_policy,
+            authored_at: created_at,
+        };
+        let Stored {
+            is_new,
+            tag_moved,
+            missing,
+        } = match self.store_as_former(&pushed).await? {
+            Some(stored) => stored,
+            None => push::store_manifest(&self.collector, &pushed, Utc::now()).await?,
+        };
+        if !missing.is_empty() {
+            debug!("Stored {namespace}@{computed_digest} without what it names: {missing:?}");
+        }
 
         // Only a write that moved what the client named replicates, so a
         // converged replay dispatches nothing. A by-digest push with `?tag=`
         // also counts its created tag links, so newly added tags replicate
         // even when the digest is already present.
-        let changed = tag_moved || (matches!(reference, Reference::Digest(_)) && digest_moved);
+        let changed = tag_moved || (matches!(reference, Reference::Digest(_)) && is_new);
 
         // A write dispatches its own follow-up work, so a cache fill and a
         // client push behave alike; a replay changes nothing and so
@@ -793,59 +815,89 @@ impl Registry {
         })
     }
 
-    /// Writes every key a manifest push holds, in the order that makes each
-    /// intermediate state a legal one, and reports whether the revision record
-    /// and any tag actually moved.
+    /// Stores `pushed` the way of 1.14, in the order that makes each
+    /// intermediate state a legal one. `None`, with nothing written, when the
+    /// store has switched, which the look at its blobs may be the first to show.
     ///
-    /// Reference keys land first, are cleared against collector runs, and have
-    /// their bytes re-checked, since a reclaim that missed them deleted its
-    /// bytes before the clearance passed; so no record ever points at reclaimed
-    /// bytes. The revision record lands next, which is what makes the digest
-    /// resolvable; the referrer back-link and the tag entries land last, so a
-    /// resolvable tag always implies a complete manifest. A crash between any
-    /// two leaves an over-approximated reference or a tagless revision, both
-    /// legal.
-    async fn write_pushed_keys(
-        &self,
-        namespace: &Namespace,
-        digest: &Digest,
-        pins: &[(Digest, LinkKind)],
-        keys: PushedKeys<'_>,
-    ) -> Result<(bool, bool), Error> {
+    /// Reference keys land first and are cleared against collector runs. The
+    /// manifest's bytes land next, since a run that the push waited out deletes
+    /// those written before it; the bytes it refers to are re-checked, since a
+    /// reclaim that missed their keys deleted them before the clearance passed;
+    /// so no record ever points at reclaimed bytes. The revision record is what
+    /// makes the digest resolvable; the referrer back-link and the tag entries
+    /// land last, so a resolvable tag always implies a complete manifest. A
+    /// crash between any two leaves an over-approximated reference or a tagless
+    /// revision, both legal.
+    async fn store_as_former(&self, pushed: &PushedManifest<'_>) -> Result<Option<Stored>, Error> {
         let store = &self.metadata_store;
-        store.pin_references(namespace, pins).await?;
-        stream::iter(keys.stored.iter().map(Ok))
-            .try_for_each_concurrent(REFERENCE_CHECK_CONCURRENCY, async |digest| {
-                match self.blob_store.size(digest).await {
-                    Ok(_) => Ok(()),
-                    Err(Error::BlobUnknown | Error::NotFound) => Err(Error::ManifestBlobUnknown),
-                    Err(error) => Err(error),
-                }
-            })
+        if store.switched_or_fail().await? {
+            return Ok(None);
+        }
+        let (namespace, digest) = (pushed.namespace, pushed.digest);
+        // Deduped because a manifest may name one digest as both its config and
+        // a layer, and filtered by the policy: a permissive push keeps the
+        // manifest but withholds the pin.
+        let mut referenced = referenced_digests(pushed.manifest);
+        referenced.sort_unstable();
+        referenced.dedup();
+        let (referenced, missing) = self
+            .enforce_reference_policy(namespace, referenced, pushed.policy)
             .await?;
+        if store.known_switched() {
+            return Ok(None);
+        }
 
-        let digest_moved = store
-            .put_revision(namespace, digest, keys.media_type, keys.authored_at)
+        let subject = pushed.subject.as_ref().map(|(subject, _)| subject);
+        let pins = push_pins(digest, pushed.tags, subject, &referenced);
+        store.pin_references(namespace, &pins).await?;
+        self.blob_store
+            .put_blob(digest, Bytes::copy_from_slice(pushed.body))
             .await?;
-
-        if let Some(subject) = keys.subject {
-            store
-                .put_referrer(namespace, subject, digest, keys.descriptor)
+        // A pull-through fill refetches whatever bytes go missing.
+        if pushed.policy != ReferencePolicy::Trusted {
+            stream::iter(referenced.iter().map(Ok))
+                .try_for_each_concurrent(REFERENCE_CHECK_CONCURRENCY, async |digest| {
+                    match self.blob_store.size(digest).await {
+                        Ok(_) => Ok(()),
+                        Err(Error::BlobUnknown | Error::NotFound) => {
+                            Err(Error::ManifestBlobUnknown)
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
                 .await?;
         }
 
+        let is_new = store
+            .put_revision(
+                namespace,
+                digest,
+                pushed.media_type.clone(),
+                pushed.authored_at,
+                pushed.inline_body(),
+            )
+            .await?;
+        if let Some((subject, descriptor)) = &pushed.subject {
+            store
+                .put_referrer(namespace, subject, digest, Some(descriptor))
+                .await?;
+        }
         let mut tag_moved = false;
-        for tag in keys.tags {
+        for tag in pushed.tags {
             // The early check reads; this claim decides between first pushes
             // racing on any replica.
-            if keys.claimed.contains(tag) && !store.claim_tag(namespace, tag, digest).await? {
+            if pushed.claimed.contains(tag) && !store.claim_tag(namespace, tag, digest).await? {
                 return Err(immutable_overwrite(tag));
             }
             tag_moved |= store
-                .put_tag_entry(namespace, tag, digest, keys.authored_at)
+                .put_tag_entry(namespace, tag, digest, pushed.authored_at)
                 .await?;
         }
-        Ok((digest_moved, tag_moved))
+        Ok(Some(Stored {
+            is_new,
+            tag_moved,
+            missing,
+        }))
     }
 
     /// Serves a client's manifest delete; only this entry point answers `202`,
@@ -887,25 +939,13 @@ impl Registry {
         let events = Event::delete_manifest(namespace, &repository, reference, actor.as_ref());
         self.dispatch_events(&events).await?;
 
-        // Read while the manifest is still here: once gone, neither the
-        // referrer record nor the delete job can name its subject. A faulted
-        // read aborts the delete before anything is written.
-        let subject = match reference {
-            Reference::Digest(digest) => read_manifest(&self.blob_store, digest)
-                .await?
-                .and_then(|manifest| manifest.subject)
-                .map(|subject| subject.digest),
-            Reference::Tag(_) => None,
-        };
-
         // A digest delete cascades to the pointing tags, and a replicated
         // delete is gated on last-writer-wins before anything is written.
-        let existed_before = self
+        let (existed_before, subject) = self
             .delete_manifest_links(
                 resolved_repository,
                 namespace,
                 reference,
-                subject.as_ref(),
                 source_ts,
                 client_initiated,
             )
@@ -935,7 +975,8 @@ impl Registry {
     }
 
     /// Deletes the reference's links, reporting whether it counted as present
-    /// beforehand (the replication-dispatch gate). A concurrently pushed tag
+    /// beforehand (the replication-dispatch gate) and what a digest's manifest
+    /// referred to. A concurrently pushed tag
     /// appends its own newer entry and wins resolution by timestamp regardless
     /// of interleaving; `source_ts` stamps a replicated delete with the
     /// author's clock so the LWW gate resolves it like any entry.
@@ -944,10 +985,9 @@ impl Registry {
         resolved_repository: Option<&Repository>,
         namespace: &Namespace,
         reference: &Reference,
-        subject: Option<&Digest>,
         source_ts: Option<DateTime<Utc>>,
         client_initiated: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<(bool, Option<Digest>), Error> {
         // Every tag the delete drops: the reference itself, or the tags a
         // digest delete cascades to. Maintenance drops only a tag it could
         // have judged: one younger than the grace was pushed after it.
@@ -996,69 +1036,20 @@ impl Registry {
 
         // The bytes are the collector's to reclaim once every reference is
         // stale; both delete endpoints answer `202 Accepted` regardless.
-        match reference {
+        let subject = match reference {
             Reference::Tag(tag) => {
                 self.metadata_store
                     .put_tag_tombstone(namespace, tag, source_ts)
                     .await?;
+                None
             }
             Reference::Digest(digest) => {
-                // Every tombstone first, then the referrer back-link, and the
-                // revision record last: a tag must never resolve to a manifest
-                // that is already gone. The referenced blobs need no delete:
-                // each per-referrer key goes stale on its own once this revision
-                // is gone, and is the collector's to remove, since a writer-side
-                // delete could unpin a blob a concurrent push is committing.
-                let store = &self.metadata_store;
-                for tag in &dropped_tags {
-                    store.put_tag_tombstone(namespace, tag, source_ts).await?;
-                }
-                if let Some(subject) = subject {
-                    store.delete_referrer(namespace, subject, digest).await?;
-                }
-                store.delete_revision(namespace, digest).await?;
+                self.collector
+                    .delete_manifest(namespace, digest, &dropped_tags, source_ts, Utc::now())
+                    .await?
             }
-        }
-        Ok(existed_before)
-    }
-
-    /// Short-circuits a GET by digest into a presigned redirect from the
-    /// revision record alone, without reading the manifest blob. Only a digest
-    /// can: a tag resolves from entry names, which record no media type.
-    /// `Ok(None)` when the record holds no `media_type` or the blob store
-    /// produces no URL, so the caller falls through to the body-loading path;
-    /// an unrecordable pull is an error, since by then the redirect is the
-    /// served response.
-    async fn try_redirect_via_link(
-        &self,
-        namespace: &Namespace,
-        digest: &Digest,
-        client: &EventActor,
-    ) -> Result<Option<ManifestGet>, Error> {
-        let blob_link = LinkKind::Digest(digest.clone());
-        // Read without stamping: this probe abandons the redirect on a backend
-        // that presigns nothing, and an abandoned probe is not a pull.
-        let Ok(link) = self.metadata_store.read_link(namespace, &blob_link).await else {
-            return Ok(None);
         };
-        let Some(media_type) = link.media_type else {
-            return Ok(None);
-        };
-        let Ok(Some(presigned_url)) = self
-            .blob_store
-            .presigned_url(&link.target, Some(media_type.as_ref()))
-            .await
-        else {
-            return Ok(None);
-        };
-        self.record_manifest_pull(namespace, &blob_link, client)
-            .await?;
-
-        Ok(Some(ManifestGet::Redirect {
-            digest: link.target,
-            media_type: Some(media_type),
-            location: presigned_url,
-        }))
+        Ok((existed_before, subject))
     }
 
     /// `GET /v2/<name>/manifests/<reference>`: the manifest or a presigned
@@ -1082,23 +1073,18 @@ impl Registry {
             reference,
             ..
         } = &request;
-        // A digest cannot move, upstream or not, so its record alone can answer.
-        let redirect = match reference {
-            Reference::Digest(digest) if allow_redirect && self.config.redirect.manifest => {
-                self.try_redirect_via_link(namespace, digest, client)
-                    .await?
-            }
-            _ => None,
-        };
-        let response = match (redirect, repository.filter(|r| r.is_pull_through())) {
-            (Some(response), _) => response,
-            (None, Some(upstream)) => {
+        // Only what a digest names is sure to be what the client gets there.
+        let may_redirect = allow_redirect
+            && self.config.redirect.manifest
+            && matches!(reference, Reference::Digest(_));
+        let response = match repository.filter(|r| r.is_pull_through()) {
+            Some(upstream) => {
                 let is_tag_immutable = self.is_reference_immutable(repository, reference);
-                self.get_cached_manifest(upstream, &request, is_tag_immutable, client)
+                self.get_cached_manifest(upstream, &request, is_tag_immutable, may_redirect, client)
                     .await?
             }
-            (None, None) => self
-                .get_local_manifest(namespace, reference, client)
+            None => self
+                .get_local_manifest(namespace, reference, may_redirect, client)
                 .await
                 .map_err(|error| hosted_manifest_error(namespace, reference, error))?,
         };
@@ -1201,14 +1187,14 @@ impl Registry {
     }
 
     /// The referenced digests the push may pin under `policy` (see
-    /// [`ReferencePolicy`]); their bytes are re-checked once pinned, in
-    /// [`Self::write_pushed_keys`].
+    /// [`ReferencePolicy`]), and those it may not; the bytes of the former are
+    /// re-checked once pinned, in [`Self::store_as_former`].
     async fn enforce_reference_policy(
         &self,
         namespace: &Namespace,
         referenced: Vec<Digest>,
         policy: ReferencePolicy,
-    ) -> Result<Vec<Digest>, Error> {
+    ) -> Result<(Vec<Digest>, Vec<Digest>), Error> {
         // Checked concurrently but answered in order, so a Strict refusal
         // names the first digest the namespace does not own.
         let mut checked = pin!(
@@ -1220,13 +1206,16 @@ impl Registry {
                             Err(Error::BlobUnknown) => true,
                             Err(error) => return Err(error),
                         };
-                    let owned =
-                        unstored || self.metadata_store.can_read(namespace, &digest).await?;
+                    let store = &self.metadata_store;
+                    let owned = unstored
+                        || readable(store, namespace, &digest, Access::Referenced)
+                            .await?
+                            .is_some();
                     Ok((digest, owned))
                 })
                 .buffered(REFERENCE_CHECK_CONCURRENCY)
         );
-        let mut allowed = Vec::new();
+        let (mut allowed, mut missing) = (Vec::new(), Vec::new());
         while let Some((digest, owned)) = checked.try_next().await? {
             if owned {
                 allowed.push(digest);
@@ -1235,9 +1224,11 @@ impl Registry {
                     "Strict manifest push references {digest} with no blob-index entry; rejecting"
                 );
                 return Err(Error::ManifestBlobUnknown);
+            } else {
+                missing.push(digest);
             }
         }
-        Ok(allowed)
+        Ok((allowed, missing))
     }
 
     /// Reads the body stream and stores the manifest. `tags` carries the
@@ -1475,12 +1466,13 @@ mod tests {
     use crate::metrics_provider;
     use crate::registry::keys::{DigestExt, GC_ROOT, NamespaceExt};
     use crate::registry::metadata_store::LinkKind;
+    use crate::registry::metadata_store::record::RevisionRecord;
     use crate::registry::repository::Config as RepositoryConfig;
     use crate::registry::test_utils::{
-        FSRegistryTestCase, RegistryTestCase, create_test_registry,
+        EVERY_LAYOUT, FSRegistryTestCase, RegistryTestCase, create_test_registry,
         create_test_registry_recording_pulls, create_test_registry_with, drop_links,
         for_each_backend, get_blob, get_manifest, metadata_store_over, put_manifest_direct,
-        response_body, response_digest, response_header, upload_blob,
+        response_body, response_digest, response_header, stored, upload_blob,
     };
     use crate::registry::{Error, Registry};
     use crate::test_fixtures::client::test_client_config;
@@ -1553,7 +1545,10 @@ mod tests {
         });
 
         let content = serde_json::to_vec(&manifest).unwrap();
-        (content, MediaType::new(IMAGE_MANIFEST_MEDIA_TYPE).unwrap())
+        (
+            content,
+            MediaType::try_new(IMAGE_MANIFEST_MEDIA_TYPE).unwrap(),
+        )
     }
 
     /// `manifest` as a referrer of the absent `MISSING_SUBJECT_DIGEST`.
@@ -1568,7 +1563,7 @@ mod tests {
     }
 
     fn index_manifest_with_child(child_digest: &Digest) -> (Vec<u8>, MediaType) {
-        let media_type = MediaType::new("application/vnd.oci.image.index.v1+json").unwrap();
+        let media_type = MediaType::try_new("application/vnd.oci.image.index.v1+json").unwrap();
         let manifest = json!({
             "schemaVersion": 2,
             "mediaType": media_type,
@@ -1626,11 +1621,11 @@ mod tests {
     async fn an_unconfigured_namespace_round_trips() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("never/configured").unwrap();
+            let namespace = &Namespace::try_new("never/configured").unwrap();
             assert!(registry.repository_for_namespace(namespace).is_none());
 
             let (content, media_type) = create_test_manifest(registry, namespace).await;
-            let tag = Reference::Tag(Tag::new("latest").unwrap());
+            let tag = Reference::Tag(Tag::try_new("latest").unwrap());
             put_manifest_direct(registry, namespace, &tag, Some(&media_type), &content)
                 .await
                 .unwrap();
@@ -1660,56 +1655,61 @@ mod tests {
     /// to lock the regression where the suite fell back to a sha256 by-tag push.
     #[tokio::test]
     async fn accept_put_manifest_by_sha512_digest_with_tag_params_creates_tags() {
-        let case = FSRegistryTestCase::new();
-        let registry = case.registry();
-        let namespace = Namespace::new("test-repo").unwrap();
-        let (content, media_type) = create_test_manifest(registry, &namespace).await;
-        let digest = Digest::from_bytes(Algorithm::Sha512, &content);
-        assert_eq!(digest.algorithm(), Algorithm::Sha512);
+        for layout in EVERY_LAYOUT {
+            let case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = case.registry();
+            let namespace = Namespace::try_new("test-repo").unwrap();
+            let (content, media_type) = create_test_manifest(registry, &namespace).await;
+            let digest = Digest::from_bytes(Algorithm::Sha512, &content);
+            assert_eq!(digest.algorithm(), Algorithm::Sha512);
 
-        let response = registry
-            .handle_put_manifest(
-                None,
-                PutManifestRequest {
-                    namespace: namespace.clone(),
-                    reference: Reference::Digest(digest.clone()),
-                    content_type: Some(media_type.clone()),
-                    tags: vec![Tag::new("1.2.3").unwrap(), Tag::new("latest").unwrap()],
-                    source_ts: None,
-                },
-                Cursor::new(content.clone()),
-            )
-            .await
-            .expect("by-digest push with tag params must succeed")
-            .into_response()
-            .unwrap();
-
-        assert_eq!(
-            *response_header(&response, &OCI_TAG),
-            "1.2.3, latest",
-            "OCI-Tag must list the created tags in creation order"
-        );
-        assert_eq!(response_digest(&response), digest);
-
-        for tag in ["1.2.3", "latest"] {
-            let head = registry
-                .handle_head_manifest(
+            let response = registry
+                .handle_put_manifest(
                     None,
-                    HeadManifestRequest {
+                    PutManifestRequest {
                         namespace: namespace.clone(),
-                        reference: Reference::Tag(Tag::new(tag).unwrap()),
-                        accepted_types: vec![MediaRange::from(media_type.clone())],
+                        reference: Reference::Digest(digest.clone()),
+                        content_type: Some(media_type.clone()),
+                        tags: vec![
+                            Tag::try_new("1.2.3").unwrap(),
+                            Tag::try_new("latest").unwrap(),
+                        ],
+                        source_ts: None,
                     },
+                    Cursor::new(content.clone()),
                 )
                 .await
-                .expect("each created tag must resolve")
+                .expect("by-digest push with tag params must succeed")
                 .into_response()
                 .unwrap();
+
             assert_eq!(
-                response_digest(&head),
-                digest,
-                "tag '{tag}' must point at the sha512 digest"
+                *response_header(&response, &OCI_TAG),
+                "1.2.3, latest",
+                "OCI-Tag must list the created tags in creation order"
             );
+            assert_eq!(response_digest(&response), digest);
+
+            for tag in ["1.2.3", "latest"] {
+                let head = registry
+                    .handle_head_manifest(
+                        None,
+                        HeadManifestRequest {
+                            namespace: namespace.clone(),
+                            reference: Reference::Tag(Tag::try_new(tag).unwrap()),
+                            accepted_types: vec![MediaRange::from(media_type.clone())],
+                        },
+                    )
+                    .await
+                    .expect("each created tag must resolve")
+                    .into_response()
+                    .unwrap();
+                assert_eq!(
+                    response_digest(&head),
+                    digest,
+                    "tag '{tag}' must point at the sha512 digest"
+                );
+            }
         }
     }
 
@@ -1719,7 +1719,7 @@ mod tests {
     async fn accept_put_manifest_by_tag_ignores_tag_params() {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
-        let namespace = Namespace::new("test-repo").unwrap();
+        let namespace = Namespace::try_new("test-repo").unwrap();
         let (content, media_type) = create_test_manifest(registry, &namespace).await;
 
         let response = registry
@@ -1727,9 +1727,9 @@ mod tests {
                 None,
                 PutManifestRequest {
                     namespace: namespace.clone(),
-                    reference: Reference::Tag(Tag::new("v1").unwrap()),
+                    reference: Reference::Tag(Tag::try_new("v1").unwrap()),
                     content_type: Some(media_type.clone()),
-                    tags: vec![Tag::new("ignored").unwrap()],
+                    tags: vec![Tag::try_new("ignored").unwrap()],
                     source_ts: None,
                 },
                 Cursor::new(content.clone()),
@@ -1749,7 +1749,7 @@ mod tests {
                 None,
                 HeadManifestRequest {
                     namespace: namespace.clone(),
-                    reference: Reference::Tag(Tag::new("ignored").unwrap()),
+                    reference: Reference::Tag(Tag::try_new("ignored").unwrap()),
                     accepted_types: vec![MediaRange::from(media_type.clone())],
                 },
             )
@@ -1764,7 +1764,7 @@ mod tests {
     async fn put_manifest_rejects_missing_config_reference() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo/missing-config").unwrap();
+            let namespace = &Namespace::try_new("test-repo/missing-config").unwrap();
             let missing_config = fixed_digest();
             let layer_content = b"existing layer";
             let layer_digest = upload_blob(registry, namespace, layer_content).await;
@@ -1774,7 +1774,7 @@ mod tests {
             let Err(err) = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new("latest").unwrap()),
+                &Reference::Tag(Tag::try_new("latest").unwrap()),
                 Some(&media_type),
                 &content,
             )
@@ -1789,7 +1789,7 @@ mod tests {
             assert!(
                 registry
                     .metadata_store
-                    .read_link(namespace, &LinkKind::Tag(Tag::new("latest").unwrap()))
+                    .read_link(namespace, &LinkKind::Tag(Tag::try_new("latest").unwrap()))
                     .await
                     .is_err()
             );
@@ -1801,8 +1801,8 @@ mod tests {
     async fn put_manifest_rejects_references_owned_by_another_namespace() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let owner_namespace = &Namespace::new("test-repo/source").unwrap();
-            let target_namespace = &Namespace::new("test-repo/target").unwrap();
+            let owner_namespace = &Namespace::try_new("test-repo/source").unwrap();
+            let target_namespace = &Namespace::try_new("test-repo/target").unwrap();
             let config_content = br#"{"architecture":"amd64","os":"linux"}"#;
             let layer_content = b"shared layer bytes";
             let config_digest = upload_blob(registry, owner_namespace, config_content).await;
@@ -1817,7 +1817,7 @@ mod tests {
             let Err(err) = put_manifest_direct(
                 registry,
                 target_namespace,
-                &Reference::Tag(Tag::new("latest").unwrap()),
+                &Reference::Tag(Tag::try_new("latest").unwrap()),
                 Some(&media_type),
                 &content,
             )
@@ -1836,7 +1836,7 @@ mod tests {
     #[tokio::test]
     async fn put_manifest_rejects_a_foreign_schema_version() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo").unwrap();
+        let namespace = Namespace::try_new("test-repo").unwrap();
         let body = serde_json::to_vec(&json!({
             "schemaVersion": 1,
             "mediaType": IMAGE_MANIFEST_MEDIA_TYPE,
@@ -1846,8 +1846,8 @@ mod tests {
         let error = put_manifest_direct(
             case.registry(),
             &namespace,
-            &Reference::Tag(Tag::new("legacy").unwrap()),
-            Some(&MediaType::new(IMAGE_MANIFEST_MEDIA_TYPE).unwrap()),
+            &Reference::Tag(Tag::try_new("legacy").unwrap()),
+            Some(&MediaType::try_new(IMAGE_MANIFEST_MEDIA_TYPE).unwrap()),
             &body,
         )
         .await
@@ -1863,14 +1863,14 @@ mod tests {
     async fn put_manifest_allows_missing_subject_reference() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo/missing-subject").unwrap();
+            let namespace = &Namespace::try_new("test-repo/missing-subject").unwrap();
             let (content, media_type) =
                 with_subject(create_test_manifest(registry, namespace).await);
 
             let response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new("latest").unwrap()),
+                &Reference::Tag(Tag::try_new("latest").unwrap()),
                 Some(&media_type),
                 &content,
             )
@@ -1899,7 +1899,7 @@ mod tests {
     #[tokio::test]
     async fn accept_put_manifest_honors_reference_validation_flag() {
         let missing_child = fixed_digest();
-        let namespace = Namespace::new("test-repo/ref-validation").unwrap();
+        let namespace = Namespace::try_new("test-repo/ref-validation").unwrap();
         let (content, media_type) = index_manifest_with_child(&missing_child);
 
         let permissive_case = FSRegistryTestCase::new();
@@ -1937,13 +1937,13 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let permissive = create_test_registry_with(case.blob_store(), case.metadata_store(), false);
 
-        let owner = Namespace::new("test-repo/owner").unwrap();
+        let owner = Namespace::try_new("test-repo/owner").unwrap();
         let config_content = br#"{"architecture":"amd64","os":"linux"}"#;
         let layer_content = b"private layer bytes";
         let config_digest = upload_blob(&permissive, &owner, config_content).await;
         let layer_digest = upload_blob(&permissive, &owner, layer_content).await;
 
-        let attacker = Namespace::new("test-repo/attacker").unwrap();
+        let attacker = Namespace::try_new("test-repo/attacker").unwrap();
         let (content, media_type) = manifest_with_references(
             &config_digest,
             config_content.len(),
@@ -1992,11 +1992,11 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let permissive = create_test_registry_with(case.blob_store(), case.metadata_store(), false);
 
-        let owner = Namespace::new("test-repo/owner").unwrap();
+        let owner = Namespace::try_new("test-repo/owner").unwrap();
         let child_content = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef","size":1},"layers":[]}"#;
         let child_digest = upload_blob(&permissive, &owner, child_content).await;
 
-        let attacker = Namespace::new("test-repo/attacker").unwrap();
+        let attacker = Namespace::try_new("test-repo/attacker").unwrap();
         let (content, media_type) = index_manifest_with_child(&child_digest);
         push_tag(
             &permissive,
@@ -2040,7 +2040,7 @@ mod tests {
             upstream: vec![test_client_config(server.uri())],
             ..Default::default()
         };
-        Repository::new(name, &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES)
+        Repository::try_new(name, &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES)
             .await
             .unwrap()
     }
@@ -2086,7 +2086,7 @@ mod tests {
     #[tokio::test]
     async fn pull_through_computes_the_digest_when_the_upstream_omits_the_header() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo").unwrap();
+        let namespace = Namespace::try_new("test-repo").unwrap();
         let (content, _) = create_raw_test_manifest();
 
         let upstream = MockServer::start().await;
@@ -2098,7 +2098,7 @@ mod tests {
             Some(&repository),
             &[MediaRange::from(MediaType::docker_manifest())],
             &namespace,
-            Reference::Tag(Tag::new("latest").unwrap()),
+            Reference::Tag(Tag::try_new("latest").unwrap()),
             false,
             &EventActor::default(),
         )
@@ -2129,7 +2129,7 @@ mod tests {
     async fn pull_through_counts_a_miss_then_a_hit_then_a_refresh() {
         const REPOSITORY: &str = "pull-through-metrics";
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new(REPOSITORY).unwrap();
+        let namespace = Namespace::try_new(REPOSITORY).unwrap();
         let (content, _) = create_raw_test_manifest();
         let accepted = [MediaRange::from(MediaType::docker_manifest())];
 
@@ -2144,7 +2144,7 @@ mod tests {
                 Some(&repository),
                 &accepted,
                 &namespace,
-                Reference::Tag(Tag::new("latest").unwrap()),
+                Reference::Tag(Tag::try_new("latest").unwrap()),
                 immutable_tag,
                 &EventActor::default(),
             )
@@ -2188,7 +2188,7 @@ mod tests {
     async fn a_head_on_a_moved_tag_checks_the_upstream_once() {
         const REPOSITORY: &str = "pull-through-head";
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new(REPOSITORY).unwrap();
+        let namespace = Namespace::try_new(REPOSITORY).unwrap();
         let (content, _) = create_raw_test_manifest();
         let accepted = [MediaRange::from(MediaType::docker_manifest())];
 
@@ -2198,7 +2198,7 @@ mod tests {
 
         let repository = pull_through_repository(&upstream, REPOSITORY).await;
         let registry = case.registry();
-        let tag = Reference::Tag(Tag::new("latest").unwrap());
+        let tag = Reference::Tag(Tag::try_new("latest").unwrap());
         // Cached as an immutable tag, which the upstream is never asked about.
         get_manifest(
             registry,
@@ -2236,7 +2236,7 @@ mod tests {
     }
 
     fn latest() -> Reference {
-        Reference::Tag(Tag::new("latest").unwrap())
+        Reference::Tag(Tag::try_new("latest").unwrap())
     }
 
     /// A pull-through repository `name` holding `content` as `latest`, cached
@@ -2254,7 +2254,7 @@ mod tests {
             registry,
             Some(&repository),
             &[MediaRange::from(MediaType::docker_manifest())],
-            &Namespace::new(name).unwrap(),
+            &Namespace::try_new(name).unwrap(),
             latest(),
             true,
             &EventActor::default(),
@@ -2272,7 +2272,7 @@ mod tests {
         const REPOSITORY: &str = "pull-through-outage";
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
-        let namespace = Namespace::new(REPOSITORY).unwrap();
+        let namespace = Namespace::try_new(REPOSITORY).unwrap();
         let accepted = [MediaRange::from(MediaType::docker_manifest())];
         let (content, _) = create_raw_test_manifest();
         let (upstream, repository) = cache_latest(registry, REPOSITORY, &content).await;
@@ -2331,7 +2331,7 @@ mod tests {
             registry,
             Some(&repository),
             &[MediaRange::from(MediaType::docker_manifest())],
-            &Namespace::new(REPOSITORY).unwrap(),
+            &Namespace::try_new(REPOSITORY).unwrap(),
             latest(),
             false,
             &EventActor::default(),
@@ -2360,7 +2360,7 @@ mod tests {
             registry,
             Some(&repository),
             &[MediaRange::from(MediaType::docker_manifest())],
-            &Namespace::new("pull-through-deleted").unwrap(),
+            &Namespace::try_new("pull-through-deleted").unwrap(),
             latest(),
             false,
             &EventActor::default(),
@@ -2389,7 +2389,7 @@ mod tests {
             case.registry(),
             Some(&repository),
             &[MediaRange::from(MediaType::docker_manifest())],
-            &Namespace::new("test-repo").unwrap(),
+            &Namespace::try_new("test-repo").unwrap(),
             latest(),
             false,
             &EventActor::default(),
@@ -2407,7 +2407,7 @@ mod tests {
     #[tokio::test]
     async fn pull_through_recomputes_under_the_requested_digest_algorithm() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo").unwrap();
+        let namespace = Namespace::try_new("test-repo").unwrap();
         let (content, _) = create_raw_test_manifest();
         let requested = Digest::from_bytes(Algorithm::Sha512, &content);
 
@@ -2458,7 +2458,7 @@ mod tests {
                 case.registry(),
                 Some(&repository),
                 &[MediaRange::from(MediaType::docker_manifest())],
-                &Namespace::new(REPOSITORY).unwrap(),
+                &Namespace::try_new(REPOSITORY).unwrap(),
                 latest(),
                 false,
                 &EventActor::default(),
@@ -2506,7 +2506,7 @@ mod tests {
             registry,
             Some(&repository),
             &[],
-            &Namespace::new(REPOSITORY).unwrap(),
+            &Namespace::try_new(REPOSITORY).unwrap(),
             latest(),
             false,
             &EventActor::default(),
@@ -2525,7 +2525,7 @@ mod tests {
     #[tokio::test]
     async fn a_pull_through_miss_records_one_pull() {
         const REPOSITORY: &str = "pull-through-stamps";
-        let namespace = Namespace::new(REPOSITORY).unwrap();
+        let namespace = Namespace::try_new(REPOSITORY).unwrap();
         let (content, _) = create_raw_test_manifest();
 
         for head in [false, true] {
@@ -2534,7 +2534,7 @@ mod tests {
             let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
                 test_case.metadata_store().object_store().clone(),
                 CountAtimeStamps {
-                    dir: namespace.tag_atime_entry_dir(&Tag::new("latest").unwrap()),
+                    dir: namespace.tag_atime_entry_dir(&Tag::try_new("latest").unwrap()),
                     stamps: stamps.clone(),
                 },
             ));
@@ -2577,51 +2577,52 @@ mod tests {
     /// Concurrent misses of one manifest share one upstream GET.
     #[tokio::test]
     async fn concurrent_misses_share_one_upstream_fetch() {
-        const REPOSITORY: &str = "pull-through-shared";
-        let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new(REPOSITORY).unwrap();
-        let (content, _) = create_raw_test_manifest();
-        let upstream = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path(format!("/v2/{REPOSITORY}/manifests/latest")))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_bytes(content.clone())
-                    .insert_header(CONTENT_TYPE, IMAGE_MANIFEST_MEDIA_TYPE)
-                    .set_delay(StdDuration::from_millis(300)),
-            )
-            .mount(&upstream)
-            .await;
-        let repository = pull_through_repository(&upstream, REPOSITORY).await;
-        let client = EventActor::default();
+        for layout in EVERY_LAYOUT {
+            const REPOSITORY: &str = "pull-through-shared";
+            let case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let namespace = Namespace::try_new(REPOSITORY).unwrap();
+            let (content, _) = create_raw_test_manifest();
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/{REPOSITORY}/manifests/latest")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(content.clone())
+                        .insert_header(CONTENT_TYPE, IMAGE_MANIFEST_MEDIA_TYPE)
+                        .set_delay(StdDuration::from_millis(300)),
+                )
+                .mount(&upstream)
+                .await;
+            let repository = pull_through_repository(&upstream, REPOSITORY).await;
+            let client = EventActor::default();
 
-        let pulls = (0..8).map(|_| {
-            get_manifest(
-                case.registry(),
-                Some(&repository),
-                &[],
-                &namespace,
-                latest(),
-                false,
-                &client,
-            )
-        });
-        for pulled in join_all(pulls).await {
-            assert_eq!(expect_content(pulled.unwrap()).bytes, content);
+            let pulls = (0..8).map(|_| {
+                get_manifest(
+                    case.registry(),
+                    Some(&repository),
+                    &[],
+                    &namespace,
+                    latest(),
+                    false,
+                    &client,
+                )
+            });
+            for pulled in join_all(pulls).await {
+                assert_eq!(expect_content(pulled.unwrap()).bytes, content);
+            }
+
+            assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
         }
-
-        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     }
 
-    /// A delete cascades the manifest's config, layer and child links, which it can
-    /// only name by reading the body. A fault that read as "no children" would drop
-    /// the revision while those links survive, pinning blobs with no body left to
-    /// replan the cascade from.
+    /// A delete has to know what the manifest names, which for one stored before
+    /// 1.15 only the body at its digest tells. A fault that read as "nothing"
+    /// would drop the revision with nothing left to find its blobs by.
     #[tokio::test]
     async fn a_blob_fault_aborts_a_digest_delete_instead_of_half_committing() {
         let case = FSRegistryTestCase::new();
-        let namespace = &Namespace::new("test-repo/delete-fault").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = &Namespace::try_new("test-repo/delete-fault").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
 
         let (content, media_type) = create_test_manifest(case.registry(), namespace).await;
         let response = put_manifest_direct(
@@ -2633,6 +2634,10 @@ mod tests {
         )
         .await
         .unwrap();
+        case.metadata_store()
+            .overwrite_revision(namespace, &response.digest, &RevisionRecord::default())
+            .await
+            .unwrap();
 
         let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
             case.blob_store().object_store().clone(),
@@ -2675,8 +2680,8 @@ mod tests {
     #[tokio::test]
     async fn a_push_refuses_references_reclaimed_during_its_pins() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo/raced").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("test-repo/raced").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let config = br#"{"raced":true}"#;
         let layer = b"raced layer bytes";
         let config_digest = upload_blob(case.registry(), &namespace, config).await;
@@ -2763,8 +2768,8 @@ mod tests {
     #[tokio::test]
     async fn a_backend_fault_is_not_reported_as_a_missing_manifest() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("test-repo").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
 
         let inner: Arc<dyn ObjectStore> = case.metadata_store().object_store().clone();
         let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
@@ -2798,14 +2803,14 @@ mod tests {
     async fn test_get_manifest() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let tag = "latest";
             let (content, media_type) = create_test_manifest(registry, namespace).await;
 
             let response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new(tag).unwrap()),
+                &Reference::Tag(Tag::try_new(tag).unwrap()),
                 Some(&media_type),
                 &content,
             )
@@ -2817,7 +2822,7 @@ mod tests {
                 registry.repository_for_namespace(namespace),
                 &[MediaRange::from(media_type.clone())],
                 namespace,
-                Reference::Tag(Tag::new(tag).unwrap()),
+                Reference::Tag(Tag::try_new(tag).unwrap()),
                 false,
                 &EventActor::default(),
             )
@@ -2853,14 +2858,14 @@ mod tests {
     async fn test_head_manifest() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let tag = "latest";
             let (content, media_type) = create_test_manifest(registry, namespace).await;
 
             let response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new(tag).unwrap()),
+                &Reference::Tag(Tag::try_new(tag).unwrap()),
                 Some(&media_type),
                 &content,
             )
@@ -2873,7 +2878,7 @@ mod tests {
                     None,
                     HeadManifestRequest {
                         namespace: namespace.clone(),
-                        reference: Reference::Tag(Tag::new(tag).unwrap()),
+                        reference: Reference::Tag(Tag::try_new(tag).unwrap()),
                         accepted_types: vec![MediaRange::from(media_type.clone())],
                     },
                 )
@@ -2943,87 +2948,89 @@ mod tests {
     /// so a stamp taken at every link read counted a single pull twice.
     #[tokio::test]
     async fn a_served_request_records_exactly_one_pull() {
-        let test_case = FSRegistryTestCase::new();
-        let namespace = &Namespace::new("pull-count-ns").unwrap();
-        let tag_name = Tag::new("latest").unwrap();
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let namespace = &Namespace::try_new("pull-count-ns").unwrap();
+            let tag_name = Tag::try_new("latest").unwrap();
 
-        let stamps = Arc::new(AtomicUsize::new(0));
-        let inner: Arc<dyn ObjectStore> = test_case.metadata_store().object_store().clone();
-        let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
-            inner,
-            CountAtimeStamps {
-                dir: namespace.tag_atime_entry_dir(&tag_name),
-                stamps: stamps.clone(),
-            },
-        ));
-        let registry = create_test_registry_recording_pulls(
-            test_case.blob_store(),
-            metadata_store_over(hooked),
-        );
-        let (content, media_type) = create_test_manifest(&registry, namespace).await;
-        put_manifest_direct(
-            &registry,
-            namespace,
-            &Reference::Tag(tag_name.clone()),
-            Some(&media_type),
-            &content,
-        )
-        .await
-        .unwrap();
-
-        // Counting stamps rather than entry keys: two stamps by one client inside
-        // the same millisecond share a key by design, so a key count cannot tell
-        // one pull from two.
-        assert_eq!(stamps.load(Ordering::SeqCst), 0, "a push is not a pull");
-
-        registry
-            .handle_get_manifest(
-                None,
-                GetManifestRequest {
-                    namespace: namespace.clone(),
-                    reference: Reference::Tag(tag_name.clone()),
-                    accepted_types: vec![MediaRange::from(media_type.clone())],
+            let stamps = Arc::new(AtomicUsize::new(0));
+            let inner: Arc<dyn ObjectStore> = test_case.metadata_store().object_store().clone();
+            let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
+                inner,
+                CountAtimeStamps {
+                    dir: namespace.tag_atime_entry_dir(&tag_name),
+                    stamps: stamps.clone(),
                 },
-                true,
+            ));
+            let registry = create_test_registry_recording_pulls(
+                test_case.blob_store(),
+                metadata_store_over(hooked),
+            );
+            let (content, media_type) = create_test_manifest(&registry, namespace).await;
+            put_manifest_direct(
+                &registry,
+                namespace,
+                &Reference::Tag(tag_name.clone()),
+                Some(&media_type),
+                &content,
             )
             .await
-            .unwrap()
-            .into_response()
             .unwrap();
-        assert_eq!(stamps.load(Ordering::SeqCst), 1, "one GET records one pull");
 
-        registry
-            .handle_head_manifest(
-                None,
-                HeadManifestRequest {
-                    namespace: namespace.clone(),
-                    reference: Reference::Tag(tag_name.clone()),
-                    accepted_types: vec![MediaRange::from(media_type)],
-                },
-            )
-            .await
-            .unwrap()
-            .into_response()
-            .unwrap();
-        assert_eq!(
-            stamps.load(Ordering::SeqCst),
-            2,
-            "one HEAD records one more pull"
-        );
+            // Counting stamps rather than entry keys: two stamps by one client inside
+            // the same millisecond share a key by design, so a key count cannot tell
+            // one pull from two.
+            assert_eq!(stamps.load(Ordering::SeqCst), 0, "a push is not a pull");
+
+            registry
+                .handle_get_manifest(
+                    None,
+                    GetManifestRequest {
+                        namespace: namespace.clone(),
+                        reference: Reference::Tag(tag_name.clone()),
+                        accepted_types: vec![MediaRange::from(media_type.clone())],
+                    },
+                    true,
+                )
+                .await
+                .unwrap()
+                .into_response()
+                .unwrap();
+            assert_eq!(stamps.load(Ordering::SeqCst), 1, "one GET records one pull");
+
+            registry
+                .handle_head_manifest(
+                    None,
+                    HeadManifestRequest {
+                        namespace: namespace.clone(),
+                        reference: Reference::Tag(tag_name.clone()),
+                        accepted_types: vec![MediaRange::from(media_type)],
+                    },
+                )
+                .await
+                .unwrap()
+                .into_response()
+                .unwrap();
+            assert_eq!(
+                stamps.load(Ordering::SeqCst),
+                2,
+                "one HEAD records one more pull"
+            );
+        }
     }
 
     #[tokio::test]
     async fn test_delete_manifest() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let tag = "latest";
             let (content, media_type) = create_test_manifest(registry, namespace).await;
 
             let response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new(tag).unwrap()),
+                &Reference::Tag(Tag::try_new(tag).unwrap()),
                 Some(&media_type),
                 &content,
             )
@@ -3035,7 +3042,7 @@ mod tests {
                     None,
                     None,
                     namespace,
-                    &Reference::Tag(Tag::new(tag).unwrap()),
+                    &Reference::Tag(Tag::try_new(tag).unwrap()),
                 )
                 .await
                 .unwrap();
@@ -3046,7 +3053,7 @@ mod tests {
                     registry.repository_for_namespace(namespace),
                     &[MediaRange::from(media_type.clone())],
                     namespace,
-                    Reference::Tag(Tag::new(tag).unwrap()),
+                    Reference::Tag(Tag::try_new(tag).unwrap()),
                     false,
                     &EventActor::default(),
                 )
@@ -3087,7 +3094,7 @@ mod tests {
     async fn a_digest_delete_naming_a_layer_larger_than_a_manifest_is_accepted() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let layer = vec![b'x'; DEFAULT_MAX_MANIFEST_SIZE_BYTES + 1];
             let digest = upload_blob(registry, namespace, &layer).await;
 
@@ -3106,13 +3113,13 @@ mod tests {
     async fn a_tag_racing_a_digest_delete_reads_as_gone() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
 
             let (manifest_content, media_type) = create_test_manifest(registry, namespace).await;
             let digest = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new("latest").unwrap()),
+                &Reference::Tag(Tag::try_new("latest").unwrap()),
                 Some(&media_type),
                 &manifest_content,
             )
@@ -3128,7 +3135,7 @@ mod tests {
 
             // A racing push lands its tag entry after the delete's tag scan: the
             // entry survives, pointing at the deleted revision.
-            let fresh = Tag::new("fresh").unwrap();
+            let fresh = Tag::try_new("fresh").unwrap();
             registry
                 .metadata_store
                 .put_tag_entry(namespace, &fresh.clone(), &digest.clone(), None)
@@ -3165,7 +3172,7 @@ mod tests {
     async fn delete_manifest_then_delete_uploaded_blobs() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo/zot-cleanup").unwrap();
+            let namespace = &Namespace::try_new("test-repo/zot-cleanup").unwrap();
             let layer_content = b"zot benchmark layer content";
             let config_content = br#"{"architecture":"amd64","os":"linux"}"#;
             let layer_digest = upload_blob(registry, namespace, layer_content).await;
@@ -3180,7 +3187,7 @@ mod tests {
             let response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new("latest").unwrap()),
+                &Reference::Tag(Tag::try_new("latest").unwrap()),
                 Some(&media_type),
                 &manifest_content,
             )
@@ -3223,14 +3230,13 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(
-                registry.blob_store.read(&layer_digest).await.unwrap(),
-                layer_content
-            );
-            assert_eq!(
-                registry.blob_store.read(&config_digest).await.unwrap(),
-                config_content
-            );
+            for (digest, content) in [
+                (&layer_digest, &layer_content[..]),
+                (&config_digest, &config_content[..]),
+            ] {
+                let read = stored(registry, namespace, digest).await;
+                assert_eq!(read.unwrap(), content);
+            }
 
             registry
                 .handle_delete_blob(DeleteBlobRequest {
@@ -3247,14 +3253,10 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Ownership revoked; the stale entries and the bytes wait for the collector.
-            let ownership = &registry.metadata_store;
+            // The stale entries and the bytes wait for the collector.
             for digest in [&layer_digest, &config_digest] {
-                let refs = ownership.read_blob_index_namespace(namespace, digest).await;
-                assert!(
-                    !refs.is_ok_and(|refs| refs.contains(&LinkKind::Blob(digest.clone()))),
-                    "the ownership key must be revoked for {digest}"
-                );
+                let hold = registry.local_hold(namespace, digest).await.unwrap();
+                assert_eq!(hold, None, "{digest} is still held");
             }
         })
         .await;
@@ -3268,7 +3270,7 @@ mod tests {
         let config_content = br#"{"architecture":"amd64","os":"linux"}"#;
 
         let namespaces = (0..32)
-            .map(|index| Namespace::new(&format!("test-repo/zot-{index}")).unwrap())
+            .map(|index| Namespace::try_new(&format!("test-repo/zot-{index}")).unwrap())
             .collect::<Vec<_>>();
 
         let pushes = namespaces.iter().map(|namespace| async {
@@ -3283,7 +3285,7 @@ mod tests {
             let response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new("latest").unwrap()),
+                &Reference::Tag(Tag::try_new("latest").unwrap()),
                 Some(&media_type),
                 &manifest_content,
             )
@@ -3343,11 +3345,11 @@ mod tests {
         // single backend exercises the full path.
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let put_err = put_manifest_direct(
             registry,
             namespace,
-            &Reference::Tag(Tag::new("latest").unwrap()),
+            &Reference::Tag(Tag::try_new("latest").unwrap()),
             None,
             malformed,
         )
@@ -3369,13 +3371,13 @@ mod tests {
     #[tokio::test]
     async fn put_manifest_media_type_mismatch_returns_manifest_invalid() {
         let (content, _) = create_raw_test_manifest();
-        let wrong_type = MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap();
+        let wrong_type = MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap();
         let test_case = FSRegistryTestCase::new();
 
         let err = put_manifest_direct(
             test_case.registry(),
-            &Namespace::new("test-repo").unwrap(),
-            &Reference::Tag(Tag::new("latest").unwrap()),
+            &Namespace::try_new("test-repo").unwrap(),
+            &Reference::Tag(Tag::try_new("latest").unwrap()),
             Some(&wrong_type),
             &content,
         )
@@ -3391,7 +3393,7 @@ mod tests {
     async fn accept_put_manifest_rejects_body_above_limit() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let body = vec![b' '; DEFAULT_MAX_MANIFEST_SIZE_BYTES + 1];
 
         let err = registry
@@ -3399,9 +3401,9 @@ mod tests {
                 None,
                 PutManifestRequest {
                     namespace: namespace.clone(),
-                    reference: Reference::Tag(Tag::new("latest").unwrap()),
+                    reference: Reference::Tag(Tag::try_new("latest").unwrap()),
                     content_type: Some(
-                        MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap(),
+                        MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap(),
                     ),
                     tags: Vec::new(),
                     source_ts: None,
@@ -3460,14 +3462,14 @@ mod tests {
     async fn test_handle_get_manifest() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let tag = "latest";
             let (content, media_type) = create_test_manifest(registry, namespace).await;
 
             let put_response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new(tag).unwrap()),
+                &Reference::Tag(Tag::try_new(tag).unwrap()),
                 Some(&media_type),
                 &content,
             )
@@ -3479,7 +3481,7 @@ mod tests {
                     None,
                     GetManifestRequest {
                         namespace: namespace.clone(),
-                        reference: Reference::Tag(Tag::new(tag).unwrap()),
+                        reference: Reference::Tag(Tag::try_new(tag).unwrap()),
                         accepted_types: Vec::new(),
                     },
                     true,
@@ -3506,7 +3508,7 @@ mod tests {
     async fn test_handle_put_manifest() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let tag = "latest";
             let (content, media_type) = create_test_manifest(registry, namespace).await;
 
@@ -3516,7 +3518,7 @@ mod tests {
                     None,
                     PutManifestRequest {
                         namespace: namespace.clone(),
-                        reference: Reference::Tag(Tag::new(tag).unwrap()),
+                        reference: Reference::Tag(Tag::try_new(tag).unwrap()),
                         content_type: Some(media_type.clone()),
                         tags: Vec::new(),
                         source_ts: None,
@@ -3541,7 +3543,7 @@ mod tests {
                 Some(repository),
                 &[MediaRange::from(media_type.clone())],
                 namespace,
-                Reference::Tag(Tag::new(tag).unwrap()),
+                Reference::Tag(Tag::try_new(tag).unwrap()),
                 false,
                 &EventActor::default(),
             )
@@ -3560,7 +3562,7 @@ mod tests {
     async fn test_delete_manifest_with_many_tags() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo/delete-many-tags").unwrap();
+            let namespace = &Namespace::try_new("test-repo/delete-many-tags").unwrap();
             let (content_a, media_type_a) = create_test_manifest(registry, namespace).await;
             let (content_b, media_type_b) =
                 with_subject(create_test_manifest(registry, namespace).await);
@@ -3568,7 +3570,7 @@ mod tests {
             let response_a = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new("tag-0").unwrap()),
+                &Reference::Tag(Tag::try_new("tag-0").unwrap()),
                 Some(&media_type_a),
                 &content_a,
             )
@@ -3579,7 +3581,7 @@ mod tests {
                 put_manifest_direct(
                     registry,
                     namespace,
-                    &Reference::Tag(Tag::new(&format!("tag-{i}")).unwrap()),
+                    &Reference::Tag(Tag::try_new(&format!("tag-{i}")).unwrap()),
                     Some(&media_type_a),
                     &content_a,
                 )
@@ -3591,7 +3593,7 @@ mod tests {
                 put_manifest_direct(
                     registry,
                     namespace,
-                    &Reference::Tag(Tag::new(&format!("other-{i}")).unwrap()),
+                    &Reference::Tag(Tag::try_new(&format!("other-{i}")).unwrap()),
                     Some(&media_type_b),
                     &content_b,
                 )
@@ -3618,7 +3620,7 @@ mod tests {
                         Some(repository),
                         &[MediaRange::from(media_type_a.clone())],
                         namespace,
-                        Reference::Tag(Tag::new(&format!("tag-{i}")).unwrap()),
+                        Reference::Tag(Tag::try_new(&format!("tag-{i}")).unwrap()),
                         false,
                         &EventActor::default(),
                     )
@@ -3635,7 +3637,7 @@ mod tests {
                         Some(repository),
                         &[MediaRange::from(media_type_b.clone())],
                         namespace,
-                        Reference::Tag(Tag::new(&format!("other-{i}")).unwrap()),
+                        Reference::Tag(Tag::try_new(&format!("other-{i}")).unwrap()),
                         false,
                         &EventActor::default(),
                     )
@@ -3660,14 +3662,14 @@ mod tests {
     async fn test_put_manifest_stores_media_type() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo/media-type-store").unwrap();
+            let namespace = &Namespace::try_new("test-repo/media-type-store").unwrap();
             let tag = "latest";
             let (content, media_type) = create_test_manifest(registry, namespace).await;
 
             let response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new(tag).unwrap()),
+                &Reference::Tag(Tag::try_new(tag).unwrap()),
                 Some(&media_type),
                 &content,
             )
@@ -3684,7 +3686,7 @@ mod tests {
 
             // Tag resolution carries no media type: it reads entry key names
             // alone, and the revision record above serves it.
-            let tag_link = LinkKind::Tag(Tag::new(tag).unwrap());
+            let tag_link = LinkKind::Tag(Tag::try_new(tag).unwrap());
             let tag_meta = registry
                 .metadata_store
                 .read_link(namespace, &tag_link)
@@ -3700,13 +3702,13 @@ mod tests {
     async fn test_put_manifest_without_content_type_stores_manifest_media_type() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo/no-content-type").unwrap();
+            let namespace = &Namespace::try_new("test-repo/no-content-type").unwrap();
             let (content, _media_type) = create_test_manifest(registry, namespace).await;
 
             let response = put_manifest_direct(
                 registry,
                 namespace,
-                &Reference::Tag(Tag::new("latest").unwrap()),
+                &Reference::Tag(Tag::try_new("latest").unwrap()),
                 None,
                 &content,
             )
@@ -3722,7 +3724,8 @@ mod tests {
             assert_eq!(
                 digest_link.media_type,
                 Some(
-                    MediaType::new("application/vnd.docker.distribution.manifest.v2+json").unwrap()
+                    MediaType::try_new("application/vnd.docker.distribution.manifest.v2+json")
+                        .unwrap()
                 ),
                 "Digest link should have media_type from manifest body"
             );
@@ -3743,7 +3746,7 @@ mod tests {
     async fn manifest_blob_lives_in_blob_store_with_split_backends() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = Namespace::new("split-repo").unwrap();
+        let namespace = Namespace::try_new("split-repo").unwrap();
 
         let (manifest_bytes, media_type) = create_test_manifest(registry, &namespace).await;
         let digest = Digest::sha256_of_bytes(&manifest_bytes);
@@ -3751,7 +3754,7 @@ mod tests {
         put_manifest_direct(
             registry,
             &namespace,
-            &Reference::Tag(Tag::new("v1").unwrap()),
+            &Reference::Tag(Tag::try_new("v1").unwrap()),
             Some(&media_type),
             &manifest_bytes,
         )
@@ -3807,7 +3810,7 @@ mod tests {
                 None,
                 PutManifestRequest {
                     namespace: namespace.clone(),
-                    reference: Reference::Tag(Tag::new(tag).unwrap()),
+                    reference: Reference::Tag(Tag::try_new(tag).unwrap()),
                     content_type: Some(media_type.clone()),
                     tags: Vec::new(),
                     source_ts,
@@ -3836,7 +3839,7 @@ mod tests {
     ) -> DateTime<Utc> {
         registry
             .metadata_store
-            .read_link(namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+            .read_link(namespace, &LinkKind::Tag(Tag::try_new(tag).unwrap()))
             .await
             .expect("read seeded tag link")
             .created_at
@@ -3845,40 +3848,42 @@ mod tests {
 
     #[tokio::test]
     async fn accept_put_manifest_stamps_created_at_from_source_ts() {
-        // LWW and retention track author time across hops, not the receiver's clock.
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
-        let tag = "latest";
+        for layout in EVERY_LAYOUT {
+            // LWW and retention track author time across hops, not the receiver's clock.
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("lww-repo").unwrap();
+            let tag = "latest";
 
-        let (content, media_type) = create_test_manifest(registry, namespace).await;
-        // Tag state persists its timestamp at millisecond precision (the entry
-        // ordinal), so the exact round-trip assertion feeds a ms-precision input.
-        let source_ts = (Utc::now() - Duration::hours(3)).trunc_subsecs(3);
+            let (content, media_type) = create_test_manifest(registry, namespace).await;
+            // Tag state persists its timestamp at millisecond precision (the entry
+            // ordinal), so the exact round-trip assertion feeds a ms-precision input.
+            let source_ts = (Utc::now() - Duration::hours(3)).trunc_subsecs(3);
 
-        push_tag(
-            registry,
-            namespace,
-            tag,
-            &media_type,
-            &content,
-            Some(source_ts),
-        )
-        .await
-        .expect("replicated push must store");
+            push_tag(
+                registry,
+                namespace,
+                tag,
+                &media_type,
+                &content,
+                Some(source_ts),
+            )
+            .await
+            .expect("replicated push must store");
 
-        assert_eq!(
-            local_created_at(registry, namespace, tag).await,
-            source_ts,
-            "a replicated write must stamp created_at = source_ts (author time)"
-        );
+            assert_eq!(
+                local_created_at(registry, namespace, tag).await,
+                source_ts,
+                "a replicated write must stamp created_at = source_ts (author time)"
+            );
+        }
     }
 
     #[tokio::test]
     async fn accept_put_manifest_without_source_ts_stamps_local_clock() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
+        let namespace = &Namespace::try_new("lww-repo").unwrap();
         let tag = "latest";
 
         let before = Utc::now();
@@ -3897,7 +3902,7 @@ mod tests {
     async fn accept_put_manifest_accepts_lww_newer_source_ts() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
+        let namespace = &Namespace::try_new("lww-repo").unwrap();
         let tag = "latest";
 
         let (content, media_type) = seed_tag(registry, namespace, tag).await;
@@ -3928,60 +3933,64 @@ mod tests {
 
     #[tokio::test]
     async fn accept_put_manifest_lww_equal_ts_tie_breaks_on_digest() {
-        // Without the digest tie-break an equal-timestamp A<->B pair would swap
-        // digests forever; the larger digest must win on every node.
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
-        let tag = "latest";
+        for layout in EVERY_LAYOUT {
+            // Without the digest tie-break an equal-timestamp A<->B pair would swap
+            // digests forever; the larger digest must win on every node.
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("lww-repo").unwrap();
+            let tag = "latest";
 
-        let ((larger, larger_mt), (smaller, smaller_mt)) =
-            two_manifests_by_digest_order(registry, namespace).await;
-        let ts = Utc::now() - Duration::hours(1);
+            let ((larger, larger_mt), (smaller, smaller_mt)) =
+                two_manifests_by_digest_order(registry, namespace).await;
+            let ts = Utc::now() - Duration::hours(1);
 
-        push_tag(registry, namespace, tag, &larger_mt, &larger, Some(ts))
-            .await
-            .expect("seed the larger-digest manifest");
+            push_tag(registry, namespace, tag, &larger_mt, &larger, Some(ts))
+                .await
+                .expect("seed the larger-digest manifest");
 
-        let result = push_tag(registry, namespace, tag, &smaller_mt, &smaller, Some(ts))
-            .await
-            .err();
-        assert!(
-            matches!(result, Some(Error::ReplicationSuperseded(_))),
-            "an equal-timestamp write with a smaller digest must be superseded, got: {result:?}"
-        );
+            let result = push_tag(registry, namespace, tag, &smaller_mt, &smaller, Some(ts))
+                .await
+                .err();
+            assert!(
+                matches!(result, Some(Error::ReplicationSuperseded(_))),
+                "an equal-timestamp write with a smaller digest must be superseded, got: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn accept_put_manifest_lww_equal_ts_accepts_larger_digest() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
-        let tag = "latest";
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("lww-repo").unwrap();
+            let tag = "latest";
 
-        let ((larger, larger_mt), (smaller, smaller_mt)) =
-            two_manifests_by_digest_order(registry, namespace).await;
-        let larger_digest = Digest::sha256_of_bytes(&larger);
-        let ts = Utc::now() - Duration::hours(1);
+            let ((larger, larger_mt), (smaller, smaller_mt)) =
+                two_manifests_by_digest_order(registry, namespace).await;
+            let larger_digest = Digest::sha256_of_bytes(&larger);
+            let ts = Utc::now() - Duration::hours(1);
 
-        push_tag(registry, namespace, tag, &smaller_mt, &smaller, Some(ts))
-            .await
-            .expect("seed the smaller-digest manifest");
+            push_tag(registry, namespace, tag, &smaller_mt, &smaller, Some(ts))
+                .await
+                .expect("seed the smaller-digest manifest");
 
-        push_tag(registry, namespace, tag, &larger_mt, &larger, Some(ts))
-            .await
-            .expect("an equal-timestamp write with a larger digest must win");
+            push_tag(registry, namespace, tag, &larger_mt, &larger, Some(ts))
+                .await
+                .expect("an equal-timestamp write with a larger digest must win");
 
-        let target = registry
-            .metadata_store
-            .read_link(namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
-            .await
-            .expect("tag link after the tie-break")
-            .target;
-        assert_eq!(
-            target, larger_digest,
-            "the pair must converge on the larger digest"
-        );
+            let target = registry
+                .metadata_store
+                .read_link(namespace, &LinkKind::Tag(Tag::try_new(tag).unwrap()))
+                .await
+                .expect("tag link after the tie-break")
+                .target;
+            assert_eq!(
+                target, larger_digest,
+                "the pair must converge on the larger digest"
+            );
+        }
     }
 
     /// The push path's two steps over the digests a manifest references: the
@@ -3993,7 +4002,7 @@ mod tests {
         referenced: &[Digest],
         policy: ReferencePolicy,
     ) -> Result<(), Error> {
-        let allowed = registry
+        let (allowed, _) = registry
             .enforce_reference_policy(namespace, referenced.to_vec(), policy)
             .await?;
         let pins: Vec<(Digest, LinkKind)> = allowed
@@ -4006,7 +4015,7 @@ mod tests {
             .await?;
         registry
             .metadata_store
-            .put_revision(namespace, manifest_digest, None, None)
+            .put_revision(namespace, manifest_digest, None, None, None)
             .await?;
         Ok(())
     }
@@ -4020,7 +4029,7 @@ mod tests {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("guard-repo").unwrap();
+        let namespace = Namespace::try_new("guard-repo").unwrap();
 
         let manifest_digest = Digest::sha256_of_bytes(b"guard-manifest");
         let layer_digest = Digest::sha256_of_bytes(b"guard-layer");
@@ -4052,7 +4061,7 @@ mod tests {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("guard-repo").unwrap();
+        let namespace = Namespace::try_new("guard-repo").unwrap();
 
         let manifest_digest = Digest::sha256_of_bytes(b"granted-manifest");
         let layer_digest = Digest::sha256_of_bytes(b"granted-layer");
@@ -4089,7 +4098,7 @@ mod tests {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("stale-guard-repo").unwrap();
+        let namespace = Namespace::try_new("stale-guard-repo").unwrap();
 
         let layer_digest = Digest::sha256_of_bytes(b"stale-guard-layer");
         let referenced = [layer_digest.clone()];
@@ -4165,7 +4174,7 @@ mod tests {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("guard-repo").unwrap();
+        let namespace = Namespace::try_new("guard-repo").unwrap();
 
         let manifest_digest = Digest::sha256_of_bytes(b"trusted-manifest");
         let layer_digest = Digest::sha256_of_bytes(b"trusted-layer");
@@ -4196,8 +4205,8 @@ mod tests {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
         let store = test_case.metadata_store();
-        let private = Namespace::new("secret/app").unwrap();
-        let cache = Namespace::new("cache/app").unwrap();
+        let private = Namespace::try_new("secret/app").unwrap();
+        let cache = Namespace::try_new("cache/app").unwrap();
 
         let layer_digest = upload_blob(registry, &private, b"private-layer").await;
         policy_push(
@@ -4219,7 +4228,7 @@ mod tests {
     async fn accept_put_manifest_accepts_lww_when_local_absent() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
+        let namespace = &Namespace::try_new("lww-repo").unwrap();
         let tag = "fresh";
 
         let (content, media_type) = create_test_manifest(registry, namespace).await;
@@ -4241,7 +4250,7 @@ mod tests {
     async fn accept_put_manifest_digest_reference_skips_lww() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
+        let namespace = &Namespace::try_new("lww-repo").unwrap();
 
         let (content, media_type) = create_test_manifest(registry, namespace).await;
         let digest = Digest::sha256_of_bytes(&content);
@@ -4267,7 +4276,7 @@ mod tests {
     async fn delete_manifest_rejects_lww_older_source_ts() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
+        let namespace = &Namespace::try_new("lww-repo").unwrap();
         let tag = "latest";
 
         seed_tag(registry, namespace, tag).await;
@@ -4279,7 +4288,7 @@ mod tests {
                 None,
                 Some(older),
                 namespace,
-                &Reference::Tag(Tag::new(tag).unwrap()),
+                &Reference::Tag(Tag::try_new(tag).unwrap()),
             )
             .await
             .err();
@@ -4291,7 +4300,7 @@ mod tests {
 
         registry
             .metadata_store
-            .read_link(namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+            .read_link(namespace, &LinkKind::Tag(Tag::try_new(tag).unwrap()))
             .await
             .expect("tag must survive a superseded delete");
     }
@@ -4300,7 +4309,7 @@ mod tests {
     async fn delete_manifest_accepts_lww_newer_source_ts() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
+        let namespace = &Namespace::try_new("lww-repo").unwrap();
         let tag = "latest";
 
         seed_tag(registry, namespace, tag).await;
@@ -4312,14 +4321,14 @@ mod tests {
                 None,
                 Some(newer),
                 namespace,
-                &Reference::Tag(Tag::new(tag).unwrap()),
+                &Reference::Tag(Tag::try_new(tag).unwrap()),
             )
             .await
             .expect("newer source_ts delete must win");
 
         let result = registry
             .metadata_store
-            .read_link(namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+            .read_link(namespace, &LinkKind::Tag(Tag::try_new(tag).unwrap()))
             .await;
         assert!(
             matches!(result, Err(Error::NotFound)),
@@ -4332,35 +4341,37 @@ mod tests {
     /// re-push carries its author's time, as any replicated write does.
     #[tokio::test]
     async fn same_digest_re_push_refreshes_created_at() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
-        let tag = "latest";
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("lww-repo").unwrap();
+            let tag = "latest";
 
-        let (content, media_type) = seed_tag(registry, namespace, tag).await;
-        let seeded = local_created_at(registry, namespace, tag).await;
+            let (content, media_type) = seed_tag(registry, namespace, tag).await;
+            let seeded = local_created_at(registry, namespace, tag).await;
 
-        push_tag(registry, namespace, tag, &media_type, &content, None)
+            push_tag(registry, namespace, tag, &media_type, &content, None)
+                .await
+                .expect("local re-push of the same digest");
+            let refreshed = local_created_at(registry, namespace, tag).await;
+            assert!(
+                refreshed > seeded,
+                "a local re-push must refresh the tag's created_at"
+            );
+
+            let authored = refreshed + Duration::seconds(1);
+            push_tag(
+                registry,
+                namespace,
+                tag,
+                &media_type,
+                &content,
+                Some(authored),
+            )
             .await
-            .expect("local re-push of the same digest");
-        let refreshed = local_created_at(registry, namespace, tag).await;
-        assert!(
-            refreshed > seeded,
-            "a local re-push must refresh the tag's created_at"
-        );
-
-        let authored = refreshed + Duration::seconds(1);
-        push_tag(
-            registry,
-            namespace,
-            tag,
-            &media_type,
-            &content,
-            Some(authored),
-        )
-        .await
-        .expect("newer replicated re-push of the same digest");
-        assert_eq!(local_created_at(registry, namespace, tag).await, authored);
+            .expect("newer replicated re-push of the same digest");
+            assert_eq!(local_created_at(registry, namespace, tag).await, authored);
+        }
     }
 
     /// Records the most blob HEADs ever in flight at once.
@@ -4387,7 +4398,7 @@ mod tests {
     #[tokio::test]
     async fn a_push_rechecks_its_references_in_a_bounded_wave() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo/wide").unwrap();
+        let namespace = Namespace::try_new("test-repo/wide").unwrap();
         let mut blobs = Vec::new();
         for i in 0..4 * REFERENCE_CHECK_CONCURRENCY {
             let content = format!("blob {i}");
@@ -4422,7 +4433,7 @@ mod tests {
             &registry,
             &namespace,
             "latest",
-            &MediaType::new(IMAGE_MANIFEST_MEDIA_TYPE).unwrap(),
+            &MediaType::try_new(IMAGE_MANIFEST_MEDIA_TYPE).unwrap(),
             &manifest,
             None,
         )
@@ -4439,8 +4450,8 @@ mod tests {
         // and block every replicated write to the tag forever.
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("legacy-repo").unwrap();
-        let link = LinkKind::Tag(Tag::new("latest").unwrap());
+        let namespace = &Namespace::try_new("legacy-repo").unwrap();
+        let link = LinkKind::Tag(Tag::try_new("latest").unwrap());
 
         let legacy_digest = Digest::sha256_of_bytes(b"legacy-manifest");
         registry
@@ -4449,7 +4460,7 @@ mod tests {
             .put(
                 &format!(
                     "{}/{:016x}.set.{}.{}",
-                    namespace.tag_entry_dir(&Tag::new("latest").unwrap()),
+                    namespace.tag_entry_dir(&Tag::try_new("latest").unwrap()),
                     u64::MAX,
                     legacy_digest.algorithm(),
                     legacy_digest.hash()
@@ -4476,7 +4487,7 @@ mod tests {
                 None,
                 Some(ancient),
                 namespace,
-                &Reference::Tag(Tag::new("latest").unwrap()),
+                &Reference::Tag(Tag::try_new("latest").unwrap()),
             )
             .await
             .expect("a legacy tag (no created_at) must never supersede a replicated write");
@@ -4490,68 +4501,72 @@ mod tests {
 
     #[tokio::test]
     async fn delete_manifest_digest_rejects_lww_when_pointing_tag_newer() {
-        // The cascade must not drop a tag re-pointed after the delete was
-        // authored, nor the revision it still references.
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
-        let tag = "latest";
+        for layout in EVERY_LAYOUT {
+            // The cascade must not drop a tag re-pointed after the delete was
+            // authored, nor the revision it still references.
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("lww-repo").unwrap();
+            let tag = "latest";
 
-        let (content, _) = seed_tag(registry, namespace, tag).await;
-        let digest = Digest::sha256_of_bytes(&content);
-        let older = local_created_at(registry, namespace, tag).await - Duration::seconds(60);
+            let (content, _) = seed_tag(registry, namespace, tag).await;
+            let digest = Digest::sha256_of_bytes(&content);
+            let older = local_created_at(registry, namespace, tag).await - Duration::seconds(60);
 
-        let result = registry
-            .remove_manifest(
-                None,
-                Some(older),
-                namespace,
-                &Reference::Digest(digest.clone()),
-            )
-            .await
-            .err();
+            let result = registry
+                .remove_manifest(
+                    None,
+                    Some(older),
+                    namespace,
+                    &Reference::Digest(digest.clone()),
+                )
+                .await
+                .err();
 
-        assert!(
-            matches!(result, Some(Error::ReplicationSuperseded(_))),
-            "digest delete older than a pointing tag must be superseded, got: {result:?}"
-        );
+            assert!(
+                matches!(result, Some(Error::ReplicationSuperseded(_))),
+                "digest delete older than a pointing tag must be superseded, got: {result:?}"
+            );
 
-        registry
-            .metadata_store
-            .read_link(namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
-            .await
-            .expect("pointing tag must survive a superseded digest delete");
-        registry
-            .metadata_store
-            .read_link(namespace, &LinkKind::Digest(digest))
-            .await
-            .expect("revision must survive a superseded digest delete");
+            registry
+                .metadata_store
+                .read_link(namespace, &LinkKind::Tag(Tag::try_new(tag).unwrap()))
+                .await
+                .expect("pointing tag must survive a superseded digest delete");
+            registry
+                .metadata_store
+                .read_link(namespace, &LinkKind::Digest(digest))
+                .await
+                .expect("revision must survive a superseded digest delete");
+        }
     }
 
     #[tokio::test]
     async fn delete_manifest_digest_accepts_lww_when_newer_than_pointing_tags() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = &Namespace::new("lww-repo").unwrap();
-        let tag = "latest";
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("lww-repo").unwrap();
+            let tag = "latest";
 
-        let (content, _) = seed_tag(registry, namespace, tag).await;
-        let digest = Digest::sha256_of_bytes(&content);
-        let newer = local_created_at(registry, namespace, tag).await + Duration::seconds(60);
+            let (content, _) = seed_tag(registry, namespace, tag).await;
+            let digest = Digest::sha256_of_bytes(&content);
+            let newer = local_created_at(registry, namespace, tag).await + Duration::seconds(60);
 
-        registry
-            .remove_manifest(None, Some(newer), namespace, &Reference::Digest(digest))
-            .await
-            .expect("digest delete newer than every pointing tag must win");
+            registry
+                .remove_manifest(None, Some(newer), namespace, &Reference::Digest(digest))
+                .await
+                .expect("digest delete newer than every pointing tag must win");
 
-        let tag_result = registry
-            .metadata_store
-            .read_link(namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
-            .await;
-        assert!(
-            matches!(tag_result, Err(Error::NotFound)),
-            "pointing tag must be removed by an accepted digest delete, got: {tag_result:?}"
-        );
+            let tag_result = registry
+                .metadata_store
+                .read_link(namespace, &LinkKind::Tag(Tag::try_new(tag).unwrap()))
+                .await;
+            assert!(
+                matches!(tag_result, Err(Error::NotFound)),
+                "pointing tag must be removed by an accepted digest delete, got: {tag_result:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4597,8 +4612,9 @@ mod tests {
         };
         use crate::registry::metadata_store::LinkKind;
         use crate::registry::test_utils::{
-            FsTestStack, downstream_client, drop_links, fs_test_stack, repository_with_downstream,
-            single_repo_resolver, sole_pending_payload,
+            BlobLayout, EVERY_LAYOUT, FsTestStack, downstream_client, drop_links, fs_test_stack,
+            repository_with_downstream, single_repo_resolver, sole_pending_payload,
+            switch_to_in_place_blobs,
         };
         use crate::registry::{Registry, RegistryConfig};
         use crate::replication::REPLICATION_DELETE_MANIFEST_KIND;
@@ -4650,7 +4666,7 @@ mod tests {
         #[tokio::test]
         async fn tagged_push_dispatches_only_when_tag_moves() {
             let (registry, job_store, _dir) = build_registry();
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
             let tag = "latest";
 
             let (content_a, media_type) = create_test_manifest(&registry, &namespace).await;
@@ -4680,7 +4696,7 @@ mod tests {
             // what terminates mesh cycles without origin tracking.
             let created_at = registry
                 .metadata_store
-                .read_link(&namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+                .read_link(&namespace, &LinkKind::Tag(Tag::try_new(tag).unwrap()))
                 .await
                 .unwrap()
                 .created_at;
@@ -4716,7 +4732,7 @@ mod tests {
         #[tokio::test]
         async fn digest_push_dispatches_only_when_revision_is_new() {
             let (registry, job_store, _dir) = build_registry();
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
 
             let (content, media_type) = create_test_manifest(&registry, &namespace).await;
             let digest = Digest::sha256_of_bytes(&content);
@@ -4774,8 +4790,17 @@ mod tests {
         /// did not change; replaying the same tag is a converged no-op.
         #[tokio::test]
         async fn digest_push_with_new_tag_dispatches_when_tag_is_added() {
+            for layout in EVERY_LAYOUT {
+                check_a_tag_added_by_digest(*layout).await;
+            }
+        }
+
+        async fn check_a_tag_added_by_digest(layout: BlobLayout) {
             let (registry, job_store, _dir) = build_registry();
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            if layout == BlobLayout::InPlace {
+                switch_to_in_place_blobs(&registry.metadata_store).await;
+            }
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
             let tag = "extra";
 
             let (content, media_type) = create_test_manifest(&registry, &namespace).await;
@@ -4815,7 +4840,7 @@ mod tests {
                         namespace: namespace.clone(),
                         reference: Reference::Digest(digest.clone()),
                         content_type: Some(media_type.clone()),
-                        tags: vec![Tag::new(tag).unwrap()],
+                        tags: vec![Tag::try_new(tag).unwrap()],
                         source_ts: None,
                     },
                     Cursor::new(content.clone()),
@@ -4837,7 +4862,7 @@ mod tests {
             // Replaying both at the tag's own time changes nothing.
             let created_at = registry
                 .metadata_store
-                .read_link(&namespace, &LinkKind::Tag(Tag::new(tag).unwrap()))
+                .read_link(&namespace, &LinkKind::Tag(Tag::try_new(tag).unwrap()))
                 .await
                 .unwrap()
                 .created_at;
@@ -4848,7 +4873,7 @@ mod tests {
                         namespace: namespace.clone(),
                         reference: Reference::Digest(digest),
                         content_type: Some(media_type),
-                        tags: vec![Tag::new(tag).unwrap()],
+                        tags: vec![Tag::try_new(tag).unwrap()],
                         source_ts: created_at,
                     },
                     Cursor::new(content),
@@ -4865,7 +4890,7 @@ mod tests {
         #[tokio::test]
         async fn tag_delete_dispatches_only_when_something_was_removed() {
             let (registry, job_store, _dir) = build_registry();
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
             let tag = "latest";
 
             let (content, media_type) = create_test_manifest(&registry, &namespace).await;
@@ -4879,7 +4904,7 @@ mod tests {
                     None,
                     None,
                     &namespace,
-                    &Reference::Tag(Tag::new(tag).unwrap()),
+                    &Reference::Tag(Tag::try_new(tag).unwrap()),
                 )
                 .await
                 .expect("delete existing tag");
@@ -4895,7 +4920,7 @@ mod tests {
                     None,
                     None,
                     &namespace,
-                    &Reference::Tag(Tag::new("does-not-exist").unwrap()),
+                    &Reference::Tag(Tag::try_new("does-not-exist").unwrap()),
                 )
                 .await;
             assert_eq!(
@@ -4912,7 +4937,7 @@ mod tests {
         #[tokio::test]
         async fn second_delete_after_repush_enqueues_its_own_job() {
             let (registry, job_store, _dir) = build_registry();
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
             let tag = "latest";
 
             let (content, media_type) = create_test_manifest(&registry, &namespace).await;
@@ -4928,7 +4953,7 @@ mod tests {
                     None,
                     None,
                     &namespace,
-                    &Reference::Tag(Tag::new(tag).unwrap()),
+                    &Reference::Tag(Tag::try_new(tag).unwrap()),
                 )
                 .await
                 .expect("first delete");
@@ -4952,7 +4977,7 @@ mod tests {
                     None,
                     None,
                     &namespace,
-                    &Reference::Tag(Tag::new(tag).unwrap()),
+                    &Reference::Tag(Tag::try_new(tag).unwrap()),
                 )
                 .await
                 .expect("second delete");
@@ -4971,7 +4996,7 @@ mod tests {
         #[tokio::test]
         async fn replicated_delete_redispatches_author_source_ts_verbatim() {
             let (registry, job_store, _dir) = build_registry();
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
             let tag = "latest";
 
             // Seed via a replicated push so the tag's created_at predates the delete.
@@ -4995,7 +5020,7 @@ mod tests {
                     None,
                     Some(delete_ts),
                     &namespace,
-                    &Reference::Tag(Tag::new(tag).unwrap()),
+                    &Reference::Tag(Tag::try_new(tag).unwrap()),
                 )
                 .await
                 .expect("replicated delete newer than the tag must proceed");
@@ -5015,7 +5040,7 @@ mod tests {
         #[tokio::test]
         async fn digest_delete_dispatches_when_only_cascade_tags_remain() {
             let (registry, job_store, _dir) = build_registry();
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
 
             let (content, media_type) = create_test_manifest(&registry, &namespace).await;
             let digest = Digest::sha256_of_bytes(&content);
@@ -5050,7 +5075,7 @@ mod tests {
         #[tokio::test]
         async fn digest_delete_suppressed_once_converged() {
             let (registry, job_store, _dir) = build_registry();
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
 
             let (content, media_type) = create_test_manifest(&registry, &namespace).await;
             let digest = Digest::sha256_of_bytes(&content);
@@ -5161,9 +5186,9 @@ mod tests {
 
         /// Dispatches a push of `SAMPLE_DIGEST` as `v1` in `NAMESPACE`.
         async fn dispatch_sample_push(registry: &Registry) {
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
             let digest: Digest = SAMPLE_DIGEST.parse().unwrap();
-            let tag = Tag::new("v1").unwrap();
+            let tag = Tag::try_new("v1").unwrap();
             registry
                 .dispatch_replication(
                     registry.resolver.resolve(&namespace),
@@ -5248,13 +5273,13 @@ mod tests {
             initialize_metrics();
             let (registry, job_store, _dir) = build_registry();
 
-            let namespace = Namespace::new(NAMESPACE).unwrap();
+            let namespace = Namespace::try_new(NAMESPACE).unwrap();
             let (body, media_type) =
                 with_subject(create_test_manifest(&registry, &namespace).await);
             let referrer = put_manifest_direct(
                 &registry,
                 &namespace,
-                &Reference::Tag(Tag::new("v1").unwrap()),
+                &Reference::Tag(Tag::try_new("v1").unwrap()),
                 Some(&media_type),
                 &body,
             )
@@ -5335,79 +5360,81 @@ mod tests {
     /// was superseded.
     #[tokio::test]
     async fn backdated_source_ts_loses_to_newer_local_tag() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = Namespace::new("test-repo/lww").unwrap();
-        let media_type = MediaType::oci_manifest();
-        let tag = || Reference::Tag(Tag::new("latest").unwrap());
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = test_case.registry();
+            let namespace = Namespace::try_new("test-repo/lww").unwrap();
+            let media_type = MediaType::oci_manifest();
+            let tag = || Reference::Tag(Tag::try_new("latest").unwrap());
 
-        // Distinct, reference-free manifests yield distinct digests with no blob
-        // uploads of their own.
-        let manifest_a =
+            // Distinct, reference-free manifests yield distinct digests with no blob
+            // uploads of their own.
+            let manifest_a =
         br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","annotations":{"seam":"A"}}"#.to_vec();
-        let manifest_b =
+            let manifest_b =
         br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","annotations":{"seam":"B"}}"#.to_vec();
 
-        // Seed the newer local tag at a known recent source_ts so created_at is
-        // stamped deterministically rather than from the wall clock.
-        let newer_ts = Utc::now() - Duration::seconds(10);
-        let seeded = registry
-            .handle_put_manifest(
-                None,
-                PutManifestRequest {
-                    namespace: namespace.clone(),
-                    reference: tag(),
-                    content_type: Some(media_type.clone()),
-                    tags: Vec::new(),
-                    source_ts: Some(newer_ts),
-                },
-                Cursor::new(manifest_b),
-            )
-            .await
-            .expect("seeding the newer local tag must succeed")
-            .into_response()
-            .unwrap();
-        let kept_digest = response_digest(&seeded);
+            // Seed the newer local tag at a known recent source_ts so created_at is
+            // stamped deterministically rather than from the wall clock.
+            let newer_ts = Utc::now() - Duration::seconds(10);
+            let seeded = registry
+                .handle_put_manifest(
+                    None,
+                    PutManifestRequest {
+                        namespace: namespace.clone(),
+                        reference: tag(),
+                        content_type: Some(media_type.clone()),
+                        tags: Vec::new(),
+                        source_ts: Some(newer_ts),
+                    },
+                    Cursor::new(manifest_b),
+                )
+                .await
+                .expect("seeding the newer local tag must succeed")
+                .into_response()
+                .unwrap();
+            let kept_digest = response_digest(&seeded);
 
-        let result = registry
-            .handle_put_manifest(
-                None,
-                PutManifestRequest {
-                    namespace: namespace.clone(),
-                    reference: tag(),
-                    content_type: Some(media_type.clone()),
-                    tags: Vec::new(),
-                    source_ts: Some(newer_ts - Duration::seconds(60)),
-                },
-                Cursor::new(manifest_a),
-            )
-            .await;
+            let result = registry
+                .handle_put_manifest(
+                    None,
+                    PutManifestRequest {
+                        namespace: namespace.clone(),
+                        reference: tag(),
+                        content_type: Some(media_type.clone()),
+                        tags: Vec::new(),
+                        source_ts: Some(newer_ts - Duration::seconds(60)),
+                    },
+                    Cursor::new(manifest_a),
+                )
+                .await;
 
-        assert!(
-            matches!(result, Err(Error::ReplicationSuperseded(_))),
-            "a backdated write must be reported as superseded, got {result:?}"
-        );
+            assert!(
+                matches!(result, Err(Error::ReplicationSuperseded(_))),
+                "a backdated write must be reported as superseded, got {result:?}"
+            );
 
-        // Kill criterion: the tag must still point at the manifest seeded above. If
-        // the source_ts were dropped, the backdated put would have overwritten it.
-        let head = registry
-            .handle_head_manifest(
-                None,
-                HeadManifestRequest {
-                    namespace: namespace.clone(),
-                    reference: tag(),
-                    accepted_types: vec![MediaRange::from(media_type)],
-                },
-            )
-            .await
-            .expect("tag must still resolve")
-            .into_response()
-            .unwrap();
-        assert_eq!(
-            response_digest(&head),
-            kept_digest,
-            "a backdated push must not overwrite the newer local tag"
-        );
+            // Kill criterion: the tag must still point at the manifest seeded above. If
+            // the source_ts were dropped, the backdated put would have overwritten it.
+            let head = registry
+                .handle_head_manifest(
+                    None,
+                    HeadManifestRequest {
+                        namespace: namespace.clone(),
+                        reference: tag(),
+                        accepted_types: vec![MediaRange::from(media_type)],
+                    },
+                )
+                .await
+                .expect("tag must still resolve")
+                .into_response()
+                .unwrap();
+            assert_eq!(
+                response_digest(&head),
+                kept_digest,
+                "a backdated push must not overwrite the newer local tag"
+            );
+        }
     }
 
     /// A manifest and a rebuild of it, differing only by an annotation.
@@ -5421,73 +5448,81 @@ mod tests {
     /// publish with the flag on.
     #[tokio::test]
     async fn an_immutable_tag_refuses_an_overwrite_but_not_its_first_push() {
-        let test_case = FSRegistryTestCase::with_immutable_tags();
-        let registry = test_case.registry();
-        let namespace = Namespace::new("test-repo/app").unwrap();
-        let tag = Tag::new("v1.0.0").unwrap();
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::with_immutable_tags()
+                .in_layout(*layout)
+                .await;
+            let registry = test_case.registry();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
+            let tag = Tag::try_new("v1.0.0").unwrap();
 
-        let push = async |body: &[u8]| {
-            push_tag(
-                registry,
-                &namespace,
-                tag.as_ref(),
-                &MediaType::oci_manifest(),
-                body,
-                None,
-            )
-            .await
-        };
+            let push = async |body: &[u8]| {
+                push_tag(
+                    registry,
+                    &namespace,
+                    tag.as_ref(),
+                    &MediaType::oci_manifest(),
+                    body,
+                    None,
+                )
+                .await
+            };
 
-        push(RELEASE)
-            .await
-            .expect("the first push of an immutable tag must succeed");
-        push(RELEASE)
-            .await
-            .expect("a re-push of what the tag already holds moves nothing");
+            push(RELEASE)
+                .await
+                .expect("the first push of an immutable tag must succeed");
+            push(RELEASE)
+                .await
+                .expect("a re-push of what the tag already holds moves nothing");
 
-        let result = push(REBUILD).await;
-        let Err(Error::Conflict(msg)) = result else {
-            panic!("moving an immutable tag must be refused, got: {result:?}");
-        };
-        assert!(
-            msg.contains("v1.0.0") && msg.contains("immutable"),
-            "the refusal must name the tag, got: {msg}"
-        );
+            let result = push(REBUILD).await;
+            let Err(Error::Conflict(msg)) = result else {
+                panic!("moving an immutable tag must be refused, got: {result:?}");
+            };
+            assert!(
+                msg.contains("v1.0.0") && msg.contains("immutable"),
+                "the refusal must name the tag, got: {msg}"
+            );
+        }
     }
 
     /// The `?tag=` path carries the same rule: a by-digest push may create the
     /// immutable tag, and may not point it somewhere else afterwards.
     #[tokio::test]
     async fn a_by_digest_push_may_create_an_immutable_tag_but_not_move_it() {
-        let test_case = FSRegistryTestCase::with_immutable_tags();
-        let registry = test_case.registry();
-        let namespace = Namespace::new("test-repo/app").unwrap();
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::with_immutable_tags()
+                .in_layout(*layout)
+                .await;
+            let registry = test_case.registry();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
-        let push = async |body: &'static [u8]| {
-            registry
-                .handle_put_manifest(
-                    None,
-                    PutManifestRequest {
-                        namespace: namespace.clone(),
-                        reference: Reference::Digest(Digest::sha256_of_bytes(body)),
-                        content_type: Some(MediaType::oci_manifest()),
-                        tags: vec![Tag::new("v1.0.0").unwrap()],
-                        source_ts: None,
-                    },
-                    Cursor::new(body.to_vec()),
-                )
+            let push = async |body: &'static [u8]| {
+                registry
+                    .handle_put_manifest(
+                        None,
+                        PutManifestRequest {
+                            namespace: namespace.clone(),
+                            reference: Reference::Digest(Digest::sha256_of_bytes(body)),
+                            content_type: Some(MediaType::oci_manifest()),
+                            tags: vec![Tag::try_new("v1.0.0").unwrap()],
+                            source_ts: None,
+                        },
+                        Cursor::new(body.to_vec()),
+                    )
+                    .await
+            };
+
+            push(RELEASE)
                 .await
-        };
+                .expect("a `?tag=` creating an immutable tag must succeed");
 
-        push(RELEASE)
-            .await
-            .expect("a `?tag=` creating an immutable tag must succeed");
-
-        let result = push(REBUILD).await;
-        assert!(
-            matches!(result, Err(Error::Conflict(_))),
-            "a `?tag=` moving an immutable tag must be refused, got: {result:?}"
-        );
+            let result = push(REBUILD).await;
+            assert!(
+                matches!(result, Err(Error::Conflict(_))),
+                "a `?tag=` moving an immutable tag must be refused, got: {result:?}"
+            );
+        }
     }
 
     /// Of first pushes racing on an immutable tag, the claim admits one. With
@@ -5496,37 +5531,41 @@ mod tests {
     /// while the claimed content still lands.
     #[tokio::test]
     async fn racing_first_pushes_of_an_immutable_tag_admit_only_the_claimant() {
-        let test_case = FSRegistryTestCase::with_immutable_tags();
-        let registry = test_case.registry();
-        let namespace = Namespace::new("test-repo/app").unwrap();
-        let tag = Tag::new("v1.0.0").unwrap();
-        let claimed = registry
-            .metadata_store
-            .claim_tag(&namespace, &tag, &Digest::sha256_of_bytes(RELEASE))
-            .await
-            .unwrap();
-        assert!(claimed);
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::with_immutable_tags()
+                .in_layout(*layout)
+                .await;
+            let registry = test_case.registry();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
+            let tag = Tag::try_new("v1.0.0").unwrap();
+            let claimed = registry
+                .metadata_store
+                .claim_tag(&namespace, &tag, &Digest::sha256_of_bytes(RELEASE))
+                .await
+                .unwrap();
+            assert!(claimed);
 
-        let push = async |body: &[u8]| {
-            push_tag(
-                registry,
-                &namespace,
-                tag.as_ref(),
-                &MediaType::oci_manifest(),
-                body,
-                None,
-            )
-            .await
-        };
+            let push = async |body: &[u8]| {
+                push_tag(
+                    registry,
+                    &namespace,
+                    tag.as_ref(),
+                    &MediaType::oci_manifest(),
+                    body,
+                    None,
+                )
+                .await
+            };
 
-        let result = push(REBUILD).await;
-        assert!(
-            matches!(result, Err(Error::Conflict(_))),
-            "a push losing the claim must be refused, got: {result:?}"
-        );
-        push(RELEASE)
-            .await
-            .expect("the claimant's own push must land");
+            let result = push(REBUILD).await;
+            assert!(
+                matches!(result, Err(Error::Conflict(_))),
+                "a push losing the claim must be refused, got: {result:?}"
+            );
+            push(RELEASE)
+                .await
+                .expect("the claimant's own push must land");
+        }
     }
 
     /// Deleting an immutable tag releases it, so it can be pushed anew with
@@ -5534,51 +5573,55 @@ mod tests {
     /// failed push left behind.
     #[tokio::test]
     async fn deleting_an_immutable_tag_releases_it() {
-        let test_case = FSRegistryTestCase::with_immutable_tags();
-        let registry = test_case.registry();
-        let namespace = Namespace::new("test-repo/app").unwrap();
-        let tag = Tag::new("v1.0.0").unwrap();
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::with_immutable_tags()
+                .in_layout(*layout)
+                .await;
+            let registry = test_case.registry();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
+            let tag = Tag::try_new("v1.0.0").unwrap();
 
-        let push = async |tag: &Tag, body: &[u8]| {
-            push_tag(
-                registry,
-                &namespace,
-                tag.as_ref(),
-                &MediaType::oci_manifest(),
-                body,
-                None,
-            )
-            .await
-        };
-        let delete = async |tag: &Tag| {
-            registry
-                .handle_delete_manifest(
+            let push = async |tag: &Tag, body: &[u8]| {
+                push_tag(
+                    registry,
+                    &namespace,
+                    tag.as_ref(),
+                    &MediaType::oci_manifest(),
+                    body,
                     None,
-                    DeleteManifestRequest {
-                        namespace: namespace.clone(),
-                        reference: Reference::Tag(tag.clone()),
-                        source_ts: None,
-                    },
                 )
                 .await
-                .expect("deleting the tag must succeed");
-        };
+            };
+            let delete = async |tag: &Tag| {
+                registry
+                    .handle_delete_manifest(
+                        None,
+                        DeleteManifestRequest {
+                            namespace: namespace.clone(),
+                            reference: Reference::Tag(tag.clone()),
+                            source_ts: None,
+                        },
+                    )
+                    .await
+                    .expect("deleting the tag must succeed");
+            };
 
-        push(&tag, RELEASE).await.unwrap();
-        delete(&tag).await;
-        push(&tag, REBUILD)
-            .await
-            .expect("a deleted immutable tag must take new content");
+            push(&tag, RELEASE).await.unwrap();
+            delete(&tag).await;
+            push(&tag, REBUILD)
+                .await
+                .expect("a deleted immutable tag must take new content");
 
-        let stale = Tag::new("v2.0.0").unwrap();
-        registry
-            .metadata_store
-            .claim_tag(&namespace, &stale, &Digest::sha256_of_bytes(RELEASE))
-            .await
-            .unwrap();
-        delete(&stale).await;
-        push(&stale, REBUILD)
-            .await
-            .expect("deleting must free a claim no entry backs");
+            let stale = Tag::try_new("v2.0.0").unwrap();
+            registry
+                .metadata_store
+                .claim_tag(&namespace, &stale, &Digest::sha256_of_bytes(RELEASE))
+                .await
+                .unwrap();
+            delete(&stale).await;
+            push(&stale, REBUILD)
+                .await
+                .expect("deleting must free a claim no entry backs");
+        }
     }
 }

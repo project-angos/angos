@@ -300,7 +300,7 @@ mod tests {
     const DOWNSTREAM: &str = "eu-region";
 
     fn namespace() -> Namespace {
-        Namespace::new(NAMESPACE).unwrap()
+        Namespace::try_new(NAMESPACE).unwrap()
     }
 
     /// A repository replicating to the mock at `uri`; `prefixed` maps content
@@ -317,13 +317,13 @@ mod tests {
             ..test_downstream(DOWNSTREAM.to_string(), downstream_client(uri))
         };
         if prefixed {
-            downstream.target_namespace = Some(Namespace::new("mirror").unwrap());
+            downstream.target_namespace = Some(Namespace::try_new("mirror").unwrap());
         }
         let repositories: HashMap<String, Repository> = HashMap::from([(
             REPO.to_string(),
             repository_with_replication(REPO, vec![downstream]),
         )]);
-        Arc::new(RepositoryResolver::new(Arc::new(repositories)).unwrap())
+        Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).unwrap())
     }
 
     fn checker(
@@ -343,7 +343,7 @@ mod tests {
         seed_links(
             &stack.metadata_store,
             namespace,
-            &[(LinkKind::Tag(Tag::new(tag).unwrap()), manifest.clone())],
+            &[(LinkKind::Tag(Tag::try_new(tag).unwrap()), manifest.clone())],
         )
         .await
         .unwrap();
@@ -485,7 +485,7 @@ mod tests {
     #[tokio::test]
     async fn enqueues_push_for_prefixed_downstream_at_mapped_path() {
         let stack = fs_test_stack();
-        let content = Namespace::new("nginx/app").unwrap();
+        let content = Namespace::try_new("nginx/app").unwrap();
         let manifest = seed_tag(&stack, &content, "v1").await;
         let server = MockServer::start().await;
         // The probe must hit `mirror/app`, not the local `nginx/app`.
@@ -509,7 +509,7 @@ mod tests {
     #[tokio::test]
     async fn prunes_prefixed_downstream_at_mapped_path() {
         let stack = fs_test_stack();
-        let content = Namespace::new("nginx/app").unwrap();
+        let content = Namespace::try_new("nginx/app").unwrap();
         // `v1` converges; `stray` is downstream-only and must be pruned.
         let manifest = seed_tag(&stack, &content, "v1").await;
         let server = MockServer::start().await;
@@ -761,7 +761,7 @@ mod tests {
         let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
             stack.metadata_store.object_store().clone(),
             FailTagResolution {
-                dir: namespace().tag_entry_dir(&Tag::new("broken").unwrap()),
+                dir: namespace().tag_entry_dir(&Tag::try_new("broken").unwrap()),
             },
         ));
         let metadata_store = metadata_store_over(hooked);

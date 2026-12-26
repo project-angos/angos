@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{Error as IoError, ErrorKind};
 
 use angos_s3_client::Error as S3Error;
 use thiserror::Error as ThisError;
@@ -9,13 +9,17 @@ pub enum Error {
     #[error("object not found")]
     NotFound,
 
+    /// Another append, or a finish, already took this offset of the upload.
+    #[error("upload offset already taken")]
+    UploadConflict,
+
     #[error("storage backend error: {0}")]
     Backend(String),
 }
 
-impl From<io::Error> for Error {
-    fn from(error: io::Error) -> Self {
-        if error.kind() == io::ErrorKind::NotFound {
+impl From<IoError> for Error {
+    fn from(error: IoError) -> Self {
+        if error.kind() == ErrorKind::NotFound {
             Error::NotFound
         } else {
             Error::Backend(error.to_string())

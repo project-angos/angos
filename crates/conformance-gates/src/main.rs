@@ -11,12 +11,24 @@
 //!   `GATE_ANGOS_DOCKER_IMAGE` `GATE_CONFIG`  as a container (CI)
 //!   `STATE_DIR`                   logs and snapshots for failure forensics
 //!   `REGISTRY_URL`                default `http://127.0.0.1:8000`
+//!   `GATE_LAYOUT=former|in-place` how the store under test keeps its blobs,
+//!                                 default `former`. In place, the running
+//!                                 server takes part, and its requests have to
+//!                                 be short for the gates to see it act
+//!
+//! The rollback gate starts its own servers, on stores of its own below
+//! `GATE_DATA_ROOT` or in `GATE_BUCKET`, and needs `GATE_ANGOS_BIN`, `STATE_DIR` and
+//!   `GATE_FORMER_BIN`             the 1.14.0 binary, as published
 
 mod angos;
 mod error;
 mod gates;
+mod in_place;
+mod pushed;
 mod registry;
+mod rollback;
 mod seed;
+mod site;
 mod store;
 
 use std::env;
@@ -28,7 +40,7 @@ use argh::FromArgs;
 
 use crate::angos::AngosRunner;
 use crate::error::GateResult;
-use crate::gates::{DEFAULT_POPULATE_IMAGES, GateContext};
+use crate::gates::{BlobLayout, DEFAULT_POPULATE_IMAGES, GateContext};
 use crate::registry::RegistryClient;
 use crate::store::GateStore;
 
@@ -46,6 +58,7 @@ enum Gate {
     Corruption(CorruptionGate),
     Chaos(ChaosGate),
     Populate(PopulateCmd),
+    Rollback(RollbackGate),
 }
 
 #[derive(FromArgs)]
@@ -74,6 +87,12 @@ struct PopulateCmd {
     images: usize,
 }
 
+#[derive(FromArgs)]
+/// Let 1.14.0 and this version take turns on one store, share it, and serve a
+/// switched one, then require that no image and no upload is lost.
+#[argh(subcommand, name = "rollback")]
+struct RollbackGate {}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli: Cli = argh::from_env();
@@ -87,18 +106,23 @@ async fn main() -> ExitCode {
 }
 
 async fn run(gate: Gate) -> GateResult<()> {
-    let ctx = GateContext {
+    match gate {
+        Gate::Healthy(_) => gates::healthy(&context()?).await,
+        Gate::Corruption(_) => gates::corruption(&context()?).await,
+        Gate::Chaos(_) => gates::chaos(&context()?).await,
+        Gate::Populate(cmd) => gates::populate(&context()?, cmd.images).await,
+        Gate::Rollback(_) => rollback::rollback(&state_dir()?).await,
+    }
+}
+
+fn context() -> GateResult<GateContext> {
+    Ok(GateContext {
         store: GateStore::from_env()?,
         registry: RegistryClient::from_env(),
         runner: AngosRunner::from_env()?,
         state_dir: state_dir()?,
-    };
-    match gate {
-        Gate::Healthy(_) => gates::healthy(&ctx).await,
-        Gate::Corruption(_) => gates::corruption(&ctx).await,
-        Gate::Chaos(_) => gates::chaos(&ctx).await,
-        Gate::Populate(cmd) => gates::populate(&ctx, cmd.images).await,
-    }
+        layout: BlobLayout::from_env()?,
+    })
 }
 
 /// `STATE_DIR` from the environment, or a per-process temp directory. It is

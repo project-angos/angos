@@ -18,7 +18,7 @@ impl Tag {
     /// # Errors
     ///
     /// Returns an error when `s` breaks the OCI tag grammar.
-    pub fn new(s: &str) -> Result<Self, Error> {
+    pub fn try_new(s: &str) -> Result<Self, Error> {
         if is_tag(s) {
             Ok(Self(s.to_owned()))
         } else {
@@ -65,7 +65,7 @@ mod tests {
     #[test]
     fn test_tag_grammar() {
         for tag in ["latest", "_v2.1-rc", "a".repeat(128).as_str()] {
-            assert!(Tag::new(tag).is_ok(), "'{tag}' must be accepted");
+            assert!(Tag::try_new(tag).is_ok(), "'{tag}' must be accepted");
         }
         // The grammar is ASCII only.
         for tag in [
@@ -78,7 +78,7 @@ mod tests {
             "Ａ",
             "a".repeat(129).as_str(),
         ] {
-            assert!(Tag::new(tag).is_err(), "'{tag}' must be rejected");
+            assert!(Tag::try_new(tag).is_err(), "'{tag}' must be rejected");
         }
     }
 
@@ -94,7 +94,7 @@ mod tests {
         let tag = sha512.referrers_fallback_tag();
         assert_eq!(tag.to_string(), format!("sha512-{}", &sha512.hash()[..64]));
         assert!(
-            Tag::new(tag.as_ref()).is_ok(),
+            Tag::try_new(tag.as_ref()).is_ok(),
             "the truncated schema must stay inside the tag grammar"
         );
     }
@@ -113,7 +113,7 @@ mod tests {
             format!("sha256-{}", &hash[..63]),
             format!("sha256-{}", hash.to_uppercase()),
         ] {
-            let tag = Tag::new(&tag).unwrap();
+            let tag = Tag::try_new(&tag).unwrap();
             assert!(!tag.is_referrers_fallback(), "'{tag}' is an ordinary tag");
         }
     }

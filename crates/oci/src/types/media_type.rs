@@ -27,7 +27,7 @@ impl MediaType {
     ///
     /// Returns an error when `s` is not an RFC 6838 `type/subtype` media type,
     /// each a restricted name.
-    pub fn new(s: &str) -> Result<Self, Error> {
+    pub fn try_new(s: &str) -> Result<Self, Error> {
         if s.split_once('/')
             .is_some_and(|(kind, subtype)| is_restricted_name(kind) && is_restricted_name(subtype))
         {
@@ -46,8 +46,8 @@ impl MediaType {
     /// Returns an error when what precedes the parameters is not a media type.
     pub fn from_content_type(value: &str) -> Result<Self, Error> {
         match value.split_once(';') {
-            Some((essence, _)) => Self::new(essence.trim_end()),
-            None => Self::new(value),
+            Some((essence, _)) => Self::try_new(essence.trim_end()),
+            None => Self::try_new(value),
         }
     }
 
@@ -95,7 +95,10 @@ mod tests {
             "text/plain",
             "application/octet-stream",
         ] {
-            assert!(MediaType::new(input).is_ok(), "'{input}' must be accepted");
+            assert!(
+                MediaType::try_new(input).is_ok(),
+                "'{input}' must be accepted"
+            );
         }
     }
 
@@ -110,7 +113,7 @@ mod tests {
                 MediaType::from_content_type(input).unwrap(),
                 "application/json"
             );
-            assert!(MediaType::new(input).is_err(), "'{input}' is not bare");
+            assert!(MediaType::try_new(input).is_err(), "'{input}' is not bare");
             assert!(MediaType::try_from(input.to_string()).is_err());
         }
     }
@@ -125,7 +128,10 @@ mod tests {
             "appl ication/json",
             "application/vnd oci",
         ] {
-            assert!(MediaType::new(input).is_err(), "'{input}' must be rejected");
+            assert!(
+                MediaType::try_new(input).is_err(),
+                "'{input}' must be rejected"
+            );
         }
     }
 }

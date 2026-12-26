@@ -36,7 +36,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         blob_store,
         metadata_store,
         repositories,
-    } = bootstrap::maintenance_context(config).await?;
+    } = bootstrap::maintenance_context(config, options.dry_run).await?;
 
     let checker = ReplicationChecker::new(metadata_store.clone(), repositories.clone());
 

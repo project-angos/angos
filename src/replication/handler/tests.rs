@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +21,8 @@ use crate::metrics_provider;
 use crate::registry::Repository;
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::test_utils::{
-    FsTestStack, downstream_client, fs_test_stack, repository_with_replication, seed_manifest,
-    single_repo_resolver, test_downstream,
+    EVERY_LAYOUT, FsTestStack, downstream_client, fs_test_stack, fs_test_stack_in,
+    repository_with_replication, seed_manifest, single_repo_resolver, test_downstream,
 };
 use crate::replication::handler::{
     ReplicationJob, ReplicationJobHandler, ReplicationTarget, build_envelope,
@@ -40,8 +41,8 @@ const DOWNSTREAM: &str = "eu-region";
 fn sample_target() -> ReplicationTarget {
     ReplicationTarget {
         downstream: DOWNSTREAM.to_string(),
-        namespace: Namespace::new(NAMESPACE).unwrap(),
-        tag: Some(Tag::new("v1").unwrap()),
+        namespace: Namespace::try_new(NAMESPACE).unwrap(),
+        tag: Some(Tag::try_new("v1").unwrap()),
         digest: Some(
             "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
                 .parse()
@@ -262,56 +263,68 @@ async fn execute_maps_downstream_403_to_terminal() {
 /// `nginx` and prepends `mirror`, so manifest and blobs land at `mirror/app`.
 #[tokio::test]
 async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
-    metrics_provider::initialize_metrics();
-    let mock_server = MockServer::start().await;
+    for layout in EVERY_LAYOUT {
+        metrics_provider::initialize_metrics();
+        let mock_server = MockServer::start().await;
 
-    let FsTestStack {
-        dir: _dir,
-        metadata_store,
-        blob_store,
-    } = fs_test_stack();
+        let FsTestStack {
+            dir: _dir,
+            metadata_store,
+            blob_store,
+        } = fs_test_stack_in(*layout).await;
 
-    let local_namespace = Namespace::new("nginx/app").unwrap();
-    let mapped = "mirror/app";
-    let (manifest_digest, config_digest, layer_digest) =
-        seed_manifest(&blob_store, &metadata_store, &local_namespace).await;
+        let local_namespace = Namespace::try_new("nginx/app").unwrap();
+        let mapped = "mirror/app";
+        let (manifest_digest, config_digest, layer_digest) =
+            seed_manifest(&blob_store, &metadata_store, &local_namespace).await;
+        // Only 1.14 needs this copy of the manifest: its record holds the body.
+        blob_store.delete_blob(&manifest_digest).await.unwrap();
 
-    // Downstream is missing both blobs (404 on HEAD) -> upload sequence runs.
-    mount_blob_upload_accepted(&mock_server, mapped, &[&config_digest, &layer_digest]).await;
-    Mock::given(method("PUT"))
-        .and(path(format!("/v2/{mapped}/manifests/v1")))
-        .respond_with(
-            ResponseTemplate::new(201)
-                .insert_header(DOCKER_CONTENT_DIGEST, manifest_digest.to_string().as_str()),
-        )
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+        // Downstream is missing both blobs (404 on HEAD) -> upload sequence runs.
+        mount_blob_upload_accepted(&mock_server, mapped, &[&config_digest, &layer_digest]).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/v2/{mapped}/manifests/v1")))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .insert_header(DOCKER_CONTENT_DIGEST, manifest_digest.to_string().as_str()),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
 
-    // REPO stays `nginx` so the resolver routes `nginx/app` to this repo; the
-    // downstream carries the strip+prepend mapping.
-    let downstream = ReplicationDownstream {
-        target_namespace: Some(Namespace::new("mirror").unwrap()),
-        ..test_downstream(
-            DOWNSTREAM.to_string(),
-            downstream_client(&mock_server.uri()),
-        )
-    };
-    let resolver = single_repo_resolver(REPO, repository_with_replication(REPO, vec![downstream]));
+        // REPO stays `nginx` so the resolver routes `nginx/app` to this repo; the
+        // downstream carries the strip+prepend mapping.
+        let downstream = ReplicationDownstream {
+            target_namespace: Some(Namespace::try_new("mirror").unwrap()),
+            ..test_downstream(
+                DOWNSTREAM.to_string(),
+                downstream_client(&mock_server.uri()),
+            )
+        };
+        let resolver =
+            single_repo_resolver(REPO, repository_with_replication(REPO, vec![downstream]));
 
-    let handler =
-        ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
+        let handler =
+            ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
 
-    let payload = ReplicationJob::Push {
-        target: ReplicationTarget {
-            namespace: local_namespace,
-            ..sample_target()
-        },
-    };
-    let envelope = build_envelope(&payload).unwrap();
-    handler.execute(&envelope).await.unwrap();
+        let payload = ReplicationJob::Push {
+            target: ReplicationTarget {
+                namespace: local_namespace,
+                ..sample_target()
+            },
+        };
+        let envelope = build_envelope(&payload).unwrap();
+        handler.execute(&envelope).await.unwrap();
 
-    drop(mock_server);
+        let sent = mock_server.received_requests().await.unwrap();
+        let uploaded = sent
+            .iter()
+            .filter(|request| request.url.path().ends_with("/uploads/s1"));
+        let uploaded: BTreeSet<Digest> = uploaded
+            .map(|request| Digest::sha256_of_bytes(&request.body))
+            .collect();
+        assert_eq!(uploaded, BTreeSet::from([config_digest, layer_digest]));
+    }
 }
 
 /// The manifest PUT must carry an `X-Angos-Source-Timestamp` derived from
@@ -331,14 +344,14 @@ async fn execute_push_stamps_resolved_source_timestamp() {
     let (manifest_digest, config_digest, layer_digest) = seed_manifest(
         &blob_store,
         &metadata_store,
-        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::try_new(NAMESPACE).unwrap(),
     )
     .await;
 
     let expected_ts = metadata_store
         .read_link(
-            &Namespace::new(NAMESPACE).unwrap(),
-            &LinkKind::Tag(Tag::new("v1").unwrap()),
+            &Namespace::try_new(NAMESPACE).unwrap(),
+            &LinkKind::Tag(Tag::try_new("v1").unwrap()),
         )
         .await
         .unwrap()
@@ -531,7 +544,7 @@ async fn handler_with_downstream(
     let (_manifest_digest, config_digest, layer_digest) = seed_manifest(
         &blob_store,
         &metadata_store,
-        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::try_new(NAMESPACE).unwrap(),
     )
     .await;
 

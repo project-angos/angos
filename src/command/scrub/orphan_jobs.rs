@@ -66,7 +66,7 @@ fn classify(
                 )
             }))
         }
-        Queue::Index => Ok(None),
+        Queue::Index | Queue::Gc => Ok(None),
         // Such a job could still complete on drain if the blob is already
         // local, but granting a reference to a namespace removed from
         // pull-through config serves nothing.
@@ -113,7 +113,7 @@ impl OrphanJobChecker {
     }
 
     /// Reads the raw payload for one storage key, `Ok(None)` for a key that
-    /// vanished mid-scan; decoding is left to [`classify`].
+    /// vanished mid-scan or holds no job; decoding is left to [`classify`].
     async fn read_payload(
         &self,
         state: JobState,
@@ -132,6 +132,11 @@ impl OrphanJobChecker {
             Ok(envelope) => Ok(Some(envelope.payload)),
             Err(JobStoreError::NotFound) => {
                 warn!("{queue} job '{storage_key}' vanished mid-scan; skipping");
+                Ok(None)
+            }
+            // The walk deletes it, or only says so in a dry run.
+            Err(JobStoreError::Corrupt(e)) => {
+                warn!("{queue} job '{storage_key}' is no job record; skipping: {e}");
                 Ok(None)
             }
             Err(e) => Err(Error::JobQueue(format!(
@@ -240,6 +245,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
 
+    use bytes::Bytes;
     use serde_json::json;
 
     use angos_oci::{Namespace, Tag};
@@ -249,7 +255,7 @@ mod tests {
     use crate::command::maintenance::action::{Action, JobAction};
     use crate::command::maintenance::executor::Executor;
     use crate::command::scrub::orphan_jobs::{OrphanJobChecker, classify};
-    use crate::jobs::store::{ClaimMode, FailOutcome, JobEnvelope, JobStore};
+    use crate::jobs::store::{ClaimMode, FailOutcome, JobEnvelope, JobStore, job_pending_path};
     use crate::jobs::{JobState, Queue};
     use crate::policy::RetentionPolicy;
     use crate::registry::Repository;
@@ -287,7 +293,7 @@ mod tests {
         upstreams: Vec<RegistryClient>,
         replication: Vec<ReplicationDownstream>,
     ) -> Repository {
-        let name = Namespace::new(name).unwrap();
+        let name = Namespace::try_new(name).unwrap();
         let upstreams: Vec<Upstream> = upstreams
             .into_iter()
             .map(|client| Upstream {
@@ -333,7 +339,7 @@ mod tests {
             LOCAL_REPO.to_string(),
             repository(LOCAL_REPO, Vec::new(), Vec::new()),
         );
-        Arc::new(RepositoryResolver::new(Arc::new(repositories)).unwrap())
+        Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).unwrap())
     }
 
     fn checker(job_store: Arc<JobStore>, queue: Queue) -> OrphanJobChecker {
@@ -344,8 +350,8 @@ mod tests {
         ReplicationJob::Push {
             target: ReplicationTarget {
                 downstream: downstream.to_string(),
-                namespace: Namespace::new(namespace).unwrap(),
-                tag: Some(Tag::new("v1").unwrap()),
+                namespace: Namespace::try_new(namespace).unwrap(),
+                tag: Some(Tag::try_new("v1").unwrap()),
                 digest: None,
                 source_ts: None,
             },
@@ -354,10 +360,10 @@ mod tests {
 
     fn cache_envelope(namespace: &str) -> JobEnvelope {
         let payload = CacheFetchBlobPayload {
-            namespace: Namespace::new(namespace).unwrap(),
+            namespace: Namespace::try_new(namespace).unwrap(),
             digest: DIGEST.parse().unwrap(),
         };
-        JobEnvelope::new(
+        JobEnvelope::try_new(
             Queue::Cache,
             CACHE_FETCH_BLOB_KIND,
             &format!("{}.{namespace}:{DIGEST}", Queue::Cache),
@@ -510,7 +516,7 @@ mod tests {
         } = fs_test_stack();
         let job_store = orphan_job_store(&metadata_store);
 
-        let envelope = JobEnvelope::new(
+        let envelope = JobEnvelope::try_new(
             Queue::Replication,
             REPLICATION_PUSH_MANIFEST_KIND,
             "replication.push.bogus",
@@ -518,6 +524,15 @@ mod tests {
         )
         .unwrap();
         job_store.enqueue(envelope).await.unwrap();
+        // The walk of a dry run leaves this one here.
+        metadata_store
+            .object_store()
+            .put(
+                &job_pending_path("replication", "0000000000000000-junk"),
+                Bytes::from_static(b"no record"),
+            )
+            .await
+            .unwrap();
 
         let actions = captured(job_store.clone(), Queue::Replication).await;
         assert!(
@@ -529,8 +544,8 @@ mod tests {
                 .count_pending(Queue::Replication, 0)
                 .await
                 .unwrap(),
-            1,
-            "the undecodable job must stay in the queue"
+            2,
+            "the undecodable jobs must stay in the queue"
         );
     }
 

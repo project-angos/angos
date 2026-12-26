@@ -4,10 +4,12 @@
 //! `Digest` and `Namespace` belong to `angos-oci` and cannot take inherent
 //! impls here, so their keys arrive as extension traits.
 
+use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use uuid::Uuid;
+use serde::{Deserialize, Serialize};
+use uuid::{NoContext, Timestamp, Uuid};
 
 use angos_oci::{Algorithm, Digest, Namespace, Tag, UploadSessionId};
 
@@ -170,7 +172,7 @@ pub fn atime_entry_name(at: DateTime<Utc>, client: &str) -> String {
 pub const ATIME_COMPACTED: &str = "compacted";
 
 /// The store roots. They live together because the maintenance walk matches
-/// all six in one dispatch.
+/// them all in one dispatch.
 pub const BLOBS_ROOT: &str = "v2/blobs";
 pub const REPOS_ROOT: &str = "v2/repositories";
 pub const REF_ROOT: &str = "v2/ref";
@@ -179,6 +181,380 @@ pub const CAT_ROOT: &str = "v2/cat";
 pub const GC_ROOT: &str = "v2/gc";
 /// Layer listings and inflater checkpoints, by layer digest, in the metadata store.
 pub const LAYERS_ROOT: &str = "v2/layers";
+/// Blob bytes written once, in place, by the id they were uploaded under.
+pub const DATA_ROOT: &str = "v2/data";
+/// Upload sessions writing under [`DATA_ROOT`], with their backend's scratch.
+pub const UP_ROOT: &str = "v2/up";
+/// Which namespace holds which blob, and the collector's state of each grant.
+pub const OWN_ROOT: &str = "v2/own";
+/// Which manifests of a namespace use a blob.
+pub const USE_ROOT: &str = "v2/use";
+/// The key whose presence says that the store uses the four roots above.
+pub const LAYOUT_KEY: &str = "v2/layout";
+/// Root prefix quarantined keys are moved under, preserving their original
+/// path below it. The walk knows the prefix, so quarantined objects are never
+/// re-processed; emptying it is the operator's job.
+pub const LOST_AND_FOUND_PREFIX: &str = "_lost_and_found";
+
+/// A fresh `UUIDv7` as 32 lowercase hex digits: what makes a key name nobody
+/// else can take, so that deleting the key deletes exactly what its writer
+/// meant. Its time is the key's age.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct UniqueId(Uuid);
+
+impl UniqueId {
+    /// Sorts after every id this process drew before.
+    pub fn generate() -> Self {
+        Self(Uuid::now_v7())
+    }
+
+    /// One whose age counts from `now`, in no order among those of the same
+    /// millisecond.
+    pub fn at(now: DateTime<Utc>) -> Self {
+        let seconds = u64::try_from(now.timestamp()).unwrap_or_default();
+        let since = Timestamp::from_unix(NoContext, seconds, now.timestamp_subsec_nanos());
+        Self(Uuid::new_v7(since))
+    }
+
+    pub fn created_at(self) -> DateTime<Utc> {
+        // The top 48 bits are the unix time in milliseconds.
+        i64::try_from(self.0.as_u128() >> 80)
+            .ok()
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
+}
+
+impl Display for UniqueId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.0.as_simple(), f)
+    }
+}
+
+impl FromStr for UniqueId {
+    /// Nothing to report, as for [`TagEntry`].
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let id = Uuid::try_parse(name).map(Self).map_err(|_| ())?;
+        // Only the spelling a writer uses, or two names would be one id.
+        if id.0.get_version_num() == 7 && id.to_string() == name {
+            Ok(id)
+        } else {
+            Err(())
+        }
+    }
+}
+
+impl TryFrom<String> for UniqueId {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        name.parse().map_err(|()| format!("no unique id: {name}"))
+    }
+}
+
+impl From<UniqueId> for String {
+    fn from(id: UniqueId) -> Self {
+        id.to_string()
+    }
+}
+
+/// Names the bytes one upload wrote, and its session.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct BlobId(UniqueId);
+
+impl BlobId {
+    /// When the upload began.
+    pub fn created_at(self) -> DateTime<Utc> {
+        self.0.created_at()
+    }
+
+    /// Sharded by the id's last two digits, which are random where its first
+    /// ones are the time.
+    pub fn data_path(self) -> String {
+        let id = self.0.to_string();
+        format!("{DATA_ROOT}/{}/{id}", &id[id.len() - 2..])
+    }
+
+    /// Everything of the upload but the bytes.
+    pub fn upload_dir(self) -> String {
+        format!("{UP_ROOT}/{}", self.0)
+    }
+
+    /// The session of the upload that writes them.
+    pub fn session_path(self) -> String {
+        format!("{}/session", self.upload_dir())
+    }
+
+    /// The storage backend's own part of [`Self::upload_dir`].
+    pub fn scratch_dir(self) -> String {
+        format!("{}/scratch", self.upload_dir())
+    }
+}
+
+/// The id under which a client knows the upload.
+impl From<BlobId> for UploadSessionId {
+    fn from(id: BlobId) -> Self {
+        Self::from(id.0.0)
+    }
+}
+
+impl TryFrom<&UploadSessionId> for BlobId {
+    /// The session is one of 1.14's, whose ids have no time in them.
+    type Error = ();
+
+    fn try_from(session: &UploadSessionId) -> Result<Self, Self::Error> {
+        let id = Uuid::try_parse(session.as_ref()).map_err(|_| ())?;
+        match id.get_version_num() {
+            7 => Ok(Self(UniqueId(id))),
+            _ => Err(()),
+        }
+    }
+}
+
+impl From<UniqueId> for BlobId {
+    fn from(id: UniqueId) -> Self {
+        Self(id)
+    }
+}
+
+/// The id a key below [`DATA_ROOT`] names, `<last two digits>/<id>`.
+pub fn parse_data_key(key: &str) -> Option<BlobId> {
+    let (shard, name) = key.split_once('/')?;
+    let id: UniqueId = name.parse().ok()?;
+    (shard.len() == 2 && name.ends_with(shard)).then_some(BlobId(id))
+}
+
+/// Where a blob's bytes are.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Placement {
+    /// [`DigestExt::blob_path`], where every version before 1.15 copied them.
+    Digest,
+    /// Where the upload of that id wrote them.
+    Id(BlobId),
+}
+
+impl Placement {
+    pub fn path(self, digest: &Digest) -> String {
+        match self {
+            Placement::Digest => digest.blob_path(),
+            Placement::Id(id) => id.data_path(),
+        }
+    }
+}
+
+impl Display for Placement {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Placement::Digest => f.write_str("digest"),
+            Placement::Id(id) => Display::fmt(&id.0, f),
+        }
+    }
+}
+
+impl FromStr for Placement {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "digest" => Ok(Placement::Digest),
+            id => id.parse().map(|id| Placement::Id(BlobId(id))),
+        }
+    }
+}
+
+impl TryFrom<String> for Placement {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        name.parse().map_err(|()| format!("no placement: {name}"))
+    }
+}
+
+impl From<Placement> for String {
+    fn from(placement: Placement) -> Self {
+        placement.to_string()
+    }
+}
+
+/// Names one grant.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum GrantId {
+    /// The one a version before 1.15 wrote, [`DigestExt::blob_ref_own_path`].
+    /// Only the collector's markers carry this name.
+    Legacy,
+    Unique(UniqueId),
+}
+
+impl Display for GrantId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            GrantId::Legacy => f.write_str("legacy"),
+            GrantId::Unique(id) => Display::fmt(id, f),
+        }
+    }
+}
+
+impl FromStr for GrantId {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "legacy" => Ok(GrantId::Legacy),
+            id => id.parse().map(GrantId::Unique),
+        }
+    }
+}
+
+impl TryFrom<String> for GrantId {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        name.parse().map_err(|()| format!("no grant id: {name}"))
+    }
+}
+
+impl From<GrantId> for String {
+    fn from(id: GrantId) -> Self {
+        id.to_string()
+    }
+}
+
+/// One key of [`DigestExt::own_namespace_dir`]; the name is the whole record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnEntry {
+    /// The namespace holds the blob, whose bytes are at `placement`.
+    Grant {
+        id: UniqueId,
+        placement: Placement,
+        size: u64,
+    },
+    /// A grant being made on bytes another one holds. It keeps the bytes from
+    /// the collector and gives no access.
+    Pending {
+        id: UniqueId,
+        placement: Placement,
+        size: u64,
+    },
+    /// The grant has no use left, which `nonce` dates. A key of its own each
+    /// time, so that whoever takes one back takes back only what it saw.
+    Condemned { id: GrantId, nonce: UniqueId },
+    /// The grant is being deleted: no manifest may rely on it any more.
+    Closing(GrantId),
+}
+
+impl Display for OwnEntry {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            OwnEntry::Grant {
+                id,
+                placement,
+                size,
+            } => write!(f, "{id}.grant.{placement}.{size}"),
+            OwnEntry::Pending {
+                id,
+                placement,
+                size,
+            } => write!(f, "{id}.pending.{placement}.{size}"),
+            OwnEntry::Condemned { id, nonce } => write!(f, "{id}.condemned.{nonce}"),
+            OwnEntry::Closing(id) => write!(f, "{id}.closing"),
+        }
+    }
+}
+
+impl FromStr for OwnEntry {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let (id, kind) = name.split_once('.').ok_or(())?;
+        let entry = match kind.split_once('.') {
+            None if kind == "closing" => OwnEntry::Closing(id.parse()?),
+            Some(("condemned", nonce)) => OwnEntry::Condemned {
+                id: id.parse()?,
+                nonce: nonce.parse()?,
+            },
+            Some((kind @ ("grant" | "pending"), held)) => {
+                let (placement, size) = held.split_once('.').ok_or(())?;
+                let id: UniqueId = id.parse()?;
+                let placement: Placement = placement.parse()?;
+                let size: u64 = size.parse().map_err(|_| ())?;
+                if kind == "grant" {
+                    OwnEntry::Grant {
+                        id,
+                        placement,
+                        size,
+                    }
+                } else {
+                    OwnEntry::Pending {
+                        id,
+                        placement,
+                        size,
+                    }
+                }
+            }
+            _ => return Err(()),
+        };
+        // `+7` and `07` parse as 7: a name that does not spell back out would
+        // be deleted under another one.
+        (entry.to_string() == name).then_some(entry).ok_or(())
+    }
+}
+
+/// One key of [`DigestExt::reclaim_dir`]: the blob's bytes at `placement` may
+/// be about to go, so nothing new may refer to them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReclaimEntry {
+    pub nonce: UniqueId,
+    pub placement: Placement,
+}
+
+impl Display for ReclaimEntry {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.reclaim.{}", self.nonce, self.placement)
+    }
+}
+
+impl FromStr for ReclaimEntry {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let (nonce, placement) = name.split_once(".reclaim.").ok_or(())?;
+        Ok(Self {
+            nonce: nonce.parse()?,
+            placement: placement.parse()?,
+        })
+    }
+}
+
+/// One key of [`DigestExt::use_namespace_dir`]: `manifest` uses the blob, as
+/// the push that drew `nonce` says.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UseEntry {
+    pub manifest: Digest,
+    pub nonce: UniqueId,
+}
+
+impl Display for UseEntry {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", ref_digest_name(&self.manifest), self.nonce)
+    }
+}
+
+impl FromStr for UseEntry {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let (manifest, nonce) = name.rsplit_once('.').ok_or(())?;
+        Ok(Self {
+            manifest: parse_ref_digest(manifest).ok_or(())?,
+            nonce: nonce.parse()?,
+        })
+    }
+}
 
 /// Every current-shape storage key addressed by a blob's digest.
 pub trait DigestExt {
@@ -227,6 +603,19 @@ pub trait DigestExt {
     /// Decode one key of [`DigestExt::blob_ref_namespace_dir`], relative to
     /// that directory.
     fn parse_blob_ref_entry(&self, entry: &str) -> Option<LinkKind>;
+
+    /// Directory holding every namespace's [`OwnEntry`] keys for the blob.
+    fn own_dir(&self) -> String;
+
+    /// One namespace's, `!`-terminated like the reference keys.
+    fn own_namespace_dir(&self, namespace: &Namespace) -> String;
+
+    /// Directory holding the blob's [`ReclaimEntry`] keys, where a namespace's
+    /// grants would be if one could be empty: it lists before all of them.
+    fn reclaim_dir(&self) -> String;
+
+    /// Directory holding the [`UseEntry`] keys of a namespace's manifests.
+    fn use_namespace_dir(&self, namespace: &Namespace) -> String;
 }
 
 impl DigestExt for Digest {
@@ -288,7 +677,7 @@ impl DigestExt for Digest {
             return Some(LinkKind::Digest(self.clone()));
         }
         if let Some(tag) = entry.strip_prefix("tag.") {
-            return Some(LinkKind::Tag(Tag::new(tag).ok()?));
+            return Some(LinkKind::Tag(Tag::try_new(tag).ok()?));
         }
         if let Some(subject) = entry.strip_prefix("sub.") {
             return Some(LinkKind::Referrer {
@@ -301,6 +690,29 @@ impl DigestExt for Digest {
         // `tag` or `sub`.
         Some(LinkKind::ReferencedBy(parse_ref_digest(entry)?))
     }
+
+    fn own_dir(&self) -> String {
+        sharded(OWN_ROOT, self)
+    }
+
+    fn own_namespace_dir(&self, namespace: &Namespace) -> String {
+        format!("{}/{namespace}!", self.own_dir())
+    }
+
+    fn reclaim_dir(&self) -> String {
+        format!("{}/!", self.own_dir())
+    }
+
+    fn use_namespace_dir(&self, namespace: &Namespace) -> String {
+        format!("{}/{namespace}!", sharded(USE_ROOT, self))
+    }
+}
+
+/// A key below [`DigestExt::own_dir`] or its counterpart for uses,
+/// `<ns>!/<entry>`.
+pub fn parse_holder_key<T: FromStr>(key: &str) -> Option<(Namespace, T)> {
+    let (namespace, entry) = key.split_once("!/")?;
+    Some((Namespace::try_new(namespace).ok()?, entry.parse().ok()?))
 }
 
 /// A digest from its separate `<algo>` and `<hash>` key segments.
@@ -366,6 +778,9 @@ pub fn parse_gc_run_name(name: &str) -> Option<(Digest, Digest)> {
     let (start, end) = range.split_once('_').unwrap_or((range, range));
     Some((parse_ref_digest(start)?, parse_ref_digest(end)?))
 }
+
+/// What follows the namespace's `!` on [`NamespaceExt::uses_known_path`].
+pub const USES_KNOWN: &str = "uses";
 
 /// The file name of an immutable tag's claim in its entry directory.
 pub const TAG_CLAIM: &str = "claim";
@@ -435,6 +850,10 @@ pub trait NamespaceExt {
     fn revision_record_path(&self, digest: &Digest) -> String;
 
     fn revision_records_root(&self) -> String;
+
+    /// The key saying that every manifest of the namespace has its reference
+    /// or use keys, which a version before 1.15 did not see to.
+    fn uses_known_path(&self) -> String;
 
     /// Root of every referrer record in the namespace, which one walk lists
     /// where reading per subject would list once each.
@@ -539,6 +958,10 @@ impl NamespaceExt for Namespace {
         format!("{NS_ROOT}/{self}!rev")
     }
 
+    fn uses_known_path(&self) -> String {
+        format!("{NS_ROOT}/{self}!{USES_KNOWN}")
+    }
+
     fn referrer_records_root(&self) -> String {
         format!("{NS_ROOT}/{self}!sub")
     }
@@ -602,8 +1025,8 @@ mod tests {
     /// no stamp while sorting after every real one.
     #[test]
     fn an_entry_name_encodes_its_stamp_and_a_foreign_ordinal_reads_as_none() {
-        let namespace = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let namespace = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let at = DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
 
@@ -641,8 +1064,8 @@ mod tests {
 
     #[test]
     fn entry_names_round_trip_through_the_parser() {
-        let namespace = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let namespace = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let at = DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
 
@@ -668,6 +1091,22 @@ mod tests {
                 Ok(expected),
                 "entry {name:?} must round-trip"
             );
+        }
+    }
+
+    #[test]
+    fn a_unique_id_tells_when_it_was_drawn() {
+        // The example of RFC 9562, appendix A.6.
+        let id: UniqueId = "017f22e279b07cc398c4dc0c0c07398f".parse().unwrap();
+        let drawn = DateTime::from_timestamp_millis(1_645_557_742_000).unwrap();
+        assert_eq!(id.created_at(), drawn);
+
+        for foreign in [
+            "919108f752d143209bacf847db4148a8",
+            "017F22E279B07CC398C4DC0C0C07398F",
+            "017f22e2-79b0-7cc3-98c4-dc0c0c07398f",
+        ] {
+            assert!(foreign.parse::<UniqueId>().is_err(), "{foreign}");
         }
     }
 
@@ -698,8 +1137,8 @@ mod tests {
 
     #[test]
     fn test_upload_paths() {
-        let ns = Namespace::new("ns").unwrap();
-        let id = UploadSessionId::new("067e6162-3b6f-4ae2-a171-2470b63dff00").unwrap();
+        let ns = Namespace::try_new("ns").unwrap();
+        let id = UploadSessionId::try_new("067e6162-3b6f-4ae2-a171-2470b63dff00").unwrap();
         assert_eq!(
             ns.upload_container_path(&id),
             format!("v2/repositories/ns/_uploads/{id}")
@@ -736,8 +1175,8 @@ mod tests {
     fn the_separator_sorts_below_both_grammars() {
         for byte in 0u8..=127 {
             let c = byte as char;
-            let admitted =
-                Namespace::new(&format!("a{c}a")).is_ok() || Tag::new(&format!("a{c}a")).is_ok();
+            let admitted = Namespace::try_new(&format!("a{c}a")).is_ok()
+                || Tag::try_new(&format!("a{c}a")).is_ok();
             if admitted {
                 assert!(
                     b'!' < byte,
@@ -749,8 +1188,8 @@ mod tests {
 
     #[test]
     fn tag_hist_paths_mirror_tag_entry_paths() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let entry_key = ns.tag_entry_path(
             &tag,
@@ -765,8 +1204,8 @@ mod tests {
 
     #[test]
     fn tag_entries_sort_newest_first() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let older = DateTime::from_timestamp_millis(1_000_000).unwrap();
         let newer = DateTime::from_timestamp_millis(2_000_000).unwrap();
@@ -781,8 +1220,8 @@ mod tests {
 
     #[test]
     fn atime_entry_dirs_sit_under_the_namespace_tree() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         assert_eq!(ns.tag_atime_entry_dir(&tag), "v2/ns/org/app!atime/tag/v1!");
         assert_eq!(
@@ -797,13 +1236,13 @@ mod tests {
 
     #[test]
     fn blob_ref_paths_round_trip() {
-        let ns = Namespace::new("org/app").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let other = Digest::sha256(HASH_B).unwrap();
         let links = [
             LinkKind::Blob(digest.clone()),
             LinkKind::Digest(digest.clone()),
-            LinkKind::Tag(Tag::new("v1.2-rc.1_x").unwrap()),
+            LinkKind::Tag(Tag::try_new("v1.2-rc.1_x").unwrap()),
             LinkKind::Referrer {
                 subject: other.clone(),
                 referrer: digest.clone(),
@@ -824,7 +1263,7 @@ mod tests {
 
     #[test]
     fn blob_ref_own_and_namespace_dirs_agree_with_the_full_paths() {
-        let ns = Namespace::new("org/app").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         assert_eq!(
             digest.blob_ref_own_path(&ns),
@@ -841,8 +1280,8 @@ mod tests {
     #[test]
     fn a_namespace_that_prefixes_another_keeps_its_own_keys() {
         let digest = Digest::sha256(HASH_A).unwrap();
-        let parent = Namespace::new("org").unwrap();
-        let child = Namespace::new("org/app").unwrap();
+        let parent = Namespace::try_new("org").unwrap();
+        let child = Namespace::try_new("org/app").unwrap();
         let dir = format!("{}/", digest.blob_ref_dir());
 
         for (namespace, expected) in [(&parent, "org"), (&child, "org/app")] {

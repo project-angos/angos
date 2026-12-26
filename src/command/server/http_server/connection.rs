@@ -15,9 +15,9 @@ use hyper::{Method, Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use opentelemetry::trace::TraceContextExt;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::pin;
 use tokio::sync::watch;
 use tokio::time::sleep;
+use tokio::{pin, select};
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, debug, error, info, instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -92,7 +92,7 @@ pub async fn serve_request<S>(
         }
     };
 
-    tokio::select! {
+    select! {
         res = conn.as_mut() => {
             match res {
                 Ok(()) => debug!("connection completed before query timeout"),
@@ -110,7 +110,7 @@ pub async fn serve_request<S>(
         }
     }
 
-    tokio::select! {
+    select! {
         res = conn.as_mut() => {
             match res {
                 Ok(()) => debug!("connection drained after graceful shutdown"),

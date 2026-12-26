@@ -1,3 +1,5 @@
+mod in_place;
+
 use std::io::Cursor;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,6 +11,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use tokio::time::sleep;
+use tracing::subscriber::set_default;
 use uuid::Uuid;
 
 use angos_oci::request::{DeleteBlobRequest, PutManifestRequest};
@@ -16,27 +19,35 @@ use angos_oci::{Digest, Namespace, Reference, Tag};
 use angos_storage::Error as StorageError;
 use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
-use crate::command::maintenance::action::{ATIME_CONCURRENCY, Action, LOST_AND_FOUND_PREFIX};
+use crate::command::maintenance::action::{ATIME_CONCURRENCY, Action};
 use crate::command::maintenance::executor::ActionSink;
 use crate::command::maintenance::test_helper::test_executor;
 use crate::command::maintenance::walk;
 use crate::command::scrub::validate::link::chunk_writes;
 use crate::command::scrub::validate::{Pass, Validator};
 use crate::jobs::Queue;
+use crate::jobs::runner::run_once;
 use crate::jobs::store::{JobEnvelope, LockKey, job_lock_key_index_path};
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::{DigestExt, NamespaceExt, REF_ROOT, TagEntryKind, atime_entry_name};
+use crate::registry::collector::Collector;
+use crate::registry::keys::{
+    DigestExt, LOST_AND_FOUND_PREFIX, NamespaceExt, OWN_ROOT, REF_ROOT, TagEntryKind, USE_ROOT,
+    atime_entry_name,
+};
 use crate::registry::metadata_store::access_time::ATIME_CHUNK_CAP;
+use crate::registry::metadata_store::record::RevisionRecord;
 use crate::registry::metadata_store::{
     AccessEntry, LinkKind, MetadataStore, PullHistoryConfig, Settings,
 };
 use crate::registry::test_utils::{
-    RegistryTestCase, create_test_registry_with, for_each_backend, fs_test_stack, media_type,
-    put_blob_direct, put_manifest_direct, upload_blob,
+    BlobLayout, RegistryTestCase, create_test_registry_with, for_each_backend, for_each_backend_in,
+    fs_test_stack, media_type, put_blob_direct, put_manifest_direct, stored, test_job_store,
+    upload_blob,
 };
+use crate::test_fixtures::logging::LogCapture;
 
-/// Run the three walk passes over the test case's stores with `sink`,
+/// Run the walk passes over the test case's stores with `sink`,
 /// mirroring `Command::run`.
 async fn run_passes(
     blob_store: &Arc<BlobStore>,
@@ -64,6 +75,8 @@ async fn run_passes_with(
     let passes = [
         (Pass::MetadataLinks, "", meta_objects),
         (Pass::MetadataReferences, REF_ROOT, meta_objects),
+        (Pass::Holds, OWN_ROOT, meta_objects),
+        (Pass::Holds, USE_ROOT, meta_objects),
         (Pass::Blob, "", blob_store.object_store()),
     ];
     for (pass, prefix, objects) in passes {
@@ -77,13 +90,17 @@ async fn run_passes_with(
     validator
 }
 
-/// Full scrub with a real executor: repairs are applied.
+/// Full scrub with a real executor: repairs are applied, and the servers of a
+/// store that keeps blobs in place run what it queues for their collector.
 async fn scrub_apply(test_case: &dyn RegistryTestCase) {
     let blob_store = test_case.blob_store();
     let metadata_store = test_case.metadata_store();
     let sink: Arc<dyn ActionSink> =
         Arc::new(test_executor(blob_store.clone(), metadata_store.clone()));
     run_passes(&blob_store, &metadata_store, sink).await;
+    let jobs = test_job_store(&metadata_store);
+    let collector = Collector::new(blob_store, metadata_store, jobs.clone());
+    while run_once(&jobs, &collector, Queue::Gc).await.unwrap() {}
 }
 
 /// Capture-only scrub: returns the actions a run would apply.
@@ -133,7 +150,7 @@ async fn push_healthy_image(
     let response = put_manifest_direct(
         registry,
         namespace,
-        &Reference::Tag(Tag::new("v1").unwrap()),
+        &Reference::Tag(Tag::try_new("v1").unwrap()),
         Some(&media_type("application/vnd.oci.image.manifest.v1+json")),
         manifest.as_bytes(),
     )
@@ -147,16 +164,16 @@ async fn push_healthy_image(
 #[tokio::test]
 async fn an_attested_image_emits_zero_actions() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/attested").unwrap();
+        let namespace = &Namespace::try_new("test-repo/attested").unwrap();
         let (subject_digest, config_digest, layer_digest) =
             push_healthy_image(test_case, namespace).await;
-        let blob_store = test_case.blob_store();
-        let sizes = async |digest: &Digest| blob_store.read(digest).await.unwrap().len();
-        let (subject_size, config_size, layer_size) = (
-            sizes(&subject_digest).await,
-            sizes(&config_digest).await,
-            sizes(&layer_digest).await,
-        );
+        let subject = test_case.blob_store().read(&subject_digest).await;
+        let subject_size = subject.unwrap().len();
+        let registry = test_case.registry();
+        let config_size = stored(registry, namespace, &config_digest).await;
+        let config_size = config_size.unwrap().len();
+        let layer_size = stored(registry, namespace, &layer_digest).await;
+        let layer_size = layer_size.unwrap().len();
 
         // An attestation is a manifest naming another as its `subject`, which
         // is what makes the write path record a referrer.
@@ -210,10 +227,12 @@ async fn an_attested_image_emits_zero_actions() {
     .await;
 }
 
+/// Uses say so where blobs stay in place:
+/// `in_place::a_stored_manifest_gets_its_missing_use_back`.
 #[tokio::test]
 async fn scrub_regrants_missing_per_referrer_entries() {
-    for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/heal-links").unwrap();
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+        let namespace = &Namespace::try_new("test-repo/heal-links").unwrap();
         let (manifest_digest, config_digest, layer_digest) =
             push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
@@ -246,7 +265,7 @@ async fn scrub_regrants_missing_per_referrer_entries() {
 #[tokio::test]
 async fn scrub_recreates_a_missing_revision_record_for_a_tag() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/heal-digest").unwrap();
+        let namespace = &Namespace::try_new("test-repo/heal-digest").unwrap();
         let (manifest_digest, _, _) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
 
@@ -273,14 +292,14 @@ async fn scrub_recreates_a_missing_revision_record_for_a_tag() {
 #[tokio::test]
 async fn tag_targeting_missing_blob_is_removed() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/dangling-tag").unwrap();
+        let namespace = &Namespace::try_new("test-repo/dangling-tag").unwrap();
         let metadata_store = test_case.metadata_store();
 
         // A bare entry, with no reference key: scrub must heal the tag without
         // the index a digest delete finds tags through.
         let ghost_digest = Digest::sha256_of_bytes(b"never-uploaded");
         let key = namespace.tag_entry_path(
-            &Tag::new("dangling").unwrap(),
+            &Tag::try_new("dangling").unwrap(),
             Utc::now(),
             TagEntryKind::Set,
             &ghost_digest,
@@ -295,7 +314,7 @@ async fn tag_targeting_missing_blob_is_removed() {
 
         assert!(
             metadata_store
-                .read_link(namespace, &LinkKind::Tag(Tag::new("dangling").unwrap()))
+                .read_link(namespace, &LinkKind::Tag(Tag::try_new("dangling").unwrap()))
                 .await
                 .is_err(),
             "a tag targeting missing bytes must be removed"
@@ -311,8 +330,8 @@ async fn tag_targeting_missing_blob_is_removed() {
 #[tokio::test]
 async fn withheld_cross_namespace_reference_is_not_regranted() {
     for_each_backend(async |test_case| {
-        let owner = &Namespace::new("test-repo/withheld-owner").unwrap();
-        let borrower = &Namespace::new("test-repo/withheld-borrower").unwrap();
+        let owner = &Namespace::try_new("test-repo/withheld-owner").unwrap();
+        let borrower = &Namespace::try_new("test-repo/withheld-borrower").unwrap();
         let blob_store = test_case.blob_store();
         let metadata_store = test_case.metadata_store();
 
@@ -345,7 +364,7 @@ async fn withheld_cross_namespace_reference_is_not_regranted() {
                 None,
                 PutManifestRequest {
                     namespace: borrower.clone(),
-                    reference: Reference::Tag(Tag::new("borrowed").unwrap()),
+                    reference: Reference::Tag(Tag::try_new("borrowed").unwrap()),
                     content_type: Some(media_type("application/vnd.oci.image.manifest.v1+json")),
                     tags: vec![],
                     source_ts: None,
@@ -383,13 +402,13 @@ async fn withheld_cross_namespace_reference_is_not_regranted() {
 #[tokio::test]
 async fn stale_reference_entry_is_removed() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/stale-entry").unwrap();
+        let namespace = &Namespace::try_new("test-repo/stale-entry").unwrap();
         let (_, _, layer_digest) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
 
         // A `Layer` phantom would alias the healthy self-entry and assert
         // nothing, so the phantom names a tag instead.
-        let phantom = LinkKind::Tag(Tag::new("phantom-tag").unwrap());
+        let phantom = LinkKind::Tag(Tag::try_new("phantom-tag").unwrap());
         metadata_store
             .insert_reference(namespace, &layer_digest, &phantom)
             .await
@@ -400,7 +419,7 @@ async fn stale_reference_entry_is_removed() {
         let links = metadata_store
             .read_blob_index_namespace(namespace, &layer_digest)
             .await
-            .unwrap();
+            .unwrap_or_default();
         assert!(
             !links.contains(&phantom),
             "a reference entry whose referring revision is gone must be removed"
@@ -414,11 +433,11 @@ async fn stale_reference_entry_is_removed() {
 #[tokio::test]
 async fn young_dangling_ref_entry_is_kept() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/young-entry").unwrap();
+        let namespace = &Namespace::try_new("test-repo/young-entry").unwrap();
         let (_, _, layer_digest) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
 
-        let phantom = LinkKind::Tag(Tag::new("phantom-tag").unwrap());
+        let phantom = LinkKind::Tag(Tag::try_new("phantom-tag").unwrap());
         metadata_store
             .insert_reference(namespace, &layer_digest, &phantom)
             .await
@@ -452,8 +471,8 @@ async fn young_dangling_ref_entry_is_kept() {
 /// entry) may race a push between its waves, so a graced scrub defers them.
 #[tokio::test]
 async fn young_revision_defers_link_repairs() {
-    for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/young-revision").unwrap();
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+        let namespace = &Namespace::try_new("test-repo/young-revision").unwrap();
         let (manifest_digest, _, layer_digest) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
 
@@ -499,7 +518,7 @@ async fn young_revision_defers_link_repairs() {
 #[tokio::test]
 async fn young_tag_defers_target_repairs() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/young-tag").unwrap();
+        let namespace = &Namespace::try_new("test-repo/young-tag").unwrap();
         let (manifest_digest, _, _) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
 
@@ -570,7 +589,7 @@ async fn orphan_blob_is_reclaimed() {
 #[tokio::test]
 async fn a_blob_whose_only_reference_dangles_is_reclaimed_in_one_run() {
     for_each_backend(async |test_case| {
-        let namespace = Namespace::new("test-repo/dangling-ref").unwrap();
+        let namespace = Namespace::try_new("test-repo/dangling-ref").unwrap();
         let blob_store = test_case.blob_store();
         let metadata_store = test_case.metadata_store();
         let blob = put_blob_direct(&blob_store, b"deleted-manifest-body").await;
@@ -596,9 +615,14 @@ async fn a_blob_whose_only_reference_dangles_is_reclaimed_in_one_run() {
 #[tokio::test]
 async fn a_blob_the_reference_walk_saw_referenced_is_never_reclaimed() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/ref-witness").unwrap();
-        let (_, _, layer_digest) = push_healthy_image(test_case, namespace).await;
+        let namespace = &Namespace::try_new("test-repo/ref-witness").unwrap();
+        // As 1.14 stores a layer, for blob GC looks at such bytes alone.
+        let layer_digest = put_blob_direct(&test_case.blob_store(), b"layer").await;
         let metadata_store = test_case.metadata_store();
+        metadata_store
+            .grant(namespace, &layer_digest)
+            .await
+            .unwrap();
 
         let sink = Arc::new(Mutex::new(Vec::new()));
         let validator = Validator::new(
@@ -628,10 +652,7 @@ async fn a_blob_the_reference_walk_saw_referenced_is_never_reclaimed() {
             .await
             .expect("blob validation");
 
-        let emitted = match sink.lock() {
-            Ok(actions) => actions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let emitted = sink.lock().unwrap();
         assert!(
             !emitted
                 .iter()
@@ -646,7 +667,7 @@ async fn a_blob_the_reference_walk_saw_referenced_is_never_reclaimed() {
 #[tokio::test]
 async fn orphan_referrer_record_is_deleted() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/orphan-referrer").unwrap();
+        let namespace = &Namespace::try_new("test-repo/orphan-referrer").unwrap();
         let (manifest_digest, _, _) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
 
@@ -682,8 +703,8 @@ async fn orphan_referrer_record_is_deleted() {
 async fn catalog_index_key_of_an_emptied_namespace_is_reaped() {
     for_each_backend(async |test_case| {
         let metadata_store = test_case.metadata_store();
-        let emptied = &Namespace::new("test-repo/emptied").unwrap();
-        let populated = &Namespace::new("test-repo/populated").unwrap();
+        let emptied = &Namespace::try_new("test-repo/emptied").unwrap();
+        let populated = &Namespace::try_new("test-repo/populated").unwrap();
         push_healthy_image(test_case, populated).await;
         // What a namespace looks like once its last manifest was deleted: the
         // index key its first push wrote, and nothing behind it.
@@ -896,6 +917,47 @@ async fn delete_unknown_removes_aliens_without_quarantining() {
     .await;
 }
 
+/// The collector waits for it, so an operator must hear of it.
+#[tokio::test]
+async fn an_unreadable_manifest_is_reported_as_corrupt_and_kept() {
+    for_each_backend(async |test_case| {
+        let namespace = Namespace::try_new("test-repo/unreadable").unwrap();
+        let (manifest, _, _) = push_healthy_image(test_case, &namespace).await;
+        let (blob_store, metadata_store) = (test_case.blob_store(), test_case.metadata_store());
+        let record = namespace.revision_record_path(&manifest);
+        // As 1.14 stored it, the record does not hold the body.
+        metadata_store
+            .overwrite_revision(&namespace, &manifest, &RevisionRecord::default())
+            .await
+            .unwrap();
+        for (store, key) in [
+            (blob_store.object_store(), manifest.blob_path()),
+            (metadata_store.object_store(), record.clone()),
+        ] {
+            let original = store.get(&key).await.unwrap();
+            store.put(&key, Bytes::from_static(b"{")).await.unwrap();
+            let logs = LogCapture::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish();
+            let guard = set_default(subscriber);
+            scrub_apply(test_case).await;
+            drop(guard);
+
+            let logs = logs.contents();
+            let mut reports = logs.lines().filter(|line| line.contains(&record));
+            assert!(
+                reports.any(|line| line.contains("corrupt stored data")),
+                "{key}: {logs}"
+            );
+            assert_eq!(store.get(&key).await.unwrap(), b"{", "{key}");
+            store.put(&key, Bytes::from(original)).await.unwrap();
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn corrupt_job_record_is_deleted_and_valid_one_kept() {
     for_each_backend(async |test_case| {
@@ -910,7 +972,8 @@ async fn corrupt_job_record_is_deleted_and_valid_one_kept() {
 
         let valid = "_jobs/pending/replication/0000000000000000-valid.json";
         let envelope =
-            JobEnvelope::new(Queue::Replication, "replication.push", "lock", &json!({})).unwrap();
+            JobEnvelope::try_new(Queue::Replication, "replication.push", "lock", &json!({}))
+                .unwrap();
         objects
             .put(valid, Bytes::from(serde_json::to_vec(&envelope).unwrap()))
             .await
@@ -967,7 +1030,8 @@ async fn orphan_job_index_is_reclaimed_age_gated() {
             .await
             .unwrap();
         let envelope =
-            JobEnvelope::new(Queue::Replication, "replication.push", "live", &json!({})).unwrap();
+            JobEnvelope::try_new(Queue::Replication, "replication.push", "live", &json!({}))
+                .unwrap();
         objects
             .put(
                 "_jobs/pending/replication/0000000000000000-live.json",
@@ -1027,7 +1091,7 @@ async fn orphan_namespaces_are_left_alone_and_invalid_names_reclaimed() {
     for_each_backend(async |test_case| {
         // `ghost/app` resolves to no configured repository: scrub must not
         // touch it (config-relative clearing is prune's job).
-        let orphan = &Namespace::new("ghost/app").unwrap();
+        let orphan = &Namespace::try_new("ghost/app").unwrap();
         push_healthy_image(test_case, orphan).await;
         let metadata_store = test_case.metadata_store();
 
@@ -1044,7 +1108,7 @@ async fn orphan_namespaces_are_left_alone_and_invalid_names_reclaimed() {
 
         assert!(
             metadata_store
-                .read_link(orphan, &LinkKind::Tag(Tag::new("v1").unwrap()))
+                .read_link(orphan, &LinkKind::Tag(Tag::try_new("v1").unwrap()))
                 .await
                 .is_ok(),
             "an orphan namespace must survive scrub"
@@ -1064,7 +1128,7 @@ async fn orphan_namespaces_are_left_alone_and_invalid_names_reclaimed() {
 #[tokio::test]
 async fn convergence_second_run_emits_zero_actions() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/converge").unwrap();
+        let namespace = &Namespace::try_new("test-repo/converge").unwrap();
         let (manifest_digest, config_digest, layer_digest) =
             push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
@@ -1109,7 +1173,7 @@ async fn convergence_second_run_emits_zero_actions() {
 #[tokio::test]
 async fn dangling_grant_entry_is_removed() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/dangling-entry").unwrap();
+        let namespace = &Namespace::try_new("test-repo/dangling-entry").unwrap();
         push_healthy_image(test_case, namespace).await;
         let blob_store = test_case.blob_store();
         let metadata_store = test_case.metadata_store();
@@ -1166,10 +1230,10 @@ async fn put_tag_entry(
 #[tokio::test]
 async fn superseded_tag_entries_are_demoted_to_hist() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/demote").unwrap();
+        let namespace = &Namespace::try_new("test-repo/demote").unwrap();
         let (manifest_digest, _, _) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
-        let tag = Tag::new("v1").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
 
         // The push tagged v1 at now; append two older generations.
         let old_a = put_tag_entry(
@@ -1229,10 +1293,10 @@ async fn superseded_tag_entries_are_demoted_to_hist() {
 #[tokio::test]
 async fn same_millisecond_tie_group_is_never_split() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/tie-group").unwrap();
+        let namespace = &Namespace::try_new("test-repo/tie-group").unwrap();
         let (manifest_digest, _, _) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
-        let tag = Tag::new("tie").unwrap();
+        let tag = Tag::try_new("tie").unwrap();
 
         let ts = 5_000_000;
         let set_key = put_tag_entry(
@@ -1290,10 +1354,10 @@ async fn same_millisecond_tie_group_is_never_split() {
 #[tokio::test]
 async fn young_superseded_entry_is_kept() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/young-demote").unwrap();
+        let namespace = &Namespace::try_new("test-repo/young-demote").unwrap();
         let (manifest_digest, _, _) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
-        let tag = Tag::new("v1").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
 
         // Superseded by ordinal, but the key itself was written just now.
         let old_entry = put_tag_entry(
@@ -1332,10 +1396,10 @@ async fn young_superseded_entry_is_kept() {
 #[tokio::test]
 async fn demoted_entries_leave_the_listing_and_keep_their_bodies() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/demote-list").unwrap();
+        let namespace = &Namespace::try_new("test-repo/demote-list").unwrap();
         let (manifest_digest, _, _) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
-        let tag = Tag::new("v1").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
 
         let body_a: &'static [u8] = br#"{"media_type":"application/vnd.gen.a"}"#;
         let body_b: &'static [u8] = br#"{"media_type":"application/vnd.gen.b"}"#;
@@ -1406,9 +1470,9 @@ async fn demoted_entries_leave_the_listing_and_keep_their_bodies() {
 #[tokio::test]
 async fn a_tombstone_past_the_grace_is_demoted() {
     for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/deleted-tag").unwrap();
+        let namespace = &Namespace::try_new("test-repo/deleted-tag").unwrap();
         push_healthy_image(test_case, namespace).await;
-        let tag = Tag::new("v1").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         test_case
             .registry()
             .remove_manifest(None, None, namespace, &Reference::Tag(tag.clone()))
@@ -1447,8 +1511,8 @@ async fn a_tombstone_past_the_grace_is_demoted() {
 /// `can_read`, and the blob delete gate run on records and reference keys.
 #[tokio::test]
 async fn a_tracked_reference_is_pinned_by_its_entry_alone() {
-    for_each_backend(async |test_case| {
-        let namespace = &Namespace::new("test-repo/no-link-files").unwrap();
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+        let namespace = &Namespace::try_new("test-repo/no-link-files").unwrap();
         let (manifest_digest, _, layer_digest) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
 
@@ -1456,7 +1520,7 @@ async fn a_tracked_reference_is_pinned_by_its_entry_alone() {
         // still refuses, all off the reference entries alone.
         let registry = test_case.registry();
         let resolved = metadata_store
-            .read_link(namespace, &LinkKind::Tag(Tag::new("v1").unwrap()))
+            .read_link(namespace, &LinkKind::Tag(Tag::try_new("v1").unwrap()))
             .await
             .unwrap();
         assert_eq!(resolved.target, manifest_digest);
@@ -1514,10 +1578,10 @@ async fn put_atime_entry(
 #[tokio::test]
 async fn the_atime_collector_keeps_the_newest_and_prunes_old_superseded_entries() {
     for_each_backend(async |test_case| {
-        let namespace = Namespace::new("test-repo/atime").unwrap();
+        let namespace = Namespace::try_new("test-repo/atime").unwrap();
         let (manifest_digest, _, _) = push_healthy_image(test_case, &namespace).await;
         let metadata_store = test_case.metadata_store();
-        let tag = Tag::new("v1").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let now = Utc::now();
 
         // Tag side: a newest entry, a superseded one inside the audit window,
@@ -1592,13 +1656,13 @@ async fn the_atime_collector_keeps_the_newest_and_prunes_old_superseded_entries(
 #[tokio::test]
 async fn an_undecodable_atime_entry_is_deleted() {
     for_each_backend(async |test_case| {
-        let namespace = Namespace::new("test-repo/atime-corrupt").unwrap();
+        let namespace = Namespace::try_new("test-repo/atime-corrupt").unwrap();
         push_healthy_image(test_case, &namespace).await;
         let metadata_store = test_case.metadata_store();
-        let dir = namespace.tag_atime_entry_dir(&Tag::new("v1").unwrap());
+        let dir = namespace.tag_atime_entry_dir(&Tag::try_new("v1").unwrap());
         let now = Utc::now();
 
-        let tag_link = LinkKind::Tag(Tag::new("v1").unwrap());
+        let tag_link = LinkKind::Tag(Tag::try_new("v1").unwrap());
         metadata_store
             .object_store()
             .put(
@@ -1668,9 +1732,9 @@ async fn scrub_with(test_case: &dyn RegistryTestCase, store: &Arc<MetadataStore>
 #[tokio::test]
 async fn the_count_gate_packs_the_tail_into_one_chunk_once() {
     for_each_backend(async |test_case| {
-        let namespace = Namespace::new("test-repo/atime-count").unwrap();
+        let namespace = Namespace::try_new("test-repo/atime-count").unwrap();
         push_healthy_image(test_case, &namespace).await;
-        let tag_link = LinkKind::Tag(Tag::new("v1").unwrap());
+        let tag_link = LinkKind::Tag(Tag::try_new("v1").unwrap());
         let store = with_history(
             test_case,
             PullHistoryConfig {
@@ -1794,9 +1858,9 @@ async fn pull_clients(
 #[tokio::test]
 async fn chunks_are_trimmed_to_the_history_age_and_limit() {
     for_each_backend(async |test_case| {
-        let namespace = Namespace::new("test-repo/atime-expiry").unwrap();
+        let namespace = Namespace::try_new("test-repo/atime-expiry").unwrap();
         push_healthy_image(test_case, &namespace).await;
-        let tag_link = LinkKind::Tag(Tag::new("v1").unwrap());
+        let tag_link = LinkKind::Tag(Tag::try_new("v1").unwrap());
         let store = test_case.metadata_store();
         let now = Utc::now();
         let days = |days| now - Duration::days(days);
@@ -1866,9 +1930,9 @@ async fn chunks_are_trimmed_to_the_history_age_and_limit() {
 #[tokio::test]
 async fn successive_runs_merge_into_the_newest_chunk() {
     for_each_backend(async |test_case| {
-        let namespace = Namespace::new("test-repo/atime-merge").unwrap();
+        let namespace = Namespace::try_new("test-repo/atime-merge").unwrap();
         push_healthy_image(test_case, &namespace).await;
-        let tag_link = LinkKind::Tag(Tag::new("v1").unwrap());
+        let tag_link = LinkKind::Tag(Tag::try_new("v1").unwrap());
         let store = with_history(
             test_case,
             PullHistoryConfig {
@@ -1910,9 +1974,9 @@ async fn successive_runs_merge_into_the_newest_chunk() {
 #[tokio::test]
 async fn a_stale_merge_source_is_skipped_then_retired() {
     for_each_backend(async |test_case| {
-        let namespace = Namespace::new("test-repo/atime-stale").unwrap();
+        let namespace = Namespace::try_new("test-repo/atime-stale").unwrap();
         push_healthy_image(test_case, &namespace).await;
-        let tag_link = LinkKind::Tag(Tag::new("v1").unwrap());
+        let tag_link = LinkKind::Tag(Tag::try_new("v1").unwrap());
         let store = test_case.metadata_store();
         let now = Utc::now();
         let minutes = |minutes| now - Duration::minutes(minutes);
@@ -2010,8 +2074,8 @@ impl StoreHook for PeakAtimeOps {
 #[tokio::test]
 async fn atime_reads_and_retires_overlap_within_the_fixed_fan_out() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("test-repo/atime-fanout").unwrap();
-    let tag_link = LinkKind::Tag(Tag::new("v1").unwrap());
+    let namespace = Namespace::try_new("test-repo/atime-fanout").unwrap();
+    let tag_link = LinkKind::Tag(Tag::try_new("v1").unwrap());
     let now = Utc::now();
     for minutes in 0..ATIME_CONCURRENCY * 3 {
         put_atime_entry(

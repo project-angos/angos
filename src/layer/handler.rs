@@ -1,7 +1,7 @@
 //! The layer index job handler: walks a layer's tar stream and stores its
 //! listing.
 
-use std::io::{self, Read};
+use std::io::{Error as IoError, Read};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,11 +16,12 @@ use angos_oci::Digest;
 
 use crate::jobs::store::{Error, JobEnvelope, JobHandler};
 use crate::layer::{
-    CHUNK_ENTRIES, Checkpoints, INDEX_LAYER_KIND, IndexLayerPayload, IndexLimits, Indexed,
+    CHUNK_ENTRIES, Checkpoints, INDEX_LAYER_KIND, IndexLayerPayload, IndexLimits, Indexed, Listing,
     index_stream,
 };
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::holding::{Hold, any_grant};
 use crate::registry::layers::encode;
 use crate::registry::metadata_store::MetadataStore;
 
@@ -47,17 +48,27 @@ impl IndexLayerJobHandler {
     /// exists, or again when `force`; a layer whose bytes are gone has nothing
     /// to index and the job is done.
     pub async fn index(&self, digest: &Digest, force: bool) -> Result<(), Error> {
-        if !force
-            && self.metadata_store.read_listing(digest).await?.is_some_and(
-                |indexed| match indexed {
-                    Indexed::Listing(listing) => !listing.is_outdated(),
-                    Indexed::Unindexable { .. } => true,
-                },
-            )
-        {
-            return Ok(());
+        if !force {
+            let indexed = match self.metadata_store.read_listing(digest).await? {
+                Some(Indexed::Listing(listing)) => {
+                    !listing.is_outdated() && self.metadata_store.has_listing_body(digest).await?
+                }
+                Some(Indexed::Unindexable { .. }) => true,
+                None => false,
+            };
+            if indexed {
+                return Ok(());
+            }
         }
-        let (reader, _) = match self.blob_store.reader(digest, None).await {
+        // The listing is one for every namespace that holds the layer.
+        let granted = any_grant(&self.metadata_store, None, digest).await?;
+        let hold = granted.map_or(Hold::References, |(_, grant)| Hold::Grant(grant.key));
+        let (placement, size) = (hold.placement(), hold.size());
+        let opened = self
+            .blob_store
+            .reader_at(digest, placement, size, None)
+            .await;
+        let (reader, _) = match opened {
             Ok(reader) => reader,
             Err(RegistryError::BlobUnknown) => {
                 debug!("Index of {digest} skipped: the layer is gone");
@@ -77,7 +88,7 @@ impl IndexLayerJobHandler {
             let checkpoints = Checkpoints::from_inflater(checkpoints);
             runtime
                 .block_on(store.put_checkpoints(&layer, chunk, &checkpoints))
-                .map_err(io::Error::other)
+                .map_err(IoError::other)
         };
         let walked = spawn_blocking(move || {
             index_stream(Stored(SyncIoBridge::new(reader)), limits, store_chunk)
@@ -98,6 +109,7 @@ impl IndexLayerJobHandler {
                 Err(e) => {
                     let refusal = Indexed::Unindexable {
                         reason: e.to_string(),
+                        former: Listing::default(),
                     };
                     self.metadata_store.put_listing(digest, &refusal).await?;
                     return Err(Error::Terminal(format!(
@@ -137,10 +149,10 @@ impl IndexLayerJobHandler {
 struct Stored<R>(R);
 
 impl<R: Read> Read for Stored<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         self.0
             .read(buf)
-            .map_err(|e| io::Error::new(e.kind(), RegistryError::from(e)))
+            .map_err(|e| IoError::new(e.kind(), RegistryError::from(e)))
     }
 }
 

@@ -317,6 +317,11 @@ fill for that blob was already queued).
 enqueue (the in-process queue included) and are always exposed on the server's
 `/metrics`. See [Enable Durable Cache Jobs](../how-to/durable-cache-jobs.md).
 
+The `gc` queue is the exception: the servers drain it themselves, so each one
+publishes its gauges whatever `[global.job_queue]` says, once its store keeps
+[blobs in place](configuration.md#in_place_blobs). It is also the only way to
+watch that queue, which the jobs page and API leave out.
+
 ### angos_job_queue_pending
 
 Pending jobs that are **ready for handling within the readiness horizon**
@@ -335,6 +340,18 @@ The gauge **saturates at 10 000**: any value at the cap should be read as
 `LIST` cost per refresh tick to ~10 paginated calls regardless of queue depth.
 KEDA's `ScaledObject` only needs ordinal granularity above its scale-to-max
 threshold, which is normally well below this cap.
+
+The servers drain the `gc` queue themselves, so do not scale workers on it. Its
+jobs wait hours before they are due, and the gauge counts them only near the end
+of that wait. Alert when it keeps growing: the servers then free layers slower
+than clients drop them. When it stays above zero while nothing goes, the servers
+often cannot read all the manifests of a namespace: look for
+`Nothing of '<namespace>' is reclaimed` in their logs, which name the manifests.
+
+```promql
+# The collector falls behind
+min_over_time(angos_job_queue_pending{queue="gc"}[6h]) > 1000
+```
 
 | Type  | Labels  |
 |-------|---------|
@@ -477,6 +494,46 @@ instead.
 # Stuck replication pushes (dead-lettered)
 angos_job_queue_failed{queue="replication"} > 0
 ```
+
+---
+
+## Storage Metrics
+
+### angos_storage_layout_switched
+
+`1` once the process knows the store keeps [blobs in
+place](configuration.md#in_place_blobs), `0` while it writes the 1.14 layout.
+Every replica learns of the switch within a minute; the gauge never goes back
+to `0`.
+
+| Type  | Labels |
+|-------|--------|
+| Gauge | none   |
+
+### angos_gc_reclaimed_blobs_total
+
+Total blobs the online collector deleted.
+
+| Type    | Labels |
+|---------|--------|
+| Counter | none   |
+
+### angos_gc_reclaimed_bytes_total
+
+Total bytes of the blobs the online collector deleted.
+
+| Type    | Labels |
+|---------|--------|
+| Counter | none   |
+
+### angos_gc_swept_sessions_total
+
+Total upload sessions the servers ended on a store that keeps blobs in place:
+finished ones, and those their client left idle.
+
+| Type    | Labels |
+|---------|--------|
+| Counter | none   |
 
 ---
 

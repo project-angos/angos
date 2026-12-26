@@ -37,7 +37,7 @@ impl Backend {
     /// Returns [`Error::Configuration`] when multipart sizing constraints
     /// (part size and copy chunk size both between 5 MiB and 5 GiB) are
     /// violated, or when the underlying HTTP client fails to initialise.
-    pub fn new(config: &BackendConfig) -> Result<Self, Error> {
+    pub fn try_new(config: &BackendConfig) -> Result<Self, Error> {
         let constraints = [
             (
                 config.multipart_part_size >= ByteSize::mib(5),
@@ -68,7 +68,7 @@ impl Backend {
             return Err(Error::Configuration((*message).to_string()));
         }
 
-        let s3_client = S3Client::new(config)
+        let s3_client = S3Client::try_new(config)
             .map_err(|e| Error::Configuration(format!("failed to initialize S3 client: {e}")))?;
 
         Ok(Self {
@@ -90,7 +90,8 @@ impl Backend {
         self.circuit_breaker.check()?;
         let result = op.await;
         match &result {
-            Ok(_) | Err(Error::PreconditionFailed | Error::NotFound(_) | Error::Rejected(_)) => {
+            Ok(_)
+            | Err(Error::PreconditionFailed { .. } | Error::NotFound(_) | Error::Rejected(_)) => {
                 self.circuit_breaker.record_success();
             }
             Err(_) => self.circuit_breaker.record_failure(),
@@ -121,7 +122,7 @@ mod tests {
     /// A zero breaker threshold opens before the first failure, and a zero
     /// timeout expires every request: both make the client answer nothing.
     #[test]
-    fn test_new_rejects_out_of_range_settings() {
+    fn test_try_new_rejects_out_of_range_settings() {
         let overrides: [fn(&mut BackendConfig); 7] = [
             |c| c.multipart_part_size = ByteSize::mib(4),
             |c| c.multipart_part_size = ByteSize::gib(6),
@@ -132,7 +133,7 @@ mod tests {
             |c| c.operation_attempt_timeout_secs = 0,
         ];
         for (index, override_config) in overrides.into_iter().enumerate() {
-            let result = Backend::new(&test_config(override_config));
+            let result = Backend::try_new(&test_config(override_config));
             assert!(
                 matches!(result, Err(Error::Configuration(_))),
                 "override {index} must be rejected"
@@ -142,13 +143,14 @@ mod tests {
 
     #[test]
     fn test_full_key_without_prefix() {
-        let backend = Backend::new(&test_config(|_| {})).unwrap();
+        let backend = Backend::try_new(&test_config(|_| {})).unwrap();
         assert_eq!(backend.full_key("test/file.txt"), "test/file.txt");
     }
 
     #[test]
     fn test_full_key_with_prefix() {
-        let backend = Backend::new(&test_config(|c| c.key_prefix = "prefix".to_string())).unwrap();
+        let backend =
+            Backend::try_new(&test_config(|c| c.key_prefix = "prefix".to_string())).unwrap();
         assert_eq!(backend.full_key("test/file.txt"), "prefix/test/file.txt");
     }
 }

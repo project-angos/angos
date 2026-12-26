@@ -2,9 +2,10 @@ use std::process::exit;
 use std::sync::LazyLock;
 
 use prometheus::{
-    DEFAULT_BUCKETS, Encoder, Error as PrometheusError, HistogramVec, IntCounterVec, IntGauge,
-    IntGaugeVec, Registry as PrometheusRegistry, TextEncoder, register_histogram_vec_with_registry,
-    register_int_counter_vec_with_registry, register_int_gauge_vec_with_registry,
+    DEFAULT_BUCKETS, Encoder, Error as PrometheusError, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Registry as PrometheusRegistry, TextEncoder,
+    register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
+    register_int_counter_with_registry, register_int_gauge_vec_with_registry,
     register_int_gauge_with_registry,
 };
 
@@ -24,7 +25,7 @@ pub enum Error {
 }
 
 static METRICS: LazyLock<MetricsProvider> = LazyLock::new(|| {
-    match MetricsProvider::new() {
+    match MetricsProvider::try_new() {
         Ok(provider) => provider,
         // Only a duplicate metric registration (a programmer error any
         // metric-recording test catches) lands here.
@@ -78,6 +79,10 @@ pub struct MetricsProvider {
     pub replication_last_success_timestamp: IntGaugeVec,
     pub replication_reconcile_total: IntCounterVec,
     pub pull_through_total: IntCounterVec,
+    pub storage_layout_switched: IntGauge,
+    pub gc_reclaimed_blobs_total: IntCounter,
+    pub gc_reclaimed_bytes_total: IntCounter,
+    pub gc_swept_sessions_total: IntCounter,
 }
 
 fn register_err(name: &'static str) -> impl FnOnce(PrometheusError) -> Error {
@@ -170,8 +175,33 @@ const PULL_THROUGH: MetricSpec = MetricSpec {
     help: "Total pull-through cache lookups, by repository, content kind (manifest, blob) and outcome (hit, miss, refresh, stale)",
     labels: &["repository", "kind", "outcome"],
 };
+const STORAGE_LAYOUT_SWITCHED: MetricSpec = MetricSpec {
+    name: "angos_storage_layout_switched",
+    help: "Whether this process writes the in-place storage layout (1) or the 1.14 one (0)",
+    labels: &[],
+};
+const GC_RECLAIMED_BLOBS: MetricSpec = MetricSpec {
+    name: "angos_gc_reclaimed_blobs_total",
+    help: "Total blobs the online collector deleted",
+    labels: &[],
+};
+const GC_RECLAIMED_BYTES: MetricSpec = MetricSpec {
+    name: "angos_gc_reclaimed_bytes_total",
+    help: "Total bytes of the blobs the online collector deleted",
+    labels: &[],
+};
+const GC_SWEPT_SESSIONS: MetricSpec = MetricSpec {
+    name: "angos_gc_swept_sessions_total",
+    help: "Total upload sessions the online collector ended, finished or abandoned",
+    labels: &[],
+};
 
 impl MetricSpec {
+    fn counter(&self, registry: &PrometheusRegistry) -> Result<IntCounter, Error> {
+        register_int_counter_with_registry!(self.name, self.help, registry)
+            .map_err(register_err(self.name))
+    }
+
     fn counter_vec(&self, registry: &PrometheusRegistry) -> Result<IntCounterVec, Error> {
         register_int_counter_vec_with_registry!(self.name, self.help, self.labels, registry)
             .map_err(register_err(self.name))
@@ -204,7 +234,7 @@ impl MetricSpec {
 }
 
 impl MetricsProvider {
-    pub fn new() -> Result<Self, Error> {
+    pub fn try_new() -> Result<Self, Error> {
         let registry = PrometheusRegistry::new();
         Ok(Self {
             metric_http_request_total: HTTP_REQUESTS_TOTAL.counter_vec(&registry)?,
@@ -226,6 +256,10 @@ impl MetricsProvider {
             replication_last_success_timestamp: REPLICATION_LAST_SUCCESS.gauge_vec(&registry)?,
             replication_reconcile_total: REPLICATION_RECONCILE.counter_vec(&registry)?,
             pull_through_total: PULL_THROUGH.counter_vec(&registry)?,
+            storage_layout_switched: STORAGE_LAYOUT_SWITCHED.gauge(&registry)?,
+            gc_reclaimed_blobs_total: GC_RECLAIMED_BLOBS.counter(&registry)?,
+            gc_reclaimed_bytes_total: GC_RECLAIMED_BYTES.counter(&registry)?,
+            gc_swept_sessions_total: GC_SWEPT_SESSIONS.counter(&registry)?,
             registry,
         })
     }
@@ -246,7 +280,7 @@ mod tests {
 
     #[test]
     fn http_duration_buckets_resolve_a_request_slower_than_ten_milliseconds() {
-        let provider = MetricsProvider::new().expect("MetricsProvider::new must succeed");
+        let provider = MetricsProvider::try_new().expect("MetricsProvider::new must succeed");
         provider
             .metric_http_request_duration
             .with_label_values(&["GET", "get-manifest"])

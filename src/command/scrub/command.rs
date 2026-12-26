@@ -16,12 +16,12 @@ use crate::command::bootstrap::{self, StoreContext};
 use crate::command::maintenance::Error;
 use crate::command::maintenance::executor::{ActionSink, Executor, run_job_store, run_sink};
 use crate::command::maintenance::walk;
-use crate::command::reconcile;
+use crate::command::reconcile::index;
 use crate::command::scrub::validate::{Pass, Validator};
 use crate::configuration::Configuration;
 use crate::registry::Registry;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::REF_ROOT;
+use crate::registry::keys::{OWN_ROOT, REF_ROOT, USE_ROOT};
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
 
@@ -64,12 +64,12 @@ pub struct Command {
 }
 
 impl Command {
-    pub async fn new(options: &Options, config: &Configuration) -> Result<Self, Error> {
+    pub async fn try_new(options: &Options, config: &Configuration) -> Result<Self, Error> {
         let StoreContext {
             blob_store,
             metadata_store,
             repositories,
-        } = bootstrap::maintenance_context(config).await?;
+        } = bootstrap::maintenance_context(config, options.dry_run).await?;
 
         let mut registry = None;
         let sink: Arc<dyn ActionSink> = run_sink(options.dry_run, || {
@@ -111,10 +111,16 @@ impl Command {
     pub async fn run(&mut self) -> Result<(), Error> {
         self.walk_pass(Pass::MetadataLinks, "").await?;
         self.walk_pass(Pass::MetadataReferences, REF_ROOT).await?;
+        if self.metadata_store.switched_now().await? {
+            // Before the blob pass, which spares the bytes that a grant read here
+            // names.
+            self.walk_pass(Pass::Holds, OWN_ROOT).await?;
+            self.walk_pass(Pass::Holds, USE_ROOT).await?;
+        }
         self.walk_pass(Pass::Blob, "").await?;
         // Listings and queued jobs are derived state the walk leaves alone;
         // which of them still resolve is decided against the configuration.
-        reconcile::index::reclaim_unused_listings(
+        index::reclaim_unused_listings(
             self.blob_store.clone(),
             &self.metadata_store,
             self.repositories.clone(),
@@ -144,7 +150,9 @@ impl Command {
 
     async fn walk_pass(&self, pass: Pass, prefix: &str) -> Result<(), Error> {
         let objects = match pass {
-            Pass::MetadataLinks | Pass::MetadataReferences => self.metadata_store.object_store(),
+            Pass::MetadataLinks | Pass::MetadataReferences | Pass::Holds => {
+                self.metadata_store.object_store()
+            }
             Pass::Blob => self.blob_store.object_store(),
         };
         let validator = &self.validator;
@@ -161,15 +169,18 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use bytes::Bytes;
+    use chrono::{TimeDelta, Utc};
     use tempfile::TempDir;
     use uuid::Uuid;
 
     use angos_oci::{Digest, Namespace};
 
     use super::*;
-    use crate::command::maintenance::action::LOST_AND_FOUND_PREFIX;
-    use crate::registry::keys::{GC_ROOT, gc_run_name};
-    use crate::registry::test_utils::seed_manifest;
+    use crate::registry::keys::{
+        DigestExt, GC_ROOT, GrantId, LOST_AND_FOUND_PREFIX, OwnEntry, UniqueId, UseEntry,
+        gc_run_name,
+    };
+    use crate::registry::test_utils::{seed_manifest, switch_to_in_place_blobs};
     use crate::test_fixtures::configuration::parse_config;
 
     fn scrub_config(root: &str) -> Configuration {
@@ -214,10 +225,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let root = temp_dir.path().to_string_lossy().to_string();
         let config = scrub_config(&root);
-        let namespace = Namespace::new("test-repo/app").unwrap();
+        let namespace = Namespace::try_new("test-repo/app").unwrap();
 
         // Seed content plus one defect through a throwaway command's stores.
-        let seed = Command::new(&options(true, 2), &config).await.unwrap();
+        let seed = Command::try_new(&options(true, 2), &config).await.unwrap();
         seed_manifest(&seed.blob_store, &seed.metadata_store, &namespace).await;
         let objects = seed.metadata_store.object_store();
         objects
@@ -247,7 +258,7 @@ mod tests {
         }
 
         // Dry-run first: nothing changes.
-        let mut dry = Command::new(&options(true, 2), &config).await.unwrap();
+        let mut dry = Command::try_new(&options(true, 2), &config).await.unwrap();
         dry.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_ok());
         for marker in &expired_markers {
@@ -256,7 +267,7 @@ mod tests {
 
         // Real run: the junk is quarantined with its bytes preserved, and the
         // expired run markers reaped.
-        let mut real = Command::new(&options(false, 4), &config).await.unwrap();
+        let mut real = Command::try_new(&options(false, 4), &config).await.unwrap();
         real.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_err());
         for marker in &expired_markers {
@@ -274,7 +285,7 @@ mod tests {
         // assert it is reached quickly.
         let mut runs = 0;
         loop {
-            let mut again = Command::new(&options(false, 4), &config).await.unwrap();
+            let mut again = Command::try_new(&options(false, 4), &config).await.unwrap();
             again.run().await.unwrap();
             let stats = &again.validator.stats;
             let emitted = stats.repairs.load(Ordering::Relaxed)
@@ -288,6 +299,41 @@ mod tests {
                 runs < 4,
                 "the store must converge within a few runs (still emitting {emitted})"
             );
+        }
+    }
+
+    /// One key of each root that tells who holds a blob, as crashes leave it.
+    #[tokio::test]
+    async fn command_run_audits_the_holds_of_a_switched_store() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = scrub_config(&temp_dir.path().to_string_lossy());
+        let seed = Command::try_new(&options(/* dry_run= */ true, 2), &config)
+            .await
+            .unwrap();
+        switch_to_in_place_blobs(&seed.metadata_store).await;
+        let namespace = Namespace::try_new("test-repo/app").unwrap();
+        let blob = Digest::sha256_of_bytes(b"blob");
+        let nonce = UniqueId::at(Utc::now() - TimeDelta::days(1));
+        let id = GrantId::Unique(nonce);
+        let manifest = Digest::sha256_of_bytes(b"never stored");
+        let condemned = OwnEntry::Condemned { id, nonce };
+        let use_entry = UseEntry { manifest, nonce };
+        let keys = [
+            format!("{}/{condemned}", blob.own_namespace_dir(&namespace)),
+            format!("{}/{use_entry}", blob.use_namespace_dir(&namespace)),
+        ];
+        let objects = seed.metadata_store.object_store();
+        for key in &keys {
+            objects.put(key, Bytes::new()).await.unwrap();
+        }
+
+        let mut command = Command::try_new(&options(/* dry_run= */ false, 4), &config)
+            .await
+            .unwrap();
+        command.run().await.unwrap();
+
+        for key in &keys {
+            assert!(!objects.exists(key).await.unwrap(), "{key} is a leftover");
         }
     }
 
@@ -313,9 +359,9 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             let root = temp_dir.path().to_string_lossy().to_string();
             let config = scrub_config(&root);
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
-            let seed = Command::new(&options(true, 1), &config).await.unwrap();
+            let seed = Command::try_new(&options(true, 1), &config).await.unwrap();
             seed_manifest(&seed.blob_store, &seed.metadata_store, &namespace).await;
             seed.metadata_store
                 .object_store()
@@ -323,7 +369,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut command = Command::new(&options(false, concurrency), &config)
+            let mut command = Command::try_new(&options(false, concurrency), &config)
                 .await
                 .unwrap();
             command.run().await.unwrap();

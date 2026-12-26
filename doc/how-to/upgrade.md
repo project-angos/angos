@@ -1088,6 +1088,14 @@ configuration; it names the first unknown key it meets. Correct or remove each
 one. `[metadata_store]` keeps accepting its retired keys, and the registry skips
 a `[scanner]` section.
 
+### Manifests Are Served Inline
+
+Angos now also stores the body of each manifest it receives in the metadata
+store, and answers a download by digest from there, in one request fewer for the
+client. `enable_manifest_redirect` has no effect on these manifests: it only
+allows a redirect to the ones that older versions stored. The metadata store
+grows by the size of each manifest, a few kilobytes. No action is required.
+
 ### Scanner Tokens Are Required (Breaking Change)
 
 The scanner service refuses to start without `[scanner] token`, and the
@@ -1191,3 +1199,52 @@ stores.
 
 Raise the client's chunk size to `multipart_part_size`, or lower
 `multipart_part_size` to the client's chunk size, 5 MiB at the least.
+
+### Going Back to 1.14
+
+Angos 1.15 writes the storage layout of 1.14 unless you set
+[`[global] in_place_blobs`](../reference/configuration.md#in_place_blobs), so you
+can put 1.14 back at any moment, and run both versions on one store. An
+`angos scrub` of 1.14 moves two kinds of keys it does not know to
+`_lost_and_found/`:
+
+- `v2/layers/<digest>/listing.json.gz`, the listing of an image layer. Back on
+  1.15, Angos indexes the layer again when someone opens it, or when you run
+  `angos reconcile index`.
+- `_uploads/<uuid>/chunk/<offset>` and `_uploads/<uuid>/takeover/<offset>.<n>`,
+  which keep two requests from writing one chunk of an upload. The upload still
+  finishes, on either version.
+
+1.14 ignores `signing_secret` and signs event webhooks with `token` again, so
+let your receivers accept the old signature for as long as you may go back. It
+also refuses `angos reconcile index --concurrency`: remove the option from your
+scheduled runs.
+
+### Switching to Blobs in Place
+
+[`[global] in_place_blobs`](../reference/configuration.md#in_place_blobs), off by
+default, makes Angos write a layer once instead of copying it when the upload
+ends, and makes the servers free unused layers while they serve. The switch is
+permanent for the store. 1.14 cannot use the store any more, and only a backup
+from before the switch takes you back.
+
+1. Run 1.15 in every process that uses the store: the servers, the workers, and
+   the scheduled `scrub`, `prune` and `reconcile` runs. Leave the option off until
+   you are sure that you do not need 1.14 any more.
+2. Give all of them the same `query_timeout`, `query_timeout_grace_period`,
+   `presign_ttl_secs`, `operation_timeout_secs` and
+   [`gc_window_secs`](../reference/configuration.md#global-options-global), and set
+   the last one above your longest push.
+3. Back up the blob store and the metadata store, both at the same moment.
+4. Set `in_place_blobs = true` everywhere. The first process that reads it
+   switches the store, and the others follow within a minute.
+   [`angos_storage_layout_switched`](../reference/metrics.md#angos_storage_layout_switched)
+   is then `1` on every server.
+5. Run `angos scrub` once, to free the layers of the manifests that you deleted
+   before the switch. The servers free the others
+   [by themselves](run-storage-maintenance.md#on-a-store-that-keeps-blobs-in-place).
+
+Never run a 1.14 process on the store after the switch, `angos scrub` least of
+all: it moves the new keys away and can delete layers that images use. The
+[reference of the option](../reference/configuration.md#in_place_blobs) tells how to
+go back to the backup of step 3.

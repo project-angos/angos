@@ -1,4 +1,4 @@
-use std::io;
+use std::io::Error as IoError;
 
 use hyper::StatusCode;
 use hyper::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
@@ -259,7 +259,7 @@ fn registry_failures() -> Vec<(registry::Error, u16, &'static str, Option<&'stat
         ),
         // A typed variant routes to a generic 500 with its detail left in the log.
         (
-            registry::Error::Io(io::Error::other("disk full")),
+            registry::Error::Io(IoError::other("disk full")),
             500,
             "INTERNAL_ERROR",
             None,

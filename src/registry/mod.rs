@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{instrument, warn};
 
 pub mod admin;
@@ -11,15 +11,22 @@ mod angos_extension;
 pub mod blob;
 pub mod blob_ownership;
 pub mod blob_store;
+pub mod collector;
 pub mod content_discovery;
 mod error;
 #[cfg(test)]
 mod event_emission_tests;
+pub mod holding;
+#[cfg(test)]
+mod in_place_tests;
+#[cfg(test)]
+mod interrupted_upload_tests;
 pub mod keys;
 pub mod layers;
 pub mod manifest;
 pub mod metadata_store;
 pub mod pagination;
+pub mod push;
 pub mod repository;
 pub mod repository_resolver;
 pub mod s3_connection;
@@ -39,6 +46,7 @@ use crate::jobs::store::{Error as JobError, JobEnvelope, JobStore};
 use crate::metrics_provider::metrics_provider;
 use crate::registry::admin::ManifestAnalysis;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::collector::Collector;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
 pub use error::Error;
@@ -101,13 +109,16 @@ impl RegistryConfig {
 }
 
 /// One lock per manifest a pull-through miss or refresh is fetching.
-type ManifestFetches = AsyncMutex<HashMap<(Namespace, Reference), Weak<AsyncMutex<()>>>>;
+type ManifestFetches = Mutex<HashMap<(Namespace, Reference), Weak<Mutex<()>>>>;
 
 pub struct Registry {
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
     resolver: Arc<RepositoryResolver>,
     config: RegistryConfig,
+    /// What gives and takes back the grants of the in-place layout. Requests
+    /// queue its steps, whoever runs them.
+    collector: Collector,
     /// The revision listing's manifest analyses, keyed by digest.
     manifest_analyses: Mutex<HashMap<Digest, Arc<ManifestAnalysis>>>,
     /// Where a flood of gzipped-layer reads queues instead of taking every
@@ -180,14 +191,20 @@ impl Registry {
         resolver: Arc<RepositoryResolver>,
         config: RegistryConfig,
     ) -> Arc<Self> {
+        let collector = Collector::new(
+            blob_store.clone(),
+            metadata_store.clone(),
+            config.job_queue.clone(),
+        );
         Arc::new(Self {
             blob_store,
             metadata_store,
             resolver,
             config,
+            collector,
             manifest_analyses: Mutex::new(HashMap::new()),
             decodes: Arc::new(Semaphore::new(layers::CONCURRENT_DECODES)),
-            manifest_fetches: AsyncMutex::default(),
+            manifest_fetches: Mutex::default(),
         })
     }
 
@@ -334,7 +351,7 @@ mod immutable_tag_tests {
         let registry = Registry::new(
             Arc::new(BlobStore::new(object, None)),
             metadata_store.clone(),
-            Arc::new(RepositoryResolver::new(Arc::new(repositories)).expect("test resolver")),
+            Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).expect("test resolver")),
             RegistryConfig {
                 global_immutable_tags,
                 global_immutable_tags_exclusions: patterns(global_exclusions),
@@ -352,11 +369,11 @@ mod immutable_tag_tests {
     }
 
     fn repository_of(registry: &Registry) -> Option<&Repository> {
-        registry.repository_for_namespace(&Namespace::new("myrepo/app").unwrap())
+        registry.repository_for_namespace(&Namespace::try_new("myrepo/app").unwrap())
     }
 
     fn tag(name: &str) -> Tag {
-        Tag::new(name).unwrap()
+        Tag::try_new(name).unwrap()
     }
 
     #[tokio::test]

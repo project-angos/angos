@@ -11,7 +11,7 @@ const SHA256_EMPTY: &str =
     "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 fn ns() -> Namespace {
-    Namespace::new("test").unwrap()
+    Namespace::try_new("test").unwrap()
 }
 
 fn digest() -> Digest {
@@ -57,7 +57,7 @@ fn every_action() -> Vec<(&'static str, Action)> {
         ("delete-blob", Action::DeleteBlob { namespace: ns(), digest: digest() }),
         ("get-manifest", Action::GetManifest { namespace: ns(), reference: reference() }),
         ("get-manifest", Action::HeadManifest { namespace: ns(), reference: reference() }),
-        ("put-manifest", Action::PutManifest { namespace: ns(), target: ManifestPutTarget::Tag(Tag::new("v1.0.0").unwrap()) }),
+        ("put-manifest", Action::PutManifest { namespace: ns(), target: ManifestPutTarget::Tag(Tag::try_new("v1.0.0").unwrap()) }),
         ("delete-manifest", Action::DeleteManifest { namespace: ns(), reference: reference() }),
         ("get-referrers", Action::GetReferrer { namespace: ns(), digest: digest(), artifact_type: None, last: None }),
         ("list-revisions", Action::ListRevisions { namespace: ns() }),
@@ -126,7 +126,7 @@ fn cel_payload_shape() {
         (
             Action::PutManifest {
                 namespace: ns(),
-                target: ManifestPutTarget::Tag(Tag::new("latest").unwrap()),
+                target: ManifestPutTarget::Tag(Tag::try_new("latest").unwrap()),
             },
             json!({"action": "put-manifest", "namespace": "test", "tags": ["latest"]}),
         ),
@@ -135,7 +135,7 @@ fn cel_payload_shape() {
                 namespace: ns(),
                 target: ManifestPutTarget::Digest {
                     digest: digest(),
-                    tags: vec![Tag::new("v1").unwrap(), Tag::new("v2").unwrap()],
+                    tags: vec![Tag::try_new("v1").unwrap(), Tag::try_new("v2").unwrap()],
                 },
             },
             json!({"action": "put-manifest", "namespace": "test", "digest": SHA256_EMPTY, "tags": ["v1", "v2"]}),
@@ -165,7 +165,7 @@ fn accessors_follow_the_action_kind() {
         (Action::PutUpload { namespace: ns(), digest: d.clone(), session_id: session() }, true, Some(&d), true),
         (Action::GetBlob { namespace: ns(), digest: d.clone() }, true, Some(&d), false),
         (Action::DeleteBlob { namespace: ns(), digest: d.clone() }, true, Some(&d), false),
-        (Action::PutManifest { namespace: ns(), target: ManifestPutTarget::Tag(Tag::new("v1").unwrap()) }, true, None, true),
+        (Action::PutManifest { namespace: ns(), target: ManifestPutTarget::Tag(Tag::try_new("v1").unwrap()) }, true, None, true),
     ];
 
     for (action, has_namespace, digest, is_push) in &cases {

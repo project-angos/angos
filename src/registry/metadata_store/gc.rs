@@ -267,6 +267,7 @@ mod tests {
 
     use bytes::Bytes;
     use chrono::{TimeDelta, Utc};
+    use serde_json::json;
     use tokio::join;
     use tokio::time::sleep;
     use uuid::Uuid;
@@ -299,7 +300,7 @@ mod tests {
     async fn collector_never_reclaims_a_referenced_blob() {
         let case = FSRegistryTestCase::new();
         let store = case.metadata_store();
-        let namespace = Namespace::new("gc-referenced").unwrap();
+        let namespace = Namespace::try_new("gc-referenced").unwrap();
         let digest = put_blob_direct(&case.blob_store(), b"gc-referenced-bytes").await;
         store
             .insert_reference(&namespace, &digest, &LinkKind::Blob(digest.clone()))
@@ -538,7 +539,7 @@ mod tests {
     async fn a_guarded_grant_fails_closed_while_a_run_covers_present_bytes() {
         let case = FSRegistryTestCase::new();
         let store = case.metadata_store();
-        let namespace = Namespace::new("gc-blocked-grant").unwrap();
+        let namespace = Namespace::try_new("gc-blocked-grant").unwrap();
         let digest = put_blob_direct(&case.blob_store(), b"gc-blocked-grant-bytes").await;
 
         let claim = store.gc_claim(&digest, &digest).await.unwrap();
@@ -572,7 +573,7 @@ mod tests {
     #[tokio::test]
     async fn a_guarded_grant_never_returns_a_reclaimed_blob() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("gc-mount").unwrap();
+        let namespace = Namespace::try_new("gc-mount").unwrap();
         let digest = put_blob_direct(&case.blob_store(), b"gc-mount-bytes").await;
 
         // The sweep wins the race.
@@ -599,11 +600,11 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
         let store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/torn-push").unwrap();
+        let namespace = Namespace::try_new("test-repo/torn-push").unwrap();
 
         let config_digest = upload_blob(registry, &namespace, br#"{"torn":true}"#).await;
-        let media_type = MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap();
-        let content = serde_json::to_vec(&serde_json::json!({
+        let media_type = MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap();
+        let content = serde_json::to_vec(&json!({
             "schemaVersion": 2,
             "mediaType": media_type,
             "config": {
@@ -617,7 +618,7 @@ mod tests {
         let digest = put_manifest_direct(
             registry,
             &namespace,
-            &Reference::Tag(Tag::new("latest").unwrap()),
+            &Reference::Tag(Tag::try_new("latest").unwrap()),
             Some(&media_type),
             &content,
         )
@@ -628,12 +629,12 @@ mod tests {
         // Rewind wave D.
         store
             .object_store()
-            .delete_prefix(&namespace.tag_entry_dir(&Tag::new("latest").unwrap()))
+            .delete_prefix(&namespace.tag_entry_dir(&Tag::try_new("latest").unwrap()))
             .await
             .unwrap();
         assert!(
             store
-                .read_link(&namespace, &LinkKind::Tag(Tag::new("latest").unwrap()))
+                .read_link(&namespace, &LinkKind::Tag(Tag::try_new("latest").unwrap()))
                 .await
                 .is_err(),
             "without its wave-D entry the tag must read as absent"
@@ -669,11 +670,11 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
         let store = case.metadata_store();
-        let namespace = Namespace::new("gc-writer-push").unwrap();
+        let namespace = Namespace::try_new("gc-writer-push").unwrap();
 
         let config_digest = upload_blob(registry, &namespace, br#"{"gc":true}"#).await;
-        let media_type = MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap();
-        let content = serde_json::to_vec(&serde_json::json!({
+        let media_type = MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap();
+        let content = serde_json::to_vec(&json!({
             "schemaVersion": 2,
             "mediaType": media_type,
             "config": {
@@ -684,7 +685,7 @@ mod tests {
             "layers": []
         }))
         .unwrap();
-        let reference = Reference::Tag(Tag::new("latest").unwrap());
+        let reference = Reference::Tag(Tag::try_new("latest").unwrap());
 
         let claim = store
             .gc_claim(&config_digest, &config_digest)
@@ -727,7 +728,7 @@ mod tests {
             case.metadata_store().object_store().clone(),
             Settings::default(),
         );
-        let namespace = Namespace::new("gc-repush").unwrap();
+        let namespace = Namespace::try_new("gc-repush").unwrap();
         let digest = Digest::sha256_of_bytes(b"gc-repushed-manifest");
         let link = LinkKind::Digest(digest.clone());
         let pins = [(digest.clone(), link.clone())];
@@ -749,6 +750,42 @@ mod tests {
                 .is_some_and(|links| links.contains(&link)),
             "the keys the run swept must be written again"
         );
+    }
+
+    /// The run deletes the manifest's own bytes along with the keys, so a push
+    /// that waits it out must store them after the wait.
+    #[tokio::test]
+    async fn a_push_that_waits_out_a_run_keeps_its_manifest() {
+        let case = FSRegistryTestCase::new();
+        let store = case.metadata_store();
+        let blobs = case.blob_store();
+        let namespace = Namespace::try_new("gc-repush-body").unwrap();
+        let content = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+        let digest = Digest::sha256_of_bytes(content);
+        let (tag, media_type) = (Tag::try_new("v1").unwrap(), MediaType::oci_index());
+        let reference = Reference::Tag(tag);
+
+        let claim = store.gc_claim(&digest, &digest).await.unwrap();
+        let (pushed, ()) = join!(
+            put_manifest_direct(
+                case.registry(),
+                &namespace,
+                &reference,
+                Some(&media_type),
+                content,
+            ),
+            async {
+                while store.read_blob_index(&digest).await.is_err() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                let _ = blobs.delete_blob(&digest).await;
+                store.delete_blob_references(&digest).await.unwrap();
+                store.gc_release(claim).await.unwrap();
+            }
+        );
+
+        pushed.expect("a push must outlast a finished run's marker");
+        assert!(blobs.read(&digest).await.is_ok(), "the tag names no bytes");
     }
 
     /// The marker's TTL is clamped, so a grace period no chrono duration can hold

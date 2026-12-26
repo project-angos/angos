@@ -31,7 +31,7 @@ struct AuthorizerRepository {
 }
 
 impl Authorizer {
-    pub fn new(config: &Configuration) -> Result<Self, Error> {
+    pub fn try_new(config: &Configuration) -> Result<Self, Error> {
         let global_access_policy = AccessPolicy::new(config.global.access_policy.clone());
 
         let webhook_authorizers = build_webhooks(config)?;

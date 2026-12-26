@@ -13,6 +13,7 @@ use angos_oci::{Content, Descriptor, Digest, Manifest, MediaType, Namespace, cli
 use angos_oci_service::{Referrers, Tags};
 use angos_storage::Page;
 
+use crate::registry::manifest::{read_manifest, read_manifest_body};
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry, Repository};
 use crate::scan::SCAN_ANNOTATION_PREFIX;
@@ -311,12 +312,12 @@ impl Registry {
         else {
             return Vec::new();
         };
-        let Ok(body) = self.blob_store.read(&link.target).await else {
-            return Vec::new();
-        };
-
-        match Manifest::from_slice(&body).map(|index| index.content) {
-            Ok(Content::Index { manifests }) => manifests,
+        let (metadata_store, blob_store) = (&self.metadata_store, &self.blob_store);
+        match read_manifest(metadata_store, blob_store, namespace, &link.target).await {
+            Ok(Some(Manifest {
+                content: Content::Index { manifests },
+                ..
+            })) => manifests,
             _ => Vec::new(),
         }
     }
@@ -345,8 +346,7 @@ impl Registry {
     }
 
     /// One referrer entry as an OCI [`Descriptor`]: the cached link descriptor
-    /// when that answers the `artifact_type` filter, else the manifest read
-    /// through the blob store, where manifest bodies live.
+    /// when that answers the `artifact_type` filter, else the manifest's.
     pub async fn resolve_referrer_descriptor(
         &self,
         namespace: &Namespace,
@@ -376,7 +376,9 @@ impl Registry {
             }
         }
 
-        let data = match self.blob_store.read(&manifest_digest).await {
+        let (metadata_store, blob_store) = (&self.metadata_store, &self.blob_store);
+        let body = read_manifest_body(metadata_store, blob_store, namespace, &manifest_digest);
+        let data = match body.await {
             Ok(data) => data,
             Err(e) => {
                 warn!("Failed to read referrer manifest {manifest_digest}: {e}");
@@ -509,13 +511,18 @@ mod tests {
     async fn test_list_tag_entries() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::new("test-repo").unwrap();
+            let namespace = Namespace::try_new("test-repo").unwrap();
 
             let test_content = b"test content";
             let test_digest = put_blob_direct(&registry.blob_store, test_content).await;
             let ops: Vec<(LinkKind, Digest)> = ["latest", "v1.0", "v2.0"]
                 .iter()
-                .map(|&tag| (LinkKind::Tag(Tag::new(tag).unwrap()), test_digest.clone()))
+                .map(|&tag| {
+                    (
+                        LinkKind::Tag(Tag::try_new(tag).unwrap()),
+                        test_digest.clone(),
+                    )
+                })
                 .collect();
             seed_links(&registry.metadata_store, &namespace, &ops)
                 .await
@@ -569,11 +576,14 @@ mod tests {
         let registry = test_case.registry();
         let digest = put_blob_direct(&registry.blob_store, b"visible").await;
         for i in 0..10 {
-            let namespace = Namespace::new(&format!("vis-{i:02}")).unwrap();
+            let namespace = Namespace::try_new(&format!("vis-{i:02}")).unwrap();
             seed_links(
                 &registry.metadata_store,
                 &namespace,
-                &[(LinkKind::Tag(Tag::new("latest").unwrap()), digest.clone())],
+                &[(
+                    LinkKind::Tag(Tag::try_new("latest").unwrap()),
+                    digest.clone(),
+                )],
             )
             .await
             .unwrap();
@@ -642,11 +652,14 @@ mod tests {
         let digest = put_blob_direct(&registry.blob_store, blob_content).await;
 
         for ns_str in &namespaces {
-            let ns = Namespace::new(ns_str).unwrap();
+            let ns = Namespace::try_new(ns_str).unwrap();
             seed_links(
                 &registry.metadata_store,
                 &ns,
-                &[(LinkKind::Tag(Tag::new("latest").unwrap()), digest.clone())],
+                &[(
+                    LinkKind::Tag(Tag::try_new("latest").unwrap()),
+                    digest.clone(),
+                )],
             )
             .await
             .unwrap();
@@ -693,7 +706,7 @@ mod tests {
 
         let result = registry
             .handle_list_tags(ListTagsRequest {
-                namespace: Namespace::new("no-such-repo/no-such-image").unwrap(),
+                namespace: Namespace::try_new("no-such-repo/no-such-image").unwrap(),
                 n: None,
                 last: None,
             })
@@ -711,7 +724,7 @@ mod tests {
     async fn list_tag_entries_serves_a_namespace_whose_tags_are_gone() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = Namespace::new("test-repo").unwrap();
+        let namespace = Namespace::try_new("test-repo").unwrap();
 
         let digest = put_blob_direct(&registry.blob_store, b"revision body").await;
         seed_links(
@@ -745,7 +758,7 @@ mod tests {
     }
 
     fn referrer_namespace() -> Namespace {
-        Namespace::new("test-repo").unwrap()
+        Namespace::try_new("test-repo").unwrap()
     }
 
     fn descriptor_with(artifact_type: Option<&str>, manifest_digest: &Digest) -> Descriptor {
@@ -777,7 +790,7 @@ mod tests {
             ..Default::default()
         };
         let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-        Repository::new(
+        Repository::try_new(
             "mirror",
             &config,
             &cache_backend,
@@ -982,7 +995,7 @@ mod tests {
     async fn list_referrers_merges_the_upstream_listing() {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
-        let namespace = Namespace::new("mirror/app").unwrap();
+        let namespace = Namespace::try_new("mirror/app").unwrap();
         let cached = Digest::sha256_of_bytes(b"cached referrer");
         create_referrer_link(
             &registry.metadata_store,
@@ -1028,7 +1041,7 @@ mod tests {
     async fn only_a_referrer_record_lists_report_annotations() {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
-        let namespace = Namespace::new("mirror/app").unwrap();
+        let namespace = Namespace::try_new("mirror/app").unwrap();
         let subject = subject();
         let report = HashMap::from([("io.angos.scan.critical".to_string(), "0".to_string())]);
         let reported = |digest: &Digest| Descriptor {
@@ -1107,7 +1120,7 @@ mod tests {
     async fn list_referrers_serves_the_cache_when_the_upstream_fails() {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
-        let namespace = Namespace::new("mirror/app").unwrap();
+        let namespace = Namespace::try_new("mirror/app").unwrap();
         let cached = Digest::sha256_of_bytes(b"cached referrer");
         create_referrer_link(
             &registry.metadata_store,
@@ -1375,7 +1388,7 @@ mod tests {
     async fn test_list_referrers() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let subject = Digest::sha256_of_bytes(b"base manifest content");
 
             let mut expected = Vec::new();
@@ -1427,7 +1440,7 @@ mod tests {
     async fn test_list_referrers_with_stored_descriptor() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-stored-descriptor").unwrap();
+            let namespace = &Namespace::try_new("test-stored-descriptor").unwrap();
             let base_digest = Digest::sha256_of_bytes(b"base manifest content");
             let referrer_digest = Digest::sha256_of_bytes(b"never stored");
             let descriptor = Descriptor {

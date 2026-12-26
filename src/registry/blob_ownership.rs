@@ -8,6 +8,7 @@ use angos_oci::{Digest, Namespace, UploadSessionId};
 
 use crate::registry::Error;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::keys::Placement;
 use crate::registry::metadata_store::MetadataStore;
 
 /// Promote the upload session's staged bytes to the canonical blob path and
@@ -46,7 +47,13 @@ pub async fn promote_and_grant(
         Err(error) => return Err(error),
     }
     blob_store
-        .complete_upload(namespace, session_key, digest, hashed_size)
+        .complete_upload(
+            namespace,
+            session_key,
+            digest,
+            hashed_size,
+            Placement::Digest,
+        )
         .await?;
     metadata_store.grant(namespace, digest).await
 }

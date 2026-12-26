@@ -93,7 +93,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         blob_store: blob_backend,
         metadata_store,
         repositories,
-    } = bootstrap::maintenance_context(config).await?;
+    } = bootstrap::maintenance_context(config, options.dry_run).await?;
 
     let checker = RetentionChecker::new(
         blob_backend.clone(),

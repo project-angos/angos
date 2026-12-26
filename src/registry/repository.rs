@@ -64,7 +64,7 @@ fn build_client(
     let target_namespace = if prefix.is_empty() {
         None
     } else {
-        Some(Namespace::new(&prefix).map_err(|e| {
+        Some(Namespace::try_new(&prefix).map_err(|e| {
             Error::Initialization(format!(
                 "repository '{repo_name}' has a url path '{prefix}' that is not a valid namespace prefix: {e}"
             ))
@@ -246,13 +246,13 @@ impl Repository {
         Err(fallback)
     }
 
-    pub async fn new(
+    pub async fn try_new(
         name: &str,
         config: &Config,
         cache: &Arc<Cache>,
         max_manifest_size_bytes: usize,
     ) -> Result<Self, Error> {
-        let name = Namespace::new(name).map_err(|e| {
+        let name = Namespace::try_new(name).map_err(|e| {
             Error::Initialization(format!(
                 "repository name '{name}' is not a valid namespace: {e}"
             ))
@@ -417,6 +417,7 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
+    use tempfile::tempdir;
     use tokio::io::AsyncReadExt;
     use tokio::time::timeout;
     use wiremock::matchers::{method, path};
@@ -480,7 +481,7 @@ mod tests {
         };
 
         assert!(matches!(
-            Repository::new("repo", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES).await,
+            Repository::try_new("repo", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES).await,
             Err(Error::Initialization(_))
         ));
     }
@@ -509,9 +510,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        let repository = Repository::new("local", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES)
-            .await
-            .unwrap();
+        let repository =
+            Repository::try_new("local", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES)
+                .await
+                .unwrap();
         (repository, first, second)
     }
 
@@ -523,7 +525,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = Repository::new("repo", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES)
+        let error = Repository::try_new("repo", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES)
             .await
             .err()
             .expect("duplicate downstream name must be rejected");
@@ -546,7 +548,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = Repository::new("repo", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES)
+        let error = Repository::try_new("repo", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES)
             .await
             .err()
             .expect("empty downstream name must be rejected");
@@ -561,8 +563,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn new_loads_upstream_tls_files_on_single_worker_runtime() {
-        let tmp_dir = tempfile::tempdir().unwrap();
+    async fn try_new_loads_upstream_tls_files_on_single_worker_runtime() {
+        let tmp_dir = tempdir().unwrap();
         let ca_bundle_path = tmp_dir.path().join("ca.pem");
         fs::write(&ca_bundle_path, ca_bundle_pem()).unwrap();
 
@@ -580,7 +582,7 @@ mod tests {
 
         let repository = timeout(
             Duration::from_secs(2),
-            Repository::new("test", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES),
+            Repository::try_new("test", &config, &cache, DEFAULT_MAX_MANIFEST_SIZE_BYTES),
         )
         .await
         .unwrap()
@@ -592,8 +594,8 @@ mod tests {
     /// probe with no digest, which reads as a mismatch, instead of failing it.
     #[tokio::test]
     async fn upstream_omitting_the_digest_header_answers_without_a_digest() {
-        let reference = Reference::Tag(Tag::new("latest").unwrap());
-        let namespace = Namespace::new("local/repo").unwrap();
+        let reference = Reference::Tag(Tag::try_new("latest").unwrap());
+        let namespace = Namespace::try_new("local/repo").unwrap();
 
         let (repo, _first, _second) = fallback_repository(
             "HEAD",
@@ -615,8 +617,8 @@ mod tests {
     /// manifest alike.
     #[tokio::test]
     async fn an_upstream_that_cannot_answer_is_unavailable_not_a_miss() {
-        let reference = Reference::Tag(Tag::new("latest").unwrap());
-        let namespace = Namespace::new("local/repo").unwrap();
+        let reference = Reference::Tag(Tag::try_new("latest").unwrap());
+        let namespace = Namespace::try_new("local/repo").unwrap();
 
         let (repo, _first, _second) =
             fallback_repository("HEAD", MANIFEST_PATH, ResponseTemplate::new(503)).await;
@@ -645,8 +647,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_fallback_to_second_upstream() {
-        let reference = Reference::Tag(Tag::new("latest").unwrap());
-        let namespace = Namespace::new("local/repo").unwrap();
+        let reference = Reference::Tag(Tag::try_new("latest").unwrap());
+        let namespace = Namespace::try_new("local/repo").unwrap();
 
         let (repo, _first, _second) = fallback_repository(
             "HEAD",
@@ -712,8 +714,8 @@ mod tests {
     /// Every upstream answering a miss is a miss, under the operation's own code.
     #[tokio::test]
     async fn every_upstream_missing_is_unknown() {
-        let namespace = Namespace::new("local/repo").unwrap();
-        let reference = Reference::Tag(Tag::new("latest").unwrap());
+        let namespace = Namespace::try_new("local/repo").unwrap();
+        let reference = Reference::Tag(Tag::try_new("latest").unwrap());
 
         let (repo, _first, _second) =
             fallback_repository("HEAD", MANIFEST_PATH, ResponseTemplate::new(404)).await;

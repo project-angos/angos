@@ -4,12 +4,12 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::debug;
 
 use angos_oci::{Digest, Namespace, Reference, Tag};
@@ -20,6 +20,7 @@ use crate::jobs::store::{Error, JobEnvelope, JobHandler};
 use crate::metrics_provider::metrics_provider;
 use crate::registry::Error as MetadataStoreError;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::manifest::read_manifest_body;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::replication::pipeline::{self, PushContext, PushOutcome};
@@ -151,7 +152,7 @@ const MAX_ATTEMPTS: u32 = 24;
 fn envelope(job: &ReplicationJob, lock_key: &str) -> Result<JobEnvelope, Error> {
     Ok(JobEnvelope {
         max_attempts: Some(MAX_ATTEMPTS),
-        ..JobEnvelope::new(Queue::Replication, job.kind(), lock_key, job)?
+        ..JobEnvelope::try_new(Queue::Replication, job.kind(), lock_key, job)?
     })
 }
 
@@ -354,7 +355,9 @@ impl ReplicationJobHandler {
         // last-writer-wins compares against the digest actually sent; a tag-less
         // push has no local timestamp, so the payload value carries through.
         let source_ts = created_at.or(target.source_ts);
-        let body = self.blob_store.read(&digest).await.map_err(|e| {
+        let (metadata_store, blob_store) = (&self.metadata_store, &self.blob_store);
+        let body = read_manifest_body(metadata_store, blob_store, namespace, &digest);
+        let body = body.await.map_err(|e| {
             Error::Execution(format!("failed to read local manifest '{digest}': {e}"))
         })?;
         let ctx = PushContext {
@@ -385,7 +388,7 @@ impl JobHandler for ReplicationJobHandler {
         let semaphore = self
             .running
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .await
             .entry(downstream.to_owned())
             .or_insert_with(|| Arc::new(Semaphore::new(self.jobs_per_downstream.get())))
             .clone();

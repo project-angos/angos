@@ -1,6 +1,6 @@
 //! Tracing capture for tests that assert on emitted log lines.
 
-use std::io::{self, Write};
+use std::io::{Error, Write};
 use std::sync::{Arc, Mutex};
 
 use tracing_subscriber::fmt::MakeWriter;
@@ -24,12 +24,12 @@ impl LogCapture {
 }
 
 impl Write for LogCapture {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
         self.0.lock().unwrap().extend_from_slice(buf);
         Ok(buf.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> Result<(), Error> {
         Ok(())
     }
 }
