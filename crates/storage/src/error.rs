@@ -9,7 +9,7 @@ pub enum Error {
     #[error("object not found")]
     NotFound,
 
-    /// Another append already took this offset of the upload.
+    /// Another append, or a finish, already took this offset of the upload.
     #[error("upload offset already taken")]
     UploadConflict,
 

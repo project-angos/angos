@@ -12,8 +12,8 @@ use futures_util::stream;
 pub use memory::MemoryStore;
 
 use crate::{
-    BoxedReader, ByteStream, ChildrenPage, Error, MultipartUploadPage, ObjectMeta, ObjectStore,
-    Page,
+    BoxedReader, ByteStream, ChildrenPage, Claim, Error, IsCurrent, MultipartUploadPage,
+    ObjectMeta, ObjectStore, Page, UploadProgress, UploadTarget,
 };
 
 /// Single-frame [`ByteStream`] over `body`.
@@ -62,6 +62,18 @@ pub enum StoreOp<'a> {
     AbortUpload {
         key: &'a str,
     },
+    AppendUpload {
+        key: &'a str,
+    },
+    FinishUpload {
+        key: &'a str,
+    },
+    CancelUpload {
+        key: &'a str,
+    },
+    DiscardUpload {
+        key: &'a str,
+    },
     ListMultipartUploads,
 }
 
@@ -92,7 +104,11 @@ impl StoreOp<'_> {
             | StoreOp::Head { key }
             | StoreOp::WriteUpload { key }
             | StoreOp::CompleteUpload { key }
-            | StoreOp::AbortUpload { key } => Some(key),
+            | StoreOp::AbortUpload { key }
+            | StoreOp::AppendUpload { key }
+            | StoreOp::FinishUpload { key }
+            | StoreOp::CancelUpload { key }
+            | StoreOp::DiscardUpload { key } => Some(key),
             StoreOp::DeletePrefix { prefix }
             | StoreOp::List { prefix }
             | StoreOp::ListChildren { prefix } => Some(prefix),
@@ -218,6 +234,52 @@ impl<H: StoreHook> ObjectStore for HookedStore<H> {
     async fn abort_upload(&self, key: &str) -> Result<(), Error> {
         self.hook.before(StoreOp::AbortUpload { key }).await?;
         self.inner.abort_upload(key).await
+    }
+
+    async fn append_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        body: ByteStream,
+        len: Option<u64>,
+        current: &IsCurrent<'_>,
+    ) -> Result<Option<(UploadProgress, Claim)>, Error> {
+        self.hook
+            .before(StoreOp::AppendUpload { key: target.key })
+            .await?;
+        self.inner
+            .append_upload(target, progress, body, len, current)
+            .await
+    }
+
+    async fn finish_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        current: &IsCurrent<'_>,
+    ) -> Result<(), Error> {
+        self.hook
+            .before(StoreOp::FinishUpload { key: target.key })
+            .await?;
+        self.inner.finish_upload(target, progress, current).await
+    }
+
+    async fn cancel_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+    ) -> Result<(), Error> {
+        self.hook
+            .before(StoreOp::CancelUpload { key: target.key })
+            .await?;
+        self.inner.cancel_upload(target, progress).await
+    }
+
+    async fn discard_upload(&self, target: UploadTarget<'_>) -> Result<(), Error> {
+        self.hook
+            .before(StoreOp::DiscardUpload { key: target.key })
+            .await?;
+        self.inner.discard_upload(target).await
     }
 
     async fn list_multipart_uploads(

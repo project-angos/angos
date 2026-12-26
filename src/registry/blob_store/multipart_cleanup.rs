@@ -123,8 +123,9 @@ mod tests {
     use bytes::Bytes;
 
     use angos_storage::{
-        BoxedReader, ByteStream, ChildrenPage, Error as StorageError, MultipartUploadPage,
-        ObjectMeta, ObjectStore, Page, PendingMultipartUpload,
+        BoxedReader, ByteStream, ChildrenPage, Claim, Error as StorageError, IsCurrent,
+        MultipartUploadPage, ObjectMeta, ObjectStore, Page, PendingMultipartUpload, UploadProgress,
+        UploadTarget,
     };
 
     use super::*;
@@ -241,6 +242,27 @@ mod tests {
             unimplemented!("not reached by orphan listing")
         }
         async fn abort_upload(&self, _key: &str) -> Result<(), StorageError> {
+            unimplemented!("not reached by orphan listing")
+        }
+        async fn append_upload(
+            &self,
+            _target: UploadTarget<'_>,
+            _progress: &UploadProgress,
+            _body: ByteStream,
+            _len: Option<u64>,
+            _current: &IsCurrent<'_>,
+        ) -> Result<Option<(UploadProgress, Claim)>, StorageError> {
+            unimplemented!("not reached by orphan listing")
+        }
+        async fn finish_upload(
+            &self,
+            _target: UploadTarget<'_>,
+            _progress: &UploadProgress,
+            _current: &IsCurrent<'_>,
+        ) -> Result<(), StorageError> {
+            unimplemented!("not reached by orphan listing")
+        }
+        async fn discard_upload(&self, _target: UploadTarget<'_>) -> Result<(), StorageError> {
             unimplemented!("not reached by orphan listing")
         }
     }

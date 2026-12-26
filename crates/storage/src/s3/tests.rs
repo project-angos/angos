@@ -1,17 +1,25 @@
 //! S3 backend tests, against a live rustfs at `ANGOS_TEST_S3_ENDPOINT`
 //! (default `http://127.0.0.1:9000`) unless they mock it.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::io::Error as IoError;
+use std::mem;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use angos_s3_client::test_util::{integration_config, mock_config};
+use angos_s3_client::test_util::{integration_config, mock_config, test_endpoint};
 use angos_s3_client::{
     Backend as S3Backend, BackendConfig as S3Config, Error as S3Error, UploadedPart,
 };
 use bytes::Bytes;
 use bytesize::ByteSize;
-use futures_util::{StreamExt, TryStreamExt, stream};
-use tokio::time::timeout;
+use futures_util::future::{join_all, ready};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+use tokio::{join, select, spawn, try_join};
 use uuid::Uuid;
 use wiremock::matchers::{method, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -20,17 +28,26 @@ use super::{
     MAX_PART_SIZE, MIN_PART_SIZE, PART_BUFFERS, PartPlan, next_part_number,
     plan_known_length_parts, staged_key,
 };
+use crate::claim::proof;
 use crate::s3::Backend;
 use crate::test_util::frame;
-use crate::tests::object_store_conformance;
-use crate::{ByteStream, ObjectStore, PresignedStore};
+use crate::tests::{
+    InPlaceUpload, in_place_upload_goes_on_after_a_death,
+    in_place_upload_is_finished_after_a_death, interrupted, object_store_conformance,
+};
+use crate::{ByteStream, Error, ObjectStore, PresignedStore, UploadProgress};
 
 fn backend() -> Backend {
     backend_with(false, ByteSize::mib(5).as_u64())
 }
 
 fn backend_with(uniform_parts: bool, part_size: u64) -> Backend {
+    backend_at(test_endpoint(), uniform_parts, part_size)
+}
+
+fn backend_at(endpoint: String, uniform_parts: bool, part_size: u64) -> Backend {
     let config = S3Config {
+        endpoint,
         multipart_copy_threshold: ByteSize::mib(5),
         multipart_copy_chunk_size: ByteSize::mib(5),
         multipart_part_size: ByteSize(part_size),
@@ -244,7 +261,7 @@ async fn upload_reads_its_body_under_a_part_buffer() {
 /// loading it, so it needs no part buffer, with or without a multipart.
 #[tokio::test]
 async fn complete_upload_takes_no_part_buffer() {
-    let store = backend_with(true, MIN_PART_SIZE);
+    let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
     for size in [3, MIN_PART_SIZE + 3] {
         let key = format!("up/complete-buffer/{}/data", Uuid::new_v4());
         let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
@@ -642,4 +659,634 @@ async fn list_children_bounds_on_the_bare_name_and_drops_the_named_child() {
         "the directory named by start_after must not be re-emitted"
     );
     assert_eq!(page.objects, vec!["v2".to_string()]);
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// `size` bytes, different at each offset for each `seed`.
+fn bytes(size: usize, seed: usize) -> Vec<u8> {
+    (0..=250).cycle().skip(seed).take(size).collect()
+}
+
+/// Sits between a [`Backend`] and the live S3, noting every request but the
+/// proofs that a holder lives which a slow machine makes due.
+struct Recorder {
+    address: SocketAddr,
+    requests: Arc<Mutex<Vec<String>>>,
+    /// The request whose next answer turns into another status once S3 applied
+    /// it.
+    losing: Arc<Mutex<Option<(String, u16)>>>,
+}
+
+impl Recorder {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let recorder = Self {
+            address: listener.local_addr().unwrap(),
+            requests: Arc::default(),
+            losing: Arc::default(),
+        };
+        let requests = recorder.requests.clone();
+        let losing = recorder.losing.clone();
+        let proved = Arc::default();
+        spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let endpoint = test_endpoint();
+                let server = TcpStream::connect(endpoint.strip_prefix("http://").unwrap())
+                    .await
+                    .unwrap();
+                let (from_client, mut to_client) = client.into_split();
+                let (mut from_server, to_server) = server.into_split();
+                let current = Arc::new(Mutex::new(String::new()));
+                let sent = record(
+                    from_client,
+                    to_server,
+                    requests.clone(),
+                    current.clone(),
+                    Arc::clone(&proved),
+                );
+                let losing = losing.clone();
+                let answered = async move {
+                    let mut buf = vec![0; 64 * 1024];
+                    loop {
+                        let read = from_server.read(&mut buf).await?;
+                        let lost = losing
+                            .lock()
+                            .unwrap()
+                            .take_if(|(losing, _)| *losing == *current.lock().unwrap());
+                        if let Some((_, status)) = &lost {
+                            let answer =
+                                format!("HTTP/1.1 {status} Lost\r\ncontent-length: 0\r\n\r\n");
+                            to_client.write_all(answer.as_bytes()).await?;
+                        } else {
+                            to_client.write_all(&buf[..read]).await?;
+                        }
+                        if lost.is_some() || read == 0 {
+                            return to_client.shutdown().await;
+                        }
+                    }
+                };
+                spawn(async move { try_join!(sent, answered) });
+            }
+        });
+        recorder
+    }
+
+    /// The requests since the last call: the method, the key under the test's
+    /// prefix without what a run makes up, and the names of the parameters.
+    fn take(&self) -> Vec<String> {
+        mem::take(&mut *self.requests.lock().unwrap())
+    }
+
+    /// Have the client told `status` instead: one that says nothing of what S3
+    /// did, or 503, by which S3 itself says that it did nothing.
+    fn lose_answer_of(&self, request: &str, status: u16) {
+        *self.losing.lock().unwrap() = Some((request.to_string(), status));
+    }
+}
+
+/// The client writes a request's head only once the last answer is in, so a
+/// head always starts a read.
+async fn record(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    requests: Arc<Mutex<Vec<String>>>,
+    last: Arc<Mutex<String>>,
+    proved: Arc<Mutex<Option<Instant>>>,
+) -> Result<(), IoError> {
+    let proof_length = format!("content-length: {}\r\n", proof().len());
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let read = from.read(&mut buf).await?;
+        if read == 0 {
+            return to.shutdown().await;
+        }
+        let head = String::from_utf8_lossy(&buf[..read]);
+        if let Some(request) = request_name(&head) {
+            last.lock().unwrap().clone_from(&request);
+            let headers = head.to_ascii_lowercase();
+            let claims = headers.contains("if-none-match");
+            let is_proof = !claims
+                && request.starts_with("PUT scratch/chunk.")
+                && headers.contains(&proof_length);
+            let mut proved = proved.lock().unwrap();
+            // One that comes sooner is a request too many.
+            let due = is_proof && proved.is_some_and(|at| at.elapsed() > Duration::from_secs(2));
+            if claims || is_proof {
+                *proved = Some(Instant::now());
+            }
+            if !due {
+                requests.lock().unwrap().push(request);
+            }
+        }
+        to.write_all(&buf[..read]).await?;
+    }
+}
+
+fn request_name(head: &str) -> Option<String> {
+    let (method, rest) = head.split_once(' ')?;
+    let method = ["GET", "HEAD", "PUT", "POST", "DELETE"]
+        .into_iter()
+        .find(|known| *known == method)?;
+    let (target, headers) = rest.split_once(" HTTP/1.1\r\n")?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let key = path.rsplit_once("/up/").map_or(path, |(_, key)| key);
+    let key = key.split_once("tail.").map_or(key, |_| "scratch/tail");
+    let parameters: Vec<&str> = query
+        .split('&')
+        .map(|parameter| {
+            parameter
+                .split_once('=')
+                .map_or(parameter, |(name, _)| name)
+        })
+        .collect();
+    let copies = headers.to_ascii_lowercase().contains("x-amz-copy-source");
+    Some(format!(
+        "{method} {key}{}{}{}",
+        if query.is_empty() { "" } else { "?" },
+        parameters.join("&"),
+        if copies { " COPY" } else { "" }
+    ))
+}
+
+/// What each call costs, and that a finish assembles the object in place: no
+/// request copies it, and at most the tail short of a part is sent again.
+#[tokio::test]
+async fn in_place_upload_never_copies_the_object() {
+    let recorder = Recorder::start().await;
+    let backend = || {
+        let endpoint = format!("http://{}", recorder.address);
+        backend_at(endpoint, /* uniform_parts= */ true, MIN_PART_SIZE)
+    };
+
+    // Recorded at all, a copy would show.
+    let store = backend();
+    store.put("up/a", Bytes::from_static(b"x")).await.unwrap();
+    recorder.take();
+    store.copy("up/a", "up/b").await.unwrap();
+    assert_eq!(recorder.take(), ["HEAD a", "PUT b COPY"]);
+
+    // One short chunk.
+    let store = backend();
+    let mut upload = InPlaceUpload::new(&store);
+    upload.append(frame(b"short"), Some(5)).await.unwrap();
+    assert_eq!(recorder.take(), ["PUT data"]);
+    upload.finish().await.unwrap();
+    // Side by side, so in any order.
+    let mut requests = recorder.take();
+    requests.sort_unstable();
+    assert_eq!(requests, ["HEAD data", "PUT scratch/chunk.1"]);
+
+    // Two short ones, which no part can hold before the last.
+    let store = backend();
+    let mut upload = InPlaceUpload::new(&store);
+    upload.append(frame(b"short"), Some(5)).await.unwrap();
+    recorder.take();
+    upload.append(frame(b" too"), Some(4)).await.unwrap();
+    assert_eq!(
+        recorder.take(),
+        ["PUT scratch/chunk.1", "GET data", "PUT scratch/tail"]
+    );
+    upload.finish().await.unwrap();
+    assert_eq!(
+        recorder.take(),
+        ["PUT scratch/chunk.2", "GET scratch/tail", "PUT data"]
+    );
+
+    // A short one folded into the first part of the long one behind it.
+    let store = backend();
+    let mut upload = InPlaceUpload::new(&store);
+    upload.append(frame(b"short"), Some(5)).await.unwrap();
+    recorder.take();
+    let long = bytes(5 * MIB, 1);
+    upload
+        .append(frame(&long), Some(long.len() as u64))
+        .await
+        .unwrap();
+    assert_eq!(
+        recorder.take(),
+        [
+            "PUT scratch/chunk.1",
+            "GET data",
+            "POST data?uploads",
+            "PUT data?partNumber&uploadId",
+            "PUT scratch/tail",
+        ]
+    );
+    upload.finish().await.unwrap();
+    assert_eq!(
+        recorder.take(),
+        [
+            "PUT scratch/chunk.2",
+            "GET scratch/tail",
+            "PUT data?partNumber&uploadId",
+            "POST data?uploadId",
+        ]
+    );
+    assert_eq!(upload.object().await, [&b"short"[..], &long].concat());
+    upload.discard().await.unwrap();
+}
+
+/// Chunks appended to one upload and the parts they make before the finish, in
+/// MiB.
+struct PartCase {
+    uniform: bool,
+    /// Each with whether its length is declared.
+    chunks: &'static [(usize, bool)],
+    part_sizes: &'static [usize],
+}
+
+/// Every way to cut chunks into parts yields the same bytes, and only a uniform
+/// upload keeps its parts at the part size.
+#[tokio::test]
+async fn in_place_upload_cuts_chunks_into_parts() {
+    let case = |uniform, chunks, part_sizes| PartCase {
+        uniform,
+        chunks,
+        part_sizes,
+    };
+    let cases = [
+        case(true, &[(1, true), (10, true)], &[5, 5]),
+        case(false, &[(1, true), (10, true)], &[11]),
+        case(true, &[(1, false), (10, false)], &[5, 5]),
+        case(true, &[(11, true), (4, false), (1, true)], &[5, 5, 5]),
+        case(false, &[(6, true), (1, true), (5, true)], &[6, 6]),
+        case(false, &[(11, false), (1, true)], &[5, 5]),
+    ];
+    for PartCase {
+        uniform,
+        chunks,
+        part_sizes,
+    } in cases
+    {
+        let store = backend_with(uniform, MIN_PART_SIZE);
+        let mut upload = InPlaceUpload::new(&store);
+        let mut expected = Vec::new();
+        for (size, declared) in chunks {
+            let chunk = bytes(size * MIB, expected.len() + 7);
+            let len = declared.then_some(chunk.len() as u64);
+            upload.append(frame(&chunk), len).await.unwrap();
+            expected.extend_from_slice(&chunk);
+        }
+
+        let context = format!("uniform {uniform}, chunks {chunks:?}");
+        assert_eq!(upload.progress.size, expected.len() as u64, "{context}");
+        let parts: Vec<usize> = upload
+            .progress
+            .parts
+            .iter()
+            .map(|part| usize::try_from(part.size).unwrap() / MIB)
+            .collect();
+        assert_eq!(parts, part_sizes, "{context}");
+
+        upload.finish().await.unwrap();
+        assert!(upload.object().await == expected, "{context}: wrong bytes");
+        // A rerun meets an upload id that is gone.
+        upload.finish().await.unwrap();
+        assert!(
+            upload.object().await == expected,
+            "{context}: after a rerun"
+        );
+        upload.discard().await.unwrap();
+    }
+}
+
+/// A short body stores itself and a long one opens a multipart upload, yet only
+/// one of them may own the object.
+#[tokio::test]
+async fn in_place_first_appends_of_any_length_have_one_winner() {
+    let store = backend();
+    let long = bytes(5 * MIB, 3);
+    let mut short = InPlaceUpload::new(&store);
+    let mut declared = short.clone();
+    let mut chunked = short.clone();
+    let appended = join!(
+        short.append(frame(b"short"), Some(5)),
+        declared.append(frame(&long), Some(long.len() as u64)),
+        chunked.append(frame(&long), None)
+    );
+
+    let mut winners = Vec::new();
+    for (appended, upload, body) in [
+        (appended.0, short, &b"short"[..]),
+        (appended.1, declared, &long),
+        (appended.2, chunked, &long),
+    ] {
+        match appended {
+            Ok(()) => winners.push((upload, body)),
+            Err(e) => assert_eq!(e, Error::UploadConflict),
+        }
+    }
+    let Ok([(upload, body)]) = <[_; 1]>::try_from(winners) else {
+        panic!("one append must win");
+    };
+    upload.finish().await.unwrap();
+    assert!(upload.object().await == body, "not the winner's bytes");
+    upload.discard().await.unwrap();
+}
+
+/// An open long upload must not pass for an empty one either, which only the
+/// size of the object at its key tells.
+#[tokio::test]
+async fn in_place_long_first_append_shuts_out_a_stale_short_one() {
+    let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+    let mut upload = InPlaceUpload::new(&store);
+    let mut stale = upload.clone();
+    let long = bytes(5 * MIB, 13);
+    upload.append(frame(&long), None).await.unwrap();
+
+    assert_eq!(
+        stale.append(frame(b"short"), Some(5)).await,
+        Err(Error::UploadConflict)
+    );
+    assert_eq!(stale.finish().await, Err(Error::UploadConflict));
+    upload.finish().await.unwrap();
+    assert!(upload.object().await == long, "not the long body's bytes");
+    upload.discard().await.unwrap();
+}
+
+/// A long first append that fails gives back all it took: its multipart upload
+/// and its claim. The object it made to claim the upload stays, for a late
+/// delete could meet the finished one.
+#[tokio::test]
+async fn in_place_long_append_is_retried_after_a_failure() {
+    let recorder = Recorder::start().await;
+    let endpoint = format!("http://{}", recorder.address);
+    let store = backend_at(endpoint, /* uniform_parts= */ true, MIN_PART_SIZE);
+    let mut upload = InPlaceUpload::new(&store);
+    let long = bytes(6 * MIB, 5);
+
+    for (len, released) in [
+        (None, "PUT scratch/chunk.0"),
+        (Some(7 * MIB as u64), "PUT scratch/chunk.1"),
+    ] {
+        upload.append(interrupted(&long), len).await.unwrap_err();
+        let requests = recorder.take();
+        assert_eq!(
+            requests[requests.len() - 2..],
+            ["DELETE data?uploadId", released],
+            "{len:?}"
+        );
+    }
+
+    upload.append(frame(b"short"), Some(5)).await.unwrap();
+    // Failing on a later offset must keep the multipart upload it did not open.
+    upload.append(frame(&long), None).await.unwrap();
+    upload.append(interrupted(&long), None).await.unwrap_err();
+    upload.append(frame(b"end"), Some(3)).await.unwrap();
+    upload.finish().await.unwrap();
+    let expected = [&b"short"[..], &long, b"end"].concat();
+    assert!(upload.object().await == expected, "wrong bytes");
+    upload.discard().await.unwrap();
+}
+
+/// What S3 applied while the answer got lost must not cost the client its
+/// upload: a claimed offset would stay taken for good.
+#[tokio::test]
+async fn in_place_upload_survives_the_loss_of_the_answer_to_a_claim() {
+    let recorder = Recorder::start().await;
+    let backend = || {
+        let endpoint = format!("http://{}", recorder.address);
+        backend_at(endpoint, /* uniform_parts= */ true, MIN_PART_SIZE)
+    };
+    let long = bytes(6 * MIB, 17);
+
+    // The client sends a request again after the second status, and then meets
+    // its own claim.
+    for status in [502, 503] {
+        for (first, lost) in [
+            (&b"short"[..], "PUT data"),
+            (&long, "PUT data"),
+            (b"short", "PUT scratch/chunk.1"),
+            (b"short", "PUT scratch/chunk.2"),
+            (&long, "POST data?uploadId"),
+        ] {
+            let store = backend();
+            let mut upload = InPlaceUpload::new(&store);
+            recorder.lose_answer_of(lost, status);
+            let context = format!("{} bytes, {status} to {lost}", first.len());
+            upload
+                .append(frame(first), None)
+                .await
+                .unwrap_or_else(|e| panic!("{context}: {e}"));
+            upload
+                .append(frame(b"end"), Some(3))
+                .await
+                .unwrap_or_else(|e| panic!("{context}: {e}"));
+            upload
+                .finish()
+                .await
+                .unwrap_or_else(|e| panic!("{context}: {e}"));
+            assert_eq!(*recorder.losing.lock().unwrap(), None, "{context}");
+            assert!(
+                upload.object().await == [first, b"end"].concat(),
+                "{context}"
+            );
+            upload.discard().await.unwrap();
+        }
+
+        let store = backend();
+        let upload = InPlaceUpload::new(&store);
+        recorder.lose_answer_of("PUT data", status);
+        upload.cancel().await.unwrap();
+        assert_eq!(upload.finish().await, Err(Error::UploadConflict));
+    }
+
+    // Told that the offset is taken, a late duplicate of a chunk takes nothing,
+    // or it would bring back the progress of long ago.
+    let store = backend();
+    let mut upload = InPlaceUpload::new(&store);
+    let mut late = upload.clone();
+    upload.append(frame(b"short"), Some(5)).await.unwrap();
+    let appended = late.append(frame(b"short"), Some(5)).await;
+    assert_eq!(appended, Err(Error::UploadConflict));
+    // Nor when it is not told, for the claim it then finds is not its own.
+    late.progress = upload.progress.clone();
+    upload.append(frame(b"end"), Some(3)).await.unwrap();
+    for status in [502, 503] {
+        recorder.lose_answer_of("PUT scratch/chunk.1", status);
+        let appended = late.append(frame(b"end"), Some(3)).await;
+        assert_eq!(appended, Err(Error::UploadConflict));
+        assert_eq!(*recorder.losing.lock().unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn in_place_discard_aborts_the_multipart_upload() {
+    let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+    let mut upload = InPlaceUpload::new(&store);
+    let long = bytes(6 * MIB, 9);
+    upload.append(frame(&long), None).await.unwrap();
+    let upload_id = upload.progress.upload_id.clone().unwrap();
+    assert_eq!(
+        store.client.list_parts("up/data", &upload_id).await,
+        Ok(upload.progress.parts.clone())
+    );
+
+    upload.discard().await.unwrap();
+    upload.discard().await.unwrap();
+
+    let parts = store.client.list_parts("up/data", &upload_id).await;
+    assert!(matches!(parts, Err(S3Error::NotFound(_))), "{parts:?}");
+    let left = store.list("", 10, None).await.unwrap().items;
+    assert_eq!(left, Vec::<String>::new());
+}
+
+/// A client that goes away during its first long append takes the id of the
+/// multipart upload with it, and so does an answer that got lost.
+#[tokio::test]
+async fn in_place_uploads_end_with_no_multipart_upload_left() {
+    let recorder = Recorder::start().await;
+    let endpoint = format!("http://{}", recorder.address);
+    let store = backend_at(endpoint, /* uniform_parts= */ true, MIN_PART_SIZE);
+    let started = async || {
+        let progress = UploadProgress::default();
+        let long = bytes(6 * MIB, 19);
+        let body: ByteStream = Box::pin(frame(&long).chain(stream::pending()));
+        let current = || ready(Ok(true)).boxed();
+        let append = store.append_upload(InPlaceUpload::TARGET, &progress, body, None, &current);
+        let sent = async {
+            while !recorder
+                .take()
+                .iter()
+                .any(|request| request.contains("partNumber"))
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        select! {
+            _ = append => panic!("the body never ends"),
+            () = sent => {}
+        }
+    };
+    let left = async || {
+        let uploads = store.list_multipart_uploads(None, None).await.unwrap();
+        uploads.uploads.len()
+    };
+
+    started().await;
+    assert_eq!(left().await, 1);
+    let upload = InPlaceUpload::new(&store);
+    // The claim of the append that never ended is there still.
+    assert_eq!(upload.cancel().await, Err(Error::UploadConflict));
+    upload.discard().await.unwrap();
+    assert_eq!(left().await, 0);
+
+    let mut upload = InPlaceUpload::new(&store);
+    upload.append(frame(b"short"), Some(5)).await.unwrap();
+    store
+        .client
+        .create_multipart_upload(InPlaceUpload::TARGET.key)
+        .await
+        .unwrap();
+    upload.cancel().await.unwrap();
+    assert_eq!(left().await, 0);
+}
+
+/// Uploads that each hold a first part while asking for a second buffer would
+/// wait on each other forever.
+#[tokio::test]
+async fn in_place_append_needs_one_part_buffer_at_a_time() {
+    let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+    let others = u32::try_from(PART_BUFFERS - 1).unwrap();
+    let _held = store
+        .part_buffers
+        .clone()
+        .acquire_many_owned(others)
+        .await
+        .unwrap();
+    let long = bytes(6 * MIB, 11);
+    timeout(
+        Duration::from_secs(30),
+        InPlaceUpload::new(&store).append(frame(&long), None),
+    )
+    .await
+    .expect("one part buffer must be enough")
+    .unwrap();
+    store.discard_upload(InPlaceUpload::TARGET).await.unwrap();
+}
+
+#[tokio::test]
+async fn in_place_upload_outlives_a_dead_request() {
+    let long = bytes(6 * MIB, 21);
+    let starts = [&b""[..], b"start ", &long];
+    let lost = [&b"short"[..], &long];
+    let appends = starts
+        .iter()
+        .flat_map(|start| lost.map(|lost| (start, lost)));
+    let appends = appends.map(async |(start, lost)| {
+        let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+        in_place_upload_goes_on_after_a_death(&store, start, lost).await;
+    });
+    let finishes = starts.map(async |start| {
+        let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+        in_place_upload_is_finished_after_a_death(&store, start).await;
+    });
+    join!(join_all(appends), join_all(finishes));
+}
+
+/// A part of a dead request that lands late replaces one of the upload's own,
+/// or comes when it is finished.
+#[tokio::test]
+async fn in_place_finish_refuses_a_part_a_dead_request_overwrote() {
+    let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+    let mut upload = InPlaceUpload::new(&store);
+    let long = bytes(6 * MIB, 23);
+    let overwrite = async |upload: &InPlaceUpload<'_>| {
+        let upload_id = upload.progress.upload_id.as_ref().unwrap();
+        let part = Bytes::from(bytes(5 * MIB, 24));
+        let size = part.len() as u64;
+        let part = stream::iter([Ok(part)]);
+        store
+            .client
+            .upload_part_streaming("up/data", upload_id, 1, size, part)
+            .await
+    };
+    upload.append(frame(&long), None).await.unwrap();
+    overwrite(&upload).await.unwrap();
+    upload.finish().await.unwrap_err();
+    // Still the claim, not an assembled object.
+    let claim = proof().len() as u64;
+    assert_eq!(store.head("up/data").await.unwrap().size, claim);
+    upload.discard().await.unwrap();
+
+    let mut upload = InPlaceUpload::new(&store);
+    upload.append(frame(&long), None).await.unwrap();
+    upload.finish().await.unwrap();
+    overwrite(&upload).await.unwrap_err();
+    let object = upload.object().await;
+    assert!(object == long, "the late part changed the object");
+}
+
+/// It may wait for long, and others need the buffer to go on at all.
+#[tokio::test]
+async fn in_place_append_waits_for_another_without_a_part_buffer() {
+    let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+    let mut first = InPlaceUpload::new(&store);
+    let mut second = first.clone();
+    let body: ByteStream = Box::pin(frame(&bytes(6 * MIB, 25)).chain(stream::pending()));
+    let first = first.append(body, Some(ByteSize::mib(20).as_u64()));
+    let second = async {
+        while !store.exists("up/data").await.unwrap() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        second.append(frame(b"short"), None).await
+    };
+    let free = async {
+        let staged = async || {
+            let scratch = store.list("up/scratch", 10, None).await.unwrap().items;
+            scratch.iter().any(|name| name.starts_with("tail."))
+        };
+        while !staged().await {
+            sleep(Duration::from_millis(10)).await;
+        }
+        // The first one streams its part.
+        let every = u32::try_from(PART_BUFFERS).unwrap();
+        let _ = store.part_buffers.acquire_many(every).await.unwrap();
+    };
+    select! {
+        appended = first => panic!("the body never ends: {appended:?}"),
+        appended = second => panic!("it held a part buffer until its end: {appended:?}"),
+        () = free => {}
+    }
 }

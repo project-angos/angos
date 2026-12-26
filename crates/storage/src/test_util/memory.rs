@@ -7,8 +7,15 @@ use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 
-use crate::upload_session::check_length;
-use crate::{BoxedReader, ByteStream, ChildrenPage, Error, ObjectMeta, ObjectStore, Page};
+use crate::upload_session::{Closing, check_length, claim_key, close_upload, non_empty};
+use crate::{
+    BoxedReader, ByteStream, ChildrenPage, Claim, Error, IsCurrent, ObjectMeta, ObjectStore, Page,
+    UploadProgress, UploadTarget,
+};
+
+/// Trails the bytes of an in-place upload until it is finished, as a failed
+/// append may on disk, so that reading one too early yields the wrong bytes.
+const UNFINISHED: &[u8] = b"<unfinished>";
 
 struct Object {
     data: Bytes,
@@ -18,7 +25,7 @@ struct Object {
 #[derive(Default)]
 struct State {
     objects: BTreeMap<String, Object>,
-    /// Bytes of the uploads in flight, which no read sees.
+    /// Bytes of the uploads addressed by key alone, which no read sees.
     uploads: BTreeMap<String, BytesMut>,
 }
 
@@ -42,7 +49,8 @@ impl State {
     }
 }
 
-/// An [`ObjectStore`] in memory, whose every call is one atomic step.
+/// An [`ObjectStore`] in memory, whose every call is one atomic step. No claim is
+/// watched: one that is held is a conflict at once.
 #[derive(Default)]
 pub struct MemoryStore(Mutex<State>);
 
@@ -218,6 +226,84 @@ impl ObjectStore for MemoryStore {
         self.state().uploads.remove(key);
         Ok(())
     }
+
+    async fn append_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        body: ByteStream,
+        len: Option<u64>,
+        _current: &IsCurrent<'_>,
+    ) -> Result<Option<(UploadProgress, Claim)>, Error> {
+        let Some(body) = non_empty(body, len).await? else {
+            return Ok(None);
+        };
+        let body = collect(body, len).await?;
+        let name = |number| claim_key(target, number);
+        let claim = Claim::take(self, name, progress.claims, None).await?;
+
+        let mut data = BytesMut::new();
+        if progress.size > 0 {
+            let before = held(&self.state(), target, progress).map(<[u8]>::to_vec);
+            match before {
+                Ok(before) => data.extend_from_slice(&before),
+                Err(e) => {
+                    claim.release(self).await;
+                    return Err(e);
+                }
+            }
+        }
+        data.extend_from_slice(&body);
+        let size = data.len() as u64;
+        data.extend_from_slice(UNFINISHED);
+        self.state().put(target.key, data.freeze());
+        let progress = UploadProgress {
+            size,
+            claims: claim.number + 1,
+            ..progress.clone()
+        };
+        Ok(Some((progress, claim)))
+    }
+
+    async fn finish_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        _current: &IsCurrent<'_>,
+    ) -> Result<(), Error> {
+        close_upload(self, target, progress, Closing::Finish, None).await?;
+        let mut state = self.state();
+        let data = match progress.size {
+            0 => Bytes::new(),
+            _ => Bytes::copy_from_slice(held(&state, target, progress)?),
+        };
+        state.put(target.key, data);
+        Ok(())
+    }
+
+    async fn discard_upload(&self, target: UploadTarget<'_>) -> Result<(), Error> {
+        self.delete(target.key).await?;
+        self.delete_prefix(target.scratch).await
+    }
+}
+
+/// The bytes an upload holds as of `progress`.
+fn held<'a>(
+    state: &'a State,
+    target: UploadTarget<'_>,
+    progress: &UploadProgress,
+) -> Result<&'a [u8], Error> {
+    let data = &state.object(target.key)?.data;
+    usize::try_from(progress.size)
+        .ok()
+        .and_then(|size| data.get(..size))
+        .ok_or_else(|| {
+            Error::Backend(format!(
+                "upload holds {} of its {} bytes",
+                data.len(),
+                progress.size
+            ))
+        })
 }
 
 #[cfg(test)]

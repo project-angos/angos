@@ -1,3 +1,172 @@
+use std::io::Error as IoError;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::future::{BoxFuture, join_all, ready};
+use futures_util::{FutureExt, StreamExt, stream};
+use tokio::time::timeout;
+
+use crate::test_util::frame;
+use crate::{ByteStream, Error, ObjectStore, UploadProgress, UploadTarget, is_finished};
+
+/// One in-place upload under the directory `up`, whose progress goes through
+/// JSON between two calls as a stored session does. A clone is another request
+/// that read the same session.
+#[derive(Clone)]
+pub struct InPlaceUpload<'a> {
+    pub store: &'a dyn ObjectStore,
+    pub progress: UploadProgress,
+    /// What the last append stored.
+    pub session: Arc<Mutex<UploadProgress>>,
+}
+
+impl<'a> InPlaceUpload<'a> {
+    pub const TARGET: UploadTarget<'static> = UploadTarget {
+        key: "up/data",
+        scratch: "up/scratch",
+    };
+
+    pub fn new(store: &'a dyn ObjectStore) -> Self {
+        Self {
+            store,
+            progress: UploadProgress::default(),
+            session: Arc::default(),
+        }
+    }
+
+    /// Another request for the same session, which dies before it stores its own.
+    pub fn dying(&self) -> Self {
+        Self {
+            session: Arc::new(Mutex::new(self.progress.clone())),
+            ..self.clone()
+        }
+    }
+
+    pub fn is_current(&self) -> BoxFuture<'_, Result<bool, Error>> {
+        ready(Ok(*self.session.lock().unwrap() == self.progress)).boxed()
+    }
+
+    pub async fn append(&mut self, body: ByteStream, len: Option<u64>) -> Result<(), Error> {
+        let current = || self.is_current();
+        let appended = self
+            .store
+            .append_upload(Self::TARGET, &self.progress, body, len, &current)
+            .await?;
+        if let Some((progress, _claim)) = appended {
+            let stored = serde_json::to_vec(&progress).unwrap();
+            self.progress = serde_json::from_slice(&stored).unwrap();
+            self.session.lock().unwrap().clone_from(&self.progress);
+        }
+        Ok(())
+    }
+
+    pub async fn finish(&self) -> Result<(), Error> {
+        let current = || self.is_current();
+        self.store
+            .finish_upload(Self::TARGET, &self.progress, &current)
+            .await
+    }
+
+    pub async fn cancel(&self) -> Result<(), Error> {
+        self.store.cancel_upload(Self::TARGET, &self.progress).await
+    }
+
+    pub async fn discard(&self) -> Result<(), Error> {
+        self.store.discard_upload(Self::TARGET).await
+    }
+
+    pub async fn is_finished(&self) -> bool {
+        is_finished(self.store, Self::TARGET).await.unwrap()
+    }
+
+    /// The object as readers see it.
+    pub async fn object(&self) -> Vec<u8> {
+        self.store.get(Self::TARGET.key).await.unwrap()
+    }
+}
+
+/// A body whose client goes away after `sent`.
+pub fn interrupted(sent: &[u8]) -> ByteStream {
+    let gone = stream::once(async { Err(IoError::other("client went away")) });
+    Box::pin(frame(sent).chain(gone))
+}
+
+/// An append that dies while it reads its body, or once it is done but before its
+/// session is stored: the client goes on where its session says. What the dead
+/// one left, or a session of its that lands late, reaches no object.
+pub async fn in_place_upload_goes_on_after_a_death(
+    store: &dyn ObjectStore,
+    start: &[u8],
+    lost: &[u8],
+) {
+    let mut upload = InPlaceUpload::new(store);
+    if !start.is_empty() {
+        let len = Some(start.len() as u64);
+        upload.append(frame(start), len).await.unwrap();
+    }
+    let mut reading = upload.dying();
+    let body: ByteStream = Box::pin(frame(lost).chain(stream::pending()));
+    timeout(Duration::from_secs(2), reading.append(body, None))
+        .await
+        .expect_err("the body never ends");
+    let mut late = upload.dying();
+    // As long as what the upload ends up with.
+    late.append(frame(b"lost as well!"), None).await.unwrap();
+
+    // Several requests of the client at once.
+    let bodies = [&b"first one"[..], b"the other", b"third one"];
+    let appends = bodies.map(|body| {
+        let mut upload = upload.clone();
+        async move {
+            let appended = upload.append(frame(body), Some(body.len() as u64)).await;
+            (appended, upload, body)
+        }
+    });
+    let mut won = Vec::new();
+    for (appended, upload, body) in join_all(appends).await {
+        match appended {
+            Ok(()) => won.push((upload, body)),
+            Err(e) => assert_eq!(e, Error::UploadConflict),
+        }
+    }
+    assert_eq!(won.len(), 1, "one of them must go on");
+    let (mut upload, body) = won.remove(0);
+    upload.append(frame(b" end"), Some(4)).await.unwrap();
+    upload.finish().await.unwrap();
+
+    let context = format!("{} bytes, then {} lost", start.len(), lost.len());
+    let whole = [start, body, b" end"].concat();
+    assert!(upload.object().await == whole, "{context}: wrong bytes");
+    let conflict = Err(Error::UploadConflict);
+    assert_eq!(late.append(frame(b" more"), Some(5)).await, conflict);
+    assert_eq!(late.finish().await, conflict);
+    assert_eq!(late.cancel().await, conflict);
+    assert!(
+        upload.object().await == whole,
+        "{context}: the dead request changed the object"
+    );
+}
+
+/// The closing request died, or the one before it: a finish goes on, too.
+pub async fn in_place_upload_is_finished_after_a_death(store: &dyn ObjectStore, start: &[u8]) {
+    let mut upload = InPlaceUpload::new(store);
+    if !start.is_empty() {
+        let len = Some(start.len() as u64);
+        upload.append(frame(start), len).await.unwrap();
+    }
+    let mut late = upload.dying();
+    late.append(frame(b"as long"), None).await.unwrap();
+    upload.finish().await.unwrap();
+    upload.finish().await.unwrap();
+    let size = start.len();
+    assert!(upload.object().await == start, "{size} bytes: wrong bytes");
+    assert_eq!(late.finish().await, Err(Error::UploadConflict));
+    assert!(
+        upload.object().await == start,
+        "{size} bytes: the dead request changed the object"
+    );
+}
+
 /// Stamps out the [`ObjectStore`](crate::ObjectStore) contract tests for one
 /// backend. `$fixture` is evaluated in every test, inside a child module, and
 /// yields `(store, guard)`, the guard living as long as the test.
@@ -5,11 +174,15 @@ macro_rules! object_store_conformance {
     ($fixture:expr) => {
         mod object_store_suite {
             use bytes::Bytes;
+            use futures_util::future::join_all;
             use tokio::io::AsyncReadExt;
+            use tokio::join;
 
             use super::*;
             use crate::test_util::frame;
-            use crate::{Children, Error, ObjectStore};
+            use crate::tests::{InPlaceUpload, interrupted};
+            use crate::upload_session::pending_key;
+            use crate::{Children, Error, ObjectStore, UploadProgress};
 
             #[tokio::test]
             async fn put_overwrites_existing_object() {
@@ -401,6 +574,302 @@ macro_rules! object_store_conformance {
                 );
                 store.complete_upload("up/chunked-empty").await.unwrap();
                 assert_eq!(store.get("up/chunked-empty").await.unwrap(), b"data");
+            }
+
+            #[tokio::test]
+            async fn in_place_upload_of_no_byte_is_an_empty_object() {
+                let (store, _guard) = $fixture;
+                let mut upload = InPlaceUpload::new(&store);
+                upload.append(frame(b""), Some(0)).await.unwrap();
+                upload.append(frame(b""), None).await.unwrap();
+                assert_eq!(upload.progress, UploadProgress::default());
+
+                upload.finish().await.unwrap();
+                upload.finish().await.unwrap();
+                assert_eq!(upload.object().await, b"");
+                assert_eq!(
+                    upload.append(frame(b"late"), Some(4)).await,
+                    Err(Error::UploadConflict)
+                );
+                assert_eq!(upload.object().await, b"");
+            }
+
+            #[tokio::test]
+            async fn in_place_upload_holds_every_chunk() {
+                for chunks in [
+                    &[(&b"only"[..], Some(4))][..],
+                    &[(b"only", None)],
+                    &[(b"known ", Some(6)), (b"length", Some(6))],
+                    &[(b"no ", None), (b"declared ", None), (b"length", None)],
+                    &[(b"mixed ", None), (b"", None), (b"up", Some(2))],
+                ] {
+                    let (store, _guard) = $fixture;
+                    let mut upload = InPlaceUpload::new(&store);
+                    let mut expected = Vec::new();
+                    for (chunk, len) in chunks {
+                        upload.append(frame(chunk), *len).await.unwrap();
+                        expected.extend_from_slice(chunk);
+                        assert_eq!(upload.progress.size, expected.len() as u64);
+                    }
+                    upload.finish().await.unwrap();
+                    assert_eq!(upload.object().await, expected);
+                    // The caller retries a finish whose answer it lost.
+                    upload.finish().await.unwrap();
+                    assert_eq!(upload.object().await, expected);
+                }
+            }
+
+            /// A failed append leaves no trace, though what it wrote was longer
+            /// than what the retry writes.
+            #[tokio::test]
+            async fn in_place_append_is_retried_after_a_failure() {
+                for start in [&b""[..], b"start "] {
+                    let (store, _guard) = $fixture;
+                    let mut upload = InPlaceUpload::new(&store);
+                    upload
+                        .append(frame(start), Some(start.len() as u64))
+                        .await
+                        .unwrap();
+
+                    let before = upload.progress.clone();
+                    for (body, len) in [
+                        (interrupted(b"lost bytes"), None),
+                        (interrupted(b"lost bytes"), Some(20)),
+                        (frame(b"longer than declared"), Some(4)),
+                        (frame(b"shorter"), Some(20)),
+                    ] {
+                        let error = upload.append(body, len).await.unwrap_err();
+                        assert!(matches!(error, Error::Backend(_)), "{error}");
+                        assert_eq!(upload.progress, before);
+                    }
+                    let mut left = store.list("up/scratch", 10, None).await.unwrap().items;
+                    left.retain(|name| name.starts_with("tail."));
+                    assert_eq!(left, Vec::from_iter(before.tail));
+
+                    upload.append(frame(b"kept"), Some(4)).await.unwrap();
+                    upload.finish().await.unwrap();
+                    assert_eq!(upload.object().await, [start, b"kept"].concat());
+                }
+            }
+
+            #[tokio::test]
+            async fn in_place_appends_at_one_offset_have_one_winner() {
+                for start in [&b""[..], b"start "] {
+                    let (store, _guard) = $fixture;
+                    let mut upload = InPlaceUpload::new(&store);
+                    upload.append(frame(start), None).await.unwrap();
+
+                    let mut other = upload.clone();
+                    let (first, second) = join!(
+                        upload.append(frame(b"first"), Some(5)),
+                        other.append(frame(b"the second"), None)
+                    );
+                    let (winner, body) = match (first, second) {
+                        (Ok(()), Err(Error::UploadConflict)) => (upload, &b"first"[..]),
+                        (Err(Error::UploadConflict), Ok(())) => (other, &b"the second"[..]),
+                        both => panic!("one append must win and the other conflict: {both:?}"),
+                    };
+
+                    winner.finish().await.unwrap();
+                    assert_eq!(winner.object().await, [start, body].concat());
+                }
+            }
+
+            /// Else the object would hold a hole, or start with the wrong bytes.
+            #[tokio::test]
+            async fn in_place_append_refuses_to_build_on_missing_bytes() {
+                let (store, _guard) = $fixture;
+                let mut upload = InPlaceUpload::new(&store);
+                upload.append(frame(b"gone"), Some(4)).await.unwrap();
+                let held = pending_key(InPlaceUpload::TARGET, &upload.progress);
+                store.delete(&held).await.unwrap();
+
+                upload.append(frame(b"more"), Some(4)).await.unwrap_err();
+                assert_eq!(upload.progress.size, 4);
+            }
+
+            /// A client that lost the answer retries, by when the object may have
+            /// been deleted: `Ok` would have the caller refer to missing bytes.
+            #[tokio::test]
+            async fn in_place_finish_run_again_never_answers_for_a_deleted_object() {
+                for chunks in [&[][..], &[&b"short"[..]], &[b"two ", b"chunks"]] {
+                    let (store, _guard) = $fixture;
+                    let mut upload = InPlaceUpload::new(&store);
+                    for chunk in chunks {
+                        upload.append(frame(chunk), None).await.unwrap();
+                    }
+                    upload.finish().await.unwrap();
+                    store.delete("up/data").await.unwrap();
+
+                    match upload.finish().await {
+                        Ok(()) => assert_eq!(upload.object().await, chunks.concat()),
+                        Err(_) => assert!(!store.exists("up/data").await.unwrap()),
+                    }
+                }
+            }
+
+            #[tokio::test]
+            async fn in_place_finish_runs_twice_at_once() {
+                for chunks in [&[][..], &[&b"short"[..]], &[b"two ", b"chunks"]] {
+                    let (store, _guard) = $fixture;
+                    let mut upload = InPlaceUpload::new(&store);
+                    for chunk in chunks {
+                        upload.append(frame(chunk), None).await.unwrap();
+                    }
+                    let finished = join_all((0..5).map(|_| upload.finish())).await;
+                    assert_eq!(finished, vec![Ok(()); 5]);
+                    assert_eq!(upload.object().await, chunks.concat());
+
+                    // As for the run that closed the upload, but was overtaken
+                    // by all the others.
+                    let claim = format!("up/scratch/chunk.{}", upload.progress.claims);
+                    store.delete(&claim).await.unwrap();
+                    assert_eq!(upload.finish().await, Ok(()));
+                    assert_eq!(upload.object().await, chunks.concat());
+                }
+            }
+
+            /// Else a client could grow a blob others already read.
+            #[tokio::test]
+            async fn in_place_upload_takes_nothing_once_finished() {
+                let (store, _guard) = $fixture;
+                let mut upload = InPlaceUpload::new(&store);
+                upload.append(frame(b"done"), Some(4)).await.unwrap();
+                upload.finish().await.unwrap();
+
+                assert_eq!(
+                    upload.append(frame(b" and more"), Some(9)).await,
+                    Err(Error::UploadConflict)
+                );
+                assert_eq!(upload.object().await, b"done");
+            }
+
+            #[tokio::test]
+            async fn in_place_finish_refuses_a_progress_an_append_moved_past() {
+                for start in [&b""[..], b"start "] {
+                    let (store, _guard) = $fixture;
+                    let mut upload = InPlaceUpload::new(&store);
+                    upload.append(frame(start), None).await.unwrap();
+                    let stale = upload.clone();
+                    upload.append(frame(b"more"), Some(4)).await.unwrap();
+
+                    assert_eq!(stale.finish().await, Err(Error::UploadConflict));
+                    upload.finish().await.unwrap();
+                    assert_eq!(upload.object().await, [start, b"more"].concat());
+                }
+            }
+
+            /// Whichever closes the upload first, the other changes nothing: a
+            /// finish that answered `Ok` for an object a cancel deletes would
+            /// have the caller refer to missing bytes.
+            #[tokio::test]
+            async fn in_place_cancel_and_finish_have_one_winner() {
+                for chunks in [&[][..], &[&b"short"[..]], &[b"two ", b"chunks"]] {
+                    for cancelled_first in [None, Some(false), Some(true)] {
+                        let (store, _guard) = $fixture;
+                        let mut upload = InPlaceUpload::new(&store);
+                        for chunk in chunks {
+                            upload.append(frame(chunk), None).await.unwrap();
+                        }
+                        let (finished, cancelled) = match cancelled_first {
+                            None => join!(upload.finish(), upload.cancel()),
+                            Some(false) => (upload.finish().await, upload.cancel().await),
+                            Some(true) => {
+                                let cancelled = upload.cancel().await;
+                                (upload.finish().await, cancelled)
+                            }
+                        };
+                        // Each knows its own claim when it runs again.
+                        match (finished, cancelled) {
+                            (Ok(()), Err(Error::UploadConflict)) => {
+                                assert_ne!(cancelled_first, Some(true));
+                                assert_eq!(upload.object().await, chunks.concat());
+                                upload.finish().await.unwrap();
+                                assert_eq!(upload.object().await, chunks.concat());
+                            }
+                            (Err(Error::UploadConflict), Ok(())) => {
+                                assert_ne!(cancelled_first, Some(false));
+                                upload.cancel().await.unwrap();
+                                assert_eq!(upload.finish().await, Err(Error::UploadConflict));
+                            }
+                            both => panic!("one must win and the other conflict: {both:?}"),
+                        }
+                    }
+                }
+            }
+
+            /// A cancel read the progress before the append it meets was done.
+            #[tokio::test]
+            async fn in_place_cancel_spares_an_upload_that_went_on() {
+                for start in [&b""[..], b"start "] {
+                    let (store, _guard) = $fixture;
+                    let mut upload = InPlaceUpload::new(&store);
+                    upload.append(frame(start), None).await.unwrap();
+                    let stale = upload.clone();
+                    upload.append(frame(b"more"), Some(4)).await.unwrap();
+                    assert_eq!(stale.cancel().await, Err(Error::UploadConflict));
+                    upload.finish().await.unwrap();
+                    assert_eq!(upload.object().await, [start, b"more"].concat());
+                }
+            }
+
+            #[tokio::test]
+            async fn in_place_cancel_takes_no_more_and_leaves_only_scratch() {
+                for start in [&b""[..], b"start "] {
+                    let (store, _guard) = $fixture;
+                    let mut upload = InPlaceUpload::new(&store);
+                    upload.append(frame(start), None).await.unwrap();
+                    upload.cancel().await.unwrap();
+
+                    let late = upload.append(frame(b"late"), Some(4)).await;
+                    assert_eq!(late, Err(Error::UploadConflict));
+                    if !start.is_empty() {
+                        let held = pending_key(InPlaceUpload::TARGET, &upload.progress);
+                        assert!(!store.exists(&held).await.unwrap());
+                    }
+                    upload.discard().await.unwrap();
+                    let left = store.list("", 10, None).await.unwrap().items;
+                    assert_eq!(left, Vec::<String>::new());
+                }
+            }
+
+            #[tokio::test]
+            async fn in_place_discard_leaves_nothing() {
+                let (store, _guard) = $fixture;
+                store
+                    .put("up-other/data", Bytes::from_static(b"x"))
+                    .await
+                    .unwrap();
+                let mut upload = InPlaceUpload::new(&store);
+                upload.discard().await.unwrap();
+                upload.append(frame(b"some "), Some(5)).await.unwrap();
+                upload.append(frame(b"bytes"), None).await.unwrap();
+
+                upload.discard().await.unwrap();
+                upload.discard().await.unwrap();
+
+                let left = store.list("", 10, None).await.unwrap().items;
+                assert_eq!(left, ["up-other/data"]);
+            }
+
+            #[tokio::test]
+            async fn in_place_finish_can_be_told_without_the_progress() {
+                for chunks in [&[][..], &[&b"short"[..]], &[b"two ", b"chunks"]] {
+                    for finishes in [false, true] {
+                        let (store, _guard) = $fixture;
+                        let mut upload = InPlaceUpload::new(&store);
+                        for chunk in chunks {
+                            upload.append(frame(chunk), None).await.unwrap();
+                            assert!(!upload.is_finished().await);
+                        }
+                        if finishes {
+                            upload.finish().await.unwrap();
+                        } else {
+                            upload.cancel().await.unwrap();
+                        }
+                        assert_eq!(upload.is_finished().await, finishes);
+                    }
+                }
             }
         }
     };

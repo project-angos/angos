@@ -1,12 +1,15 @@
-//! Which request may write a chunk of an upload, however suddenly a server dies.
+//! Which request may write to an upload next, however suddenly a server dies.
 //!
-//! The claims of a chunk are numbered and taken in order: whoever creates the
-//! next key holds it, and nobody else writes to that key any more. A holder
-//! rewrites its claim every few seconds. Once that stops, the next number is
-//! there to take, and a holder that comes back goes on only while nobody took it.
+//! The claims of an upload are numbered and taken in order: whoever creates the
+//! next key holds it, and nobody else writes to that key any more. So all the
+//! requests of an upload agree on one order, and nothing follows the one that
+//! closes it. A holder rewrites its claim every few seconds. Once that stops,
+//! the next number is there to take, and a holder that comes back goes on only
+//! while nobody took it.
 //!
 //! A holder that was frozen may still write late, whatever its clock tells it.
-//! So whoever took its place must check the bytes that both write to.
+//! So a claim writes under names of its own, and a progress names only what the
+//! claims it builds on wrote.
 
 use std::pin::pin;
 use std::time::Duration;
@@ -20,6 +23,7 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::object::ObjectStore;
+use crate::upload_session::Closing;
 
 /// How often a holder shows that it lives.
 const PROOF_INTERVAL: Duration = Duration::from_secs(4);
@@ -38,7 +42,7 @@ const RELEASED: &[u8] = b"released";
 pub type IsCurrent<'a> = dyn Fn() -> BoxFuture<'a, Result<bool, Error>> + Send + Sync + 'a;
 
 /// What a claim holds while its holder lives, another each time.
-fn proof() -> Bytes {
+pub fn proof() -> Bytes {
     format!("append {}", Uuid::new_v4().simple()).into()
 }
 
@@ -50,55 +54,51 @@ pub struct Claim {
     /// The key of the claim that would take the place of this one.
     next: String,
     pub number: u64,
+    /// Whether an earlier holder died, and may have left anything at all.
+    pub after_death: bool,
     /// When the last proof that the store took was sent.
     proved: Instant,
+    /// Whether `key` is there, for as long as the upload is.
+    stored: bool,
 }
 
 impl Claim {
-    /// Takes the first free claim, `name` giving the key of each number. One that
-    /// is held is watched.
+    /// The first claim of an upload, taken at `proved` by other means than
+    /// creating its key.
+    #[must_use]
+    pub fn first(name: impl Fn(u64) -> String, proved: Instant) -> Self {
+        Self {
+            key: name(0),
+            next: name(1),
+            number: 0,
+            after_death: false,
+            proved,
+            stored: false,
+        }
+    }
+
+    /// Takes the first free claim from number `first` on, `name` giving the key
+    /// of each. One that is held is watched, unless `current` is `None`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::UploadConflict`] when the holder lives, or the upload
-    /// went on or is gone.
+    /// went on, was closed or is gone.
     pub async fn take(
         store: &(impl ObjectStore + ?Sized),
         name: impl Fn(u64) -> String + Sync,
-        current: &IsCurrent<'_>,
+        first: u64,
+        current: Option<&IsCurrent<'_>>,
     ) -> Result<Self, Error> {
-        let content = proof();
-        let mut number = 0;
-        loop {
-            let claim = Self {
-                key: name(number),
-                next: name(number + 1),
-                number,
-                proved: Instant::now(),
-            };
-            let held = match store.create_if_absent(&claim.key, content.clone()).await {
-                Ok(true) => return Ok(claim),
-                // Even after an error: the store may have applied it and the answer
-                // got lost.
-                created => match (store.get(&claim.key).await, created) {
-                    (Ok(held), _) => held,
-                    // Deleted with the whole upload.
-                    (Err(Error::NotFound), Ok(_)) => return Err(Error::UploadConflict),
-                    (_, Err(e)) | (Err(e), _) => return Err(e),
-                },
-            };
-            if held == content {
-                return Ok(claim);
-            }
-            // Only the last one can have a holder.
-            if held != RELEASED
-                && !store.exists(&claim.next).await?
-                && !is_dead(store, &claim.key, &held, current).await?
-            {
-                continue;
-            }
-            number += 1;
-        }
+        let taken = take(store, &name, first, &proof(), current).await?;
+        Ok(Self {
+            key: name(taken.number),
+            next: name(taken.number + 1),
+            number: taken.number,
+            after_death: taken.after_death,
+            proved: taken.at,
+            stored: true,
+        })
     }
 
     /// Runs `work`, which this claim covers, and proves meanwhile that its
@@ -130,7 +130,7 @@ impl Claim {
                 () = sleep_until(self.proved + LEASE) => {}
                 (at, proved) = prove => {
                     match proved {
-                        Ok(()) => self.proved = at,
+                        Ok(()) => (self.proved, self.stored) = (at, true),
                         Err(e) => warn!("Failed to refresh upload claim '{}': {e}", self.key),
                     }
                     tried = at;
@@ -151,7 +151,7 @@ impl Claim {
             return Ok(());
         }
         // The claims of those that finished the upload may be gone with it.
-        if !store.exists(&self.key).await? {
+        if self.stored && !store.exists(&self.key).await? {
             return Err(Error::UploadConflict);
         }
         let at = Instant::now();
@@ -161,7 +161,7 @@ impl Claim {
         if store.exists(&self.next).await? {
             return Err(Error::UploadConflict);
         }
-        self.proved = at;
+        (self.proved, self.stored) = (at, true);
         Ok(())
     }
 
@@ -176,6 +176,72 @@ impl Claim {
             let released = Bytes::from_static(RELEASED);
             let _ = store.put(&self.key, released).await;
         }
+    }
+}
+
+/// The claim a request got.
+pub struct Taken {
+    pub number: u64,
+    /// When its creation was asked for.
+    pub at: Instant,
+    /// Whether an earlier holder died, and may have left anything at all.
+    pub after_death: bool,
+    /// Whether an earlier run of the same request got it.
+    pub again: bool,
+}
+
+/// Creates the first free claim from number `first` on with `content`, which no
+/// other request writes. See [`Claim::take`].
+pub async fn take(
+    store: &(impl ObjectStore + ?Sized),
+    name: &(impl Fn(u64) -> String + Sync),
+    first: u64,
+    content: &Bytes,
+    current: Option<&IsCurrent<'_>>,
+) -> Result<Taken, Error> {
+    let mut number = first;
+    let mut after_death = false;
+    loop {
+        let key = name(number);
+        let taken = Taken {
+            number,
+            at: Instant::now(),
+            after_death,
+            again: false,
+        };
+        let held = match store.create_if_absent(&key, content.clone()).await {
+            Ok(true) => return Ok(taken),
+            // Even after an error: the store may have applied it and the answer
+            // got lost.
+            created => match (store.get(&key).await, created) {
+                (Ok(held), _) => held,
+                // Deleted with the whole upload.
+                (Err(Error::NotFound), Ok(_)) => return Err(Error::UploadConflict),
+                (_, Err(e)) | (Err(e), _) => return Err(e),
+            },
+        };
+        if held == *content {
+            return Ok(Taken {
+                again: true,
+                ..taken
+            });
+        }
+        if held != RELEASED {
+            if Closing::closes(&held) {
+                return Err(Error::UploadConflict);
+            }
+            let Some(current) = current else {
+                return Err(Error::UploadConflict);
+            };
+            // Only the last one can have a holder.
+            if !store.exists(&name(number + 1)).await?
+                && !is_dead(store, &key, &held, current).await?
+            {
+                continue;
+            }
+            after_death = true;
+        }
+        number += 1;
     }
 }
 
@@ -234,7 +300,7 @@ mod tests {
     /// Takes the next claim for a session that did not go on.
     async fn next(store: &impl ObjectStore) -> Result<Claim, Error> {
         let current = || ready(Ok(true)).boxed();
-        Claim::take(store, name, &current).await
+        Claim::take(store, name, 0, Some(&current)).await
     }
 
     /// Work of a holder that never fails by itself.
@@ -252,7 +318,7 @@ mod tests {
 
             let start = Instant::now();
             let claim = next(&store).await.unwrap();
-            assert_eq!(claim.number, 1);
+            assert_eq!((claim.number, claim.after_death), (1, true));
             let waited = start.elapsed();
             assert!(
                 (WATCH..WATCH + LOOK_INTERVAL * 2).contains(&waited),
@@ -273,6 +339,7 @@ mod tests {
     async fn a_holder_at_work_keeps_its_claim() {
         let store = MemoryStore::default();
         let mut claim = next(&store).await.unwrap();
+        assert!(!claim.after_death);
         let work = claim.hold(&store, working(sleep(Duration::from_secs(600))));
         let others = async {
             for _ in 0..20 {
@@ -290,7 +357,7 @@ mod tests {
         next(&store).await.unwrap().release(&store).await;
         let start = Instant::now();
         let claim = next(&store).await.unwrap();
-        assert_eq!(claim.number, 1);
+        assert_eq!((claim.number, claim.after_death), (1, false));
 
         // While others watch it, too.
         let release = async {
@@ -299,7 +366,7 @@ mod tests {
         };
         let (watching, ()) = join!(next(&store), release);
         let claim = watching.unwrap();
-        assert_eq!(claim.number, 2);
+        assert_eq!((claim.number, claim.after_death), (2, false));
         let waited = start.elapsed();
         assert!(waited < WATCH, "{waited:?}");
 
@@ -343,7 +410,7 @@ mod tests {
         for looks in [0, 1, 10] {
             let looked = AtomicUsize::new(0);
             let current = || ready(Ok(looked.fetch_add(1, Ordering::SeqCst) < looks)).boxed();
-            let taken = Claim::take(&store, name, &current).await;
+            let taken = Claim::take(&store, name, 0, Some(&current)).await;
             assert_eq!(taken.unwrap_err(), Error::UploadConflict, "{looks}");
         }
         assert!(!store.exists(&name(1)).await.unwrap());
@@ -375,7 +442,7 @@ mod tests {
 
             advance(WATCH).await;
             if replaced {
-                assert_eq!(next(&store).await.unwrap().number, 1);
+                assert!(next(&store).await.unwrap().after_death);
                 if finished {
                     store.delete(&name(0)).await.unwrap();
                     store.delete(&name(1)).await.unwrap();
@@ -392,6 +459,13 @@ mod tests {
                 assert!(claim.is_live());
             }
         }
+
+        // One that was taken without its key may go on before that is there.
+        let store = MemoryStore::default();
+        let mut claim = Claim::first(name, Instant::now());
+        advance(WATCH).await;
+        claim.confirm(&store).await.unwrap();
+        assert!(claim.is_live() && store.exists(&name(0)).await.unwrap());
     }
 
     /// Tells of the write of claim 1, and lets it wait.
@@ -419,7 +493,7 @@ mod tests {
             claim.confirm(&store).await
         };
         let (took_over, came_back) = join!(next(&store), comes_back);
-        assert_eq!(took_over.unwrap().number, 1);
+        assert!(took_over.unwrap().after_death);
         assert_eq!(came_back, Err(Error::UploadConflict));
     }
 

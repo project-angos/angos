@@ -1,15 +1,22 @@
 use std::fs as stdfs;
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::{TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use tempfile::TempDir;
 use tokio::spawn;
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 use crate::fs::Backend;
 use crate::test_util::frame;
-use crate::tests::object_store_conformance;
+use crate::tests::{
+    InPlaceUpload, in_place_upload_goes_on_after_a_death,
+    in_place_upload_is_finished_after_a_death, object_store_conformance,
+};
+use crate::upload_session::pending_key;
 use crate::{ByteStream, Error, ObjectStore};
 
 fn backend(dir: &TempDir) -> Backend {
@@ -60,6 +67,53 @@ async fn delete_prunes_empty_ancestors_up_to_root() {
         "empty ancestors must be pruned after a single-key delete"
     );
     assert!(dir.path().join("tags/live/current").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_place_upload_outlives_a_dead_request() {
+    for start in [&b""[..], b"start "] {
+        let dir = TempDir::new().unwrap();
+        in_place_upload_goes_on_after_a_death(&backend(&dir), start, b"lost bytes").await;
+        let dir = TempDir::new().unwrap();
+        in_place_upload_is_finished_after_a_death(&backend(&dir), start).await;
+    }
+}
+
+/// Taken for dead, a request goes on: in the middle of a write, for which nothing
+/// asks the clock again, and with its next one.
+#[tokio::test(start_paused = true)]
+async fn in_place_upload_holds_nothing_of_a_request_that_was_frozen() {
+    for appended in [&b""[..], b"and more"] {
+        let dir = TempDir::new().unwrap();
+        let store = backend(&dir);
+        let mut upload = InPlaceUpload::new(&store);
+        upload.append(frame(b"start "), Some(6)).await.unwrap();
+        let pending = pending_key(InPlaceUpload::TARGET, &upload.progress);
+
+        let (thaw, thawed) = oneshot::channel::<()>();
+        let rest = stream::once(async {
+            let _ = thawed.await;
+            Ok(Bytes::from_static(b"late"))
+        });
+        let mut frozen = upload.dying();
+        let mut append = Box::pin(frozen.append(Box::pin(frame(b"wrong ").chain(rest)), None));
+        timeout(Duration::from_secs(1), &mut append)
+            .await
+            .expect_err("the body goes on later");
+        let file = stdfs::File::options()
+            .write(true)
+            .open(dir.path().join(pending));
+        let mut writing = file.unwrap();
+        writing.seek(SeekFrom::Start(6)).unwrap();
+
+        upload.append(frame(appended), None).await.unwrap();
+        writing.write_all(b"WRONG").unwrap();
+        upload.finish().await.unwrap();
+        writing.write_all(b"WRONG").unwrap();
+        thaw.send(()).unwrap();
+        assert_eq!(append.await, Err(Error::UploadConflict));
+        assert_eq!(upload.object().await, [b"start ", appended].concat());
+    }
 }
 
 /// A write that opened the staging file before the promotion, or appended
@@ -248,6 +302,12 @@ async fn writes_round_trip_with_durability_enabled() {
     store.complete_upload("up/synced").await.unwrap();
     assert_eq!(written, 13);
     assert_eq!(store.get("up/synced").await.unwrap(), b"durable bytes");
+
+    let mut upload = InPlaceUpload::new(&store);
+    upload.append(frame(b"in "), Some(3)).await.unwrap();
+    upload.append(frame(b"place"), None).await.unwrap();
+    upload.finish().await.unwrap();
+    assert_eq!(upload.object().await, b"in place");
 }
 
 #[tokio::test]

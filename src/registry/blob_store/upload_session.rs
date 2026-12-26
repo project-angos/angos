@@ -336,7 +336,7 @@ impl BlobStore {
             .boxed()
         };
         let store = &self.object;
-        let mut claim = Claim::take(store.as_ref(), name, &current).await?;
+        let mut claim = Claim::take(store.as_ref(), name, 0, Some(&current)).await?;
         let upload_path = namespace.upload_path(session_id);
 
         let takes_over = claim.number > 0;
