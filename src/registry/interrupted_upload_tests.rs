@@ -11,7 +11,7 @@ use futures_util::future::join_all;
 use futures_util::{TryStreamExt, stream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::sync::Notify;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 use tokio::{join, select};
 use tokio_util::io::StreamReader;
 
@@ -22,7 +22,7 @@ use angos_storage::test_util::{HookedStore, StoreHook, StoreOp, frame};
 use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::NamespaceExt;
+use crate::registry::keys::{BlobId, NamespaceExt};
 use crate::registry::test_utils::{
     BlobLayout, RegistryTestCase, create_test_registry, for_each_backend, for_each_backend_in,
     received, start_upload, stored,
@@ -233,6 +233,30 @@ async fn a_slow_request_is_not_dead(test_case: &dyn RegistryTestCase) {
     assert!(stored == slow, "wrong bytes");
 }
 
+/// The session of an upload goes first when it ends, and its claims later.
+async fn nobody_takes_over_without_a_session(test_case: &dyn RegistryTestCase) {
+    let upload = Upload::start(test_case.registry()).await;
+    let (_open, never) = duplex(1);
+    let body = Cursor::new(vec![b'x'; LONG]).chain(never);
+    let died = timeout(Duration::from_secs(5), upload.patch(body, LONG + 1)).await;
+    assert!(died.is_err(), "{died:?}");
+
+    let session = match BlobId::try_from(&upload.id) {
+        Ok(id) => id.session_path(),
+        Err(()) => upload.namespace.upload_session_path(&upload.id),
+    };
+    let end = async {
+        sleep(Duration::from_secs(3)).await;
+        let store = test_case.blob_store().object_store().clone();
+        store.delete(&session).await.unwrap();
+    };
+    let (answer, ()) = join!(upload.patch(Cursor::new(b"late"), 4), end);
+    assert!(
+        matches!(answer, Err(Error::RangeNotSatisfiable)),
+        "{answer:?}"
+    );
+}
+
 async fn an_upload_outlives_its_server(layout: BlobLayout) {
     for_each_backend_in(&[layout], async |test_case| {
         // Shorter than a part, no chunk may follow it on S3.
@@ -247,7 +271,11 @@ async fn an_upload_outlives_its_server(layout: BlobLayout) {
                 uploads.push(goes_on(test_case, before, dies));
             }
         }
-        join!(join_all(uploads), a_slow_request_is_not_dead(test_case));
+        join!(
+            join_all(uploads),
+            a_slow_request_is_not_dead(test_case),
+            nobody_takes_over_without_a_session(test_case)
+        );
     })
     .await;
 }

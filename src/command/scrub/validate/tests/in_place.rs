@@ -25,6 +25,7 @@ use crate::command::scrub::validate::{Pass, Validator};
 use crate::jobs::Queue;
 use crate::jobs::runner::run_once;
 use crate::registry::Error as RegistryError;
+use crate::registry::blob_store::BlobStore;
 use crate::registry::blob_store::in_place_upload::InPlaceSession;
 use crate::registry::collector::Collector;
 use crate::registry::keys::{
@@ -387,6 +388,39 @@ async fn bytes_whose_grant_the_walk_missed_stay() {
         // Not even for the body of the healthy manifest, which references alone
         // hold.
         assert_eq!(actions, Vec::<String>::new());
+    })
+    .await;
+}
+
+/// Records which bytes are read.
+#[derive(Clone, Default)]
+struct Reads(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl StoreHook for Reads {
+    async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+        if let StoreOp::GetStream { key } = op {
+            self.0.lock().unwrap().push(key.to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Each audit would read the whole store otherwise.
+#[tokio::test]
+async fn an_audit_reads_no_bytes_that_a_grant_names() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let site = Site::new(case).await;
+        let since = Utc::now() - TimeDelta::hours(3);
+        site.hold(b"held", since).await;
+        let lost = site.place(UniqueId::at(since), b"lost").await;
+
+        let reads = Reads::default();
+        let object = case.blob_store().object_store().clone();
+        let hooked = Arc::new(HookedStore::new(object, reads.clone()));
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        run_passes(&Arc::new(BlobStore::new(hooked, None)), &site.store, sink).await;
+        assert_eq!(*reads.0.lock().unwrap(), [lost]);
     })
     .await;
 }

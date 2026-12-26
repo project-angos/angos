@@ -36,8 +36,8 @@ use crate::command::scrub;
 use crate::registry::blob::cache_blob;
 use crate::registry::blob_store::BlobStore;
 use crate::registry::keys::{
-    BlobId, DATA_ROOT, DigestExt, LAYOUT_KEY, OWN_ROOT, OwnEntry, Placement, ReclaimEntry, UP_ROOT,
-    USE_ROOT, UniqueId, UseEntry, parse_holder_key,
+    BLOBS_ROOT, BlobId, DATA_ROOT, DigestExt, LAYOUT_KEY, OWN_ROOT, OwnEntry, Placement, REF_ROOT,
+    ReclaimEntry, UP_ROOT, USE_ROOT, UniqueId, UseEntry, parse_holder_key,
 };
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::metadata_store::uses::Uses;
@@ -651,6 +651,52 @@ async fn only_a_manifest_stored_before_1_15_is_redirected_to() {
 
 /// JSON has to be UTF-8, but no parser insists on it where it does not look, and
 /// 1.14 stored such a manifest. No record can hold it.
+fn not_utf_8(subject: &Digest) -> Vec<u8> {
+    let subject = json!({
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "digest": subject,
+        "size": 7,
+        "comment": "?",
+    });
+    let body = json!({"schemaVersion": 2, "layers": [], "subject": subject});
+    let mut manifest = body.to_string().into_bytes();
+    let ignored = manifest.iter().position(|byte| *byte == b'?').unwrap();
+    manifest[ignored] = 0xff;
+    manifest
+}
+
+/// A scrub of 1.14 deletes a body without references, and whoever finds a
+/// record reads the body.
+#[tokio::test]
+async fn a_push_stores_first_what_the_rest_rests_on() {
+    for (layout, root) in [
+        (BlobLayout::Former, REF_ROOT),
+        (BlobLayout::InPlace, BLOBS_ROOT),
+    ] {
+        let cut_off = || -> Arc<dyn ObjectStore> {
+            let failed = AtomicBool::new(false);
+            let memory = Arc::new(MemoryStore::default());
+            Arc::new(HookedStore::new(memory, FailsOnce { root, failed }))
+        };
+        let store = metadata_store_over(cut_off());
+        if layout == BlobLayout::InPlace {
+            switch_to_in_place_blobs(&store).await;
+        }
+        let blob_store = Arc::new(BlobStore::new(cut_off(), None));
+        let registry = &*create_test_registry(blob_store.clone(), store.clone());
+        let app = &repo("app");
+
+        let manifest = &not_utf_8(&Digest::sha256_of_bytes(b"an image"));
+        let digest = &Digest::sha256_of_bytes(manifest);
+        let pushed = push(registry, app, "latest", manifest).await;
+        assert!(matches!(pushed, Err(Error::Internal(_))), "{pushed:?}");
+        assert!(blob_store.size(digest).await.is_err(), "{layout:?}");
+        let recorded = store.revision_exists(app, digest).await.unwrap();
+        assert!(!recorded, "{layout:?}");
+        push(registry, app, "latest", manifest).await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_manifest_that_is_not_utf_8_is_served_as_it_was_pushed() {
     for layout in EVERY_LAYOUT {
@@ -664,16 +710,7 @@ async fn a_manifest_that_is_not_utf_8_is_served_as_it_was_pushed() {
         let registry = &*create_test_registry(blob_store, metadata_store.clone());
         let app = &repo("app");
         let layer = upload_blob(registry, app, b"a layer").await;
-        let subject = json!({
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "digest": layer,
-            "size": 7,
-            "comment": "?",
-        });
-        let body = json!({"schemaVersion": 2, "layers": [], "subject": subject});
-        let mut manifest = body.to_string().into_bytes();
-        let ignored = manifest.iter().position(|byte| *byte == b'?').unwrap();
-        manifest[ignored] = 0xff;
+        let manifest = not_utf_8(&layer);
         push(registry, app, "latest", &manifest).await.unwrap();
         check_pull(
             registry,
@@ -942,26 +979,69 @@ async fn a_closing_request_can_be_repeated() {
 #[tokio::test]
 async fn a_closing_request_cut_off_before_its_grant_can_be_repeated() {
     for_each_backend_in(&[BlobLayout::InPlace], async |case| {
-        let hook = FailsOnce {
-            root: OWN_ROOT,
-            failed: AtomicBool::new(false),
-        };
-        let object = case.metadata_store().object_store().clone();
-        let metadata_store = metadata_store_over(Arc::new(HookedStore::new(object, hook)));
-        assert!(metadata_store.switched().await);
-        let registry = &*create_test_registry(case.blob_store(), metadata_store);
-        let app = &repo("app");
-        let content = b"a layer";
-        let digest = &Digest::sha256_of_bytes(content);
+        // Its session, its bytes, and what the namespace holds.
+        for root in [UP_ROOT, DATA_ROOT, OWN_ROOT] {
+            let app = &repo("app");
+            let content = root.as_bytes();
+            let digest = &Digest::sha256_of_bytes(content);
+            let session_id = &start_upload(case.registry(), app).await;
+            patch(case.registry(), app, session_id, content)
+                .await
+                .unwrap();
 
-        let session_id = &start_upload(registry, app).await;
-        let closed = close(registry, app, session_id, digest, content).await;
-        assert!(matches!(closed, Err(Error::Internal(_))), "{closed:?}");
-        assert!(stored(registry, app, digest).await.is_err());
-        close(registry, app, session_id, digest, content)
+            let cut_off = |object: &Arc<dyn ObjectStore>| -> Arc<dyn ObjectStore> {
+                let failed = AtomicBool::new(false);
+                Arc::new(HookedStore::new(object.clone(), FailsOnce { root, failed }))
+            };
+            let blob_store = BlobStore::new(cut_off(case.blob_store().object_store()), None);
+            let metadata_store = metadata_store_over(cut_off(case.metadata_store().object_store()));
+            assert!(metadata_store.switched().await);
+            let registry = &*create_test_registry(Arc::new(blob_store), metadata_store);
+            let closed = close(registry, app, session_id, digest, b"").await;
+            assert!(matches!(closed, Err(Error::Internal(_))), "{closed:?}");
+            assert!(stored(registry, app, digest).await.is_err());
+            close(registry, app, session_id, digest, b"").await.unwrap();
+            assert_eq!(stored(registry, app, digest).await.unwrap(), content);
+        }
+    })
+    .await;
+}
+
+/// Fails to put together what the requests of a staged upload wrote.
+struct NeverCompletes;
+
+#[async_trait]
+impl StoreHook for NeverCompletes {
+    async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+        match op {
+            StoreOp::CompleteUpload { .. } => Err(StorageError::Backend("cut off".to_string())),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The sweeper finds what a staged upload leaves by its new session. Without
+/// the old one no request finishes it twice.
+#[tokio::test]
+async fn a_staged_upload_cut_off_at_its_end_is_the_sweepers() {
+    for_each_backend_in(&[BlobLayout::Former], async |case| {
+        let app = &repo("app");
+        let session_id = &start_upload(case.registry(), app).await;
+        patch(case.registry(), app, session_id, LAYER)
             .await
             .unwrap();
-        assert_eq!(stored(registry, app, digest).await.unwrap(), content);
+        switch_to_in_place_blobs(&case.metadata_store()).await;
+
+        let object = case.blob_store().object_store().clone();
+        let hooked = Arc::new(HookedStore::new(object.clone(), NeverCompletes));
+        let blob_store = Arc::new(BlobStore::new(hooked, None));
+        let registry = &*create_test_registry(blob_store, case.metadata_store());
+        let digest = &Digest::sha256_of_bytes(LAYER);
+        let closed = close(registry, app, session_id, digest, b"").await;
+        assert!(matches!(closed, Err(Error::Internal(_))), "{closed:?}");
+        let sessions = keys(&object, UP_ROOT).await;
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_unknown(&close(registry, app, session_id, digest, b"").await);
     })
     .await;
 }
@@ -1070,9 +1150,33 @@ async fn a_cancelled_upload_leaves_no_bytes_and_takes_none() {
         cancel(registry, app, session_id).await.unwrap();
         let data = keys(case.blob_store().object_store(), DATA_ROOT).await;
         assert!(data.is_empty(), "{data:?}");
+        let open = case.blob_store().open_in_place_uploads().await.unwrap();
+        assert!(open.is_empty(), "{open:?}");
         assert_unknown(&received(registry, app, session_id).await);
         assert_unknown(&patch(registry, app, session_id, &content).await);
         assert_unknown(&close(registry, app, session_id, digest, b"").await);
+    })
+    .await;
+}
+
+/// The write that has its session say so may be lost.
+#[tokio::test]
+async fn cancelling_a_finished_upload_is_no_error_and_leaves_its_bytes() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let (registry, blob_store) = (case.registry(), case.blob_store());
+        let app = &repo("app");
+        let session_id = &start_upload(registry, app).await;
+        patch(registry, app, session_id, LAYER).await.unwrap();
+        let id = BlobId::try_from(session_id).unwrap();
+        let session = blob_store.in_place_session(id).await.unwrap().unwrap();
+        blob_store
+            .finish_in_place(id, &session.progress)
+            .await
+            .unwrap();
+
+        cancel(registry, app, session_id).await.unwrap();
+        let data = blob_store.object_store().get(&id.data_path()).await;
+        assert_eq!(data.unwrap(), LAYER);
     })
     .await;
 }
@@ -1188,6 +1292,30 @@ async fn a_cache_fill_during_which_the_store_switches_ends_in_place() {
     .await;
 }
 
+/// Nor how old the answer of the store gets by which it began.
+#[tokio::test(start_paused = true)]
+async fn a_cache_fill_that_outlasts_the_answer_of_the_store_keeps_nothing() {
+    let silent = Silent::default();
+    let memory: Arc<dyn ObjectStore> = Arc::new(MemoryStore::default());
+    let metadata = Arc::new(HookedStore::new(memory, silent.clone()));
+    let blobs: Arc<dyn ObjectStore> = Arc::new(MemoryStore::default());
+    let blob_store = Arc::new(BlobStore::new(blobs.clone(), None));
+    let registry = &*create_test_registry(blob_store, metadata_store_over(metadata));
+    let (app, digest) = (&repo("app"), &Digest::sha256_of_bytes(LAYER));
+
+    let (body, mut upstream) = duplex(1);
+    let length = LAYER.len() as u64;
+    let fetch = cache_blob(&registry.collector, app, digest, Box::new(body), length);
+    let (cached, ()) = join!(fetch, async {
+        upstream.write_all(&LAYER[..3]).await.unwrap();
+        silent.on.store(true, Ordering::SeqCst);
+        sleep(Duration::from_secs(5 * 60 + 1)).await;
+        upstream.write_all(&LAYER[3..]).await.unwrap();
+    });
+    assert!(matches!(cached, Err(Error::Internal(_))), "{cached:?}");
+    assert_eq!(keys(&blobs, "").await, Vec::<String>::new());
+}
+
 /// An upload is hashed as its session says, so a closing request that names
 /// another algorithm cannot be answered, nor its body be taken back.
 #[tokio::test]
@@ -1208,9 +1336,12 @@ async fn a_closing_request_of_another_algorithm_leaves_the_upload_as_it_was() {
             .await
             .unwrap();
 
+        let blobs = case.blob_store().object_store().clone();
+        let before = keys(&blobs, "").await;
         let sha256 = &Digest::sha256_of_bytes(content);
         let refused = close(registry, app, &session_id, sha256, &content[3..]).await;
         assert!(matches!(refused, Err(Error::DigestInvalid)), "{refused:?}");
+        assert_eq!(keys(&blobs, "").await, before);
         assert_eq!(received(registry, app, &session_id).await.unwrap(), 3);
         let sha512 = &Digest::from_bytes(Algorithm::Sha512, content);
         close(registry, app, &session_id, sha512, &content[3..])
@@ -1394,7 +1525,7 @@ async fn answers_of_writers(
     registry: &Registry,
     app: &Namespace,
     session_id: &UploadSessionId,
-) -> [(&'static str, Result<(), Error>); 9] {
+) -> [(&'static str, Result<(), Error>); 11] {
     let layer = &Digest::sha256_of_bytes(LAYER);
     let manifest = &naming("layers", layer);
     let image = &Digest::sha256_of_bytes(manifest);
@@ -1404,9 +1535,28 @@ async fn answers_of_writers(
         target: None,
     };
     let started = registry.handle_start_upload(None, request, empty()).await;
+    let request = StartUploadRequest {
+        namespace: app.clone(),
+        digest_algorithm: None,
+        target: Some(StartUploadTarget {
+            digest: layer.clone(),
+            content_length: None,
+        }),
+    };
+    let known = registry.handle_start_upload(None, request, empty()).await;
     let patched = patch(registry, app, session_id, b"more").await;
     let closed = close(registry, app, session_id, layer, &LAYER[3..]).await;
     let mounted = mount(registry, &repo("other"), Some(app), layer).await;
+    let request = MountBlobRequest {
+        namespace: repo("other"),
+        mount: BlobMount {
+            digest: layer.clone(),
+            from: None,
+        },
+    };
+    let granted = registry
+        .handle_mount_blob(None, request, Some(app.clone()))
+        .await;
     let pushed = push(registry, app, "new", manifest).await;
     let fetched = cache_blob(
         &registry.collector,
@@ -1418,9 +1568,11 @@ async fn answers_of_writers(
     .await;
     [
         ("POST", started.map(|_| ())),
+        ("POST of a blob that is there", known.map(|_| ())),
         ("PATCH", patched.map(|_| ())),
         ("PUT", closed.map(|_| ())),
         ("mount", mounted.map(|_| ())),
+        ("mount from a source that was found", granted.map(|_| ())),
         ("push", pushed.map(|_| ())),
         ("cache fill", fetched),
         ("HEAD", head(registry, app, layer).await.map(|_| ())),

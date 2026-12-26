@@ -616,8 +616,13 @@ async fn a_blob_whose_only_reference_dangles_is_reclaimed_in_one_run() {
 async fn a_blob_the_reference_walk_saw_referenced_is_never_reclaimed() {
     for_each_backend(async |test_case| {
         let namespace = &Namespace::try_new("test-repo/ref-witness").unwrap();
-        let (_, _, layer_digest) = push_healthy_image(test_case, namespace).await;
+        // As 1.14 stores a layer, for blob GC looks at such bytes alone.
+        let layer_digest = put_blob_direct(&test_case.blob_store(), b"layer").await;
         let metadata_store = test_case.metadata_store();
+        metadata_store
+            .grant(namespace, &layer_digest)
+            .await
+            .unwrap();
 
         let sink = Arc::new(Mutex::new(Vec::new()));
         let validator = Validator::new(

@@ -289,6 +289,7 @@ mod tests {
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
     use super::*;
+    use crate::metrics_provider;
     use crate::registry::metadata_store::Settings;
     use crate::registry::s3_connection::S3ConnectionConfig;
     use crate::registry::test_utils::{
@@ -514,6 +515,20 @@ mod tests {
         assert_eq!(due, switches.len());
     }
 
+    /// The log need not repeat it each time the store is asked again.
+    #[test]
+    fn a_switch_is_news_once() {
+        metrics_provider::initialize_metrics();
+        let switch = Switch(Sender::new(Known::Nothing));
+        let mut news = switch.0.subscribe();
+        for is_news in [true, false] {
+            let learned = Known::Switched(Instant::now());
+            assert!(switch.learn(learned, LayoutAccess::Read));
+            assert_eq!(news.has_changed().unwrap(), is_news);
+            news.mark_unchanged();
+        }
+    }
+
     /// No request waits for the one that asks the store again.
     #[tokio::test]
     async fn the_last_answer_stands_while_one_caller_asks_again() {
@@ -666,6 +681,10 @@ mod tests {
             let started = process(case, LayoutAccess::Keep);
             assert!(!started.switched().await);
             assert_eq!(object.get(LAYOUT_KEY).await.unwrap(), b"{");
+            // Not even to itself, until the first grant does.
+            put(case, &own, "").await;
+            wait().await;
+            assert!(started.switched().await);
         })
         .await;
     }

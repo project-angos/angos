@@ -221,3 +221,38 @@ async fn put_fallback_manifests(
     .await??;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::join;
+    use tokio::task::yield_now;
+
+    use super::*;
+
+    /// Whoever comes next would get a lock of its own.
+    #[tokio::test]
+    async fn a_lock_that_somebody_waits_for_is_not_forgotten() {
+        let namespace = Namespace::try_new("apps/web").unwrap();
+        let subject = Digest::sha256_of_bytes(b"subject");
+        let merging = AtomicBool::new(false);
+        let merge = || {
+            with_subject_lock(&namespace, &subject, async || {
+                assert!(!merging.swap(true, Ordering::SeqCst), "two merges at once");
+                for _ in 0..10 {
+                    yield_now().await;
+                }
+                merging.store(false, Ordering::SeqCst);
+                Ok(())
+            })
+        };
+        let twice = async {
+            merge().await?;
+            merge().await
+        };
+        let (twice, waiting) = join!(twice, merge());
+        twice.unwrap();
+        waiting.unwrap();
+    }
+}

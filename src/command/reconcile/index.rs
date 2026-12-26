@@ -306,7 +306,11 @@ mod tests {
             };
 
             let sink = Mutex::new(Vec::new());
-            checker(false, true).check(&namespace, &sink).await.unwrap();
+            let run = checker(false, true);
+            // Many images may share the layer: a run enqueues it once.
+            for _ in 0..2 {
+                run.check(&namespace, &sink).await.unwrap();
+            }
             assert_eq!(enqueued(&sink), vec![(layer.to_string(), false)]);
 
             let sink = Mutex::new(Vec::new());

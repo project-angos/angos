@@ -883,7 +883,32 @@ async fn in_place_upload_never_copies_the_object() {
             "POST data?uploadId",
         ]
     );
+    // A client that lost the answer has nothing sent again.
+    upload.finish().await.unwrap();
+    assert_eq!(
+        recorder.take(),
+        ["PUT scratch/chunk.2", "GET scratch/chunk.2", "HEAD data"]
+    );
     assert_eq!(upload.object().await, [&b"short"[..], &long].concat());
+    upload.discard().await.unwrap();
+}
+
+/// Each short chunk stages all that no part holds yet, and only the progress
+/// before the last append may still be gone on from.
+#[tokio::test]
+async fn in_place_upload_of_short_chunks_keeps_two_tails() {
+    let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+    let mut upload = InPlaceUpload::new(&store);
+    for _ in 0..5 {
+        upload.append(frame(b"short"), Some(5)).await.unwrap();
+    }
+
+    let mut left = store.list("up/scratch", 20, None).await.unwrap().items;
+    left.retain(|name| name.starts_with("tail."));
+    let progress = &upload.progress;
+    let mut kept = [progress.folded.clone(), progress.tail.clone()].map(Option::unwrap);
+    kept.sort_unstable();
+    assert_eq!(left, kept);
     upload.discard().await.unwrap();
 }
 
@@ -980,6 +1005,9 @@ async fn in_place_first_appends_of_any_length_have_one_winner() {
     let Ok([(upload, body)]) = <[_; 1]>::try_from(winners) else {
         panic!("one append must win");
     };
+    let mut left = store.list("up/scratch", 10, None).await.unwrap().items;
+    left.retain(|name| name.starts_with("tail."));
+    assert_eq!(left, Vec::from_iter(upload.progress.tail.clone()));
     upload.finish().await.unwrap();
     assert!(upload.object().await == body, "not the winner's bytes");
     upload.discard().await.unwrap();
@@ -1040,6 +1068,21 @@ async fn in_place_long_append_is_retried_after_a_failure() {
     upload.discard().await.unwrap();
 }
 
+/// The object that a long first append claims the upload with has to outlive a
+/// cancel: without it the next append would take the upload up again.
+#[tokio::test]
+async fn in_place_cancel_after_a_failed_long_append_takes_no_more() {
+    let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+    let mut upload = InPlaceUpload::new(&store);
+    let long = bytes(6 * MIB, 19);
+    upload.append(interrupted(&long), None).await.unwrap_err();
+    upload.cancel().await.unwrap();
+
+    let late = upload.append(frame(b"late"), Some(4)).await;
+    assert_eq!(late, Err(Error::UploadConflict));
+    upload.discard().await.unwrap();
+}
+
 /// What S3 applied while the answer got lost must not cost the client its
 /// upload: a claimed offset would stay taken for good.
 #[tokio::test]
@@ -1073,6 +1116,8 @@ async fn in_place_upload_survives_the_loss_of_the_answer_to_a_claim() {
                 .append(frame(b"end"), Some(3))
                 .await
                 .unwrap_or_else(|e| panic!("{context}: {e}"));
+            // Another one means that it waited for its own to lapse.
+            assert_eq!(upload.progress.claims, 2, "{context}");
             upload
                 .finish()
                 .await

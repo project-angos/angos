@@ -41,8 +41,8 @@ use crate::registry::holding::{
     Access, advertised, any_grant, finish_upload, grant_again, mount, readable,
 };
 use crate::registry::keys::{
-    BlobId, DigestExt, GrantId, LAYOUT_KEY, LOST_AND_FOUND_PREFIX, NamespaceExt, OwnEntry,
-    Placement, ReclaimEntry, UP_ROOT, UniqueId, UseEntry,
+    BlobId, DigestExt, GrantId, LAYOUT_KEY, LOST_AND_FOUND_PREFIX, NamespaceExt, OWN_ROOT,
+    OwnEntry, Placement, ReclaimEntry, UP_ROOT, USE_ROOT, UniqueId, UseEntry,
 };
 use crate::registry::manifest::ReferencePolicy;
 use crate::registry::metadata_store::grants::{GrantKey, GrantState};
@@ -1118,6 +1118,25 @@ async fn an_unused_layer_waits_a_whole_window_for_its_manifest() {
     .await;
 }
 
+/// Its close may be lost, but whoever queues it again must not put it off.
+#[tokio::test]
+async fn a_condemned_grant_waits_one_window_however_often_it_is_evaluated() {
+    for_each_site(async |site| {
+        let owner = Namespace::try_new("owner").unwrap();
+        let window = site.metadata_store.settings.gc_window();
+        site.seed(&owner, Held::InPlace).await;
+        for waited in [TimeDelta::zero(), window / 3, window / 2] {
+            let site = site.after(waited);
+            let evaluated = site.collector.evaluate(&owner, &LAYER_DIGEST, site.now);
+            evaluated.await.unwrap();
+            assert_eq!(site.queued().await, [("gc.close", window - waited)]);
+            let (key, _) = site.next_job().await.unwrap().unwrap();
+            site.drop_job(&key).await.unwrap();
+        }
+    })
+    .await;
+}
+
 /// Whether an upload found the layer there already or a client mounted it, the
 /// grant names bytes that are not its own, and the build may stop there.
 #[tokio::test]
@@ -1647,6 +1666,10 @@ async fn deleting_a_blob_hides_it_at_once_unless_a_manifest_may_use_it() {
             site.delete_blob(&owner).await.unwrap();
             assert!(!site.readable(&owner).await.unwrap(), "held {held:?}");
             assert!(!site.blobs().await.unwrap().is_empty(), "a pull may run");
+            let left = keys(site.metadata.as_ref()).await.unwrap();
+            let holds = |key: &&String| key.starts_with(OWN_ROOT) || key.starts_with(USE_ROOT);
+            let left: Vec<_> = left.iter().filter(holds).collect();
+            assert!(left.is_empty(), "held {held:?}: {left:?}");
             // To finish what a crash would have left closing.
             let queued = site.queued().await;
             assert!(
@@ -2323,12 +2346,39 @@ async fn the_listing_of_a_layer_goes_with_the_last_of_its_bytes() {
         site.reclaim(Placement::Digest).await.unwrap();
         assert!(store.has_listing_body(&LAYER_DIGEST).await.unwrap());
 
-        store
-            .delete_grant(&owner, &LAYER_DIGEST, grant)
-            .await
-            .unwrap();
-        site.reclaim(grant.placement()).await.unwrap();
-        assert!(!store.has_listing_body(&LAYER_DIGEST).await.unwrap());
+        // The same bytes once more, as 1.14 stores and holds them.
+        let former = site.seed(&owner, Held::ByLegacyKey).await;
+        for (grant, listed) in [(grant, true), (former, false)] {
+            store
+                .delete_grant(&owner, &LAYER_DIGEST, grant)
+                .await
+                .unwrap();
+            site.reclaim(grant.placement()).await.unwrap();
+            let stays = store.has_listing_body(&LAYER_DIGEST).await.unwrap();
+            assert_eq!(stays, listed, "without {grant:?}");
+        }
+    })
+    .await;
+}
+
+/// Nothing else comes back to it but a scrub.
+#[tokio::test]
+async fn the_announcement_of_a_deletion_that_crashed_goes_with_the_next_one() {
+    for_each_site(async |site| {
+        let crashed = ReclaimEntry {
+            nonce: UniqueId::at(site.long_ago()),
+            placement: Placement::Digest,
+        };
+        let store = &site.metadata_store;
+        store.put_reclaim(&LAYER_DIGEST, &crashed).await.unwrap();
+        site.reclaim(Placement::Digest).await.unwrap();
+
+        let left = keys(site.metadata.as_ref()).await.unwrap();
+        let announced = LAYER_DIGEST.reclaim_dir();
+        assert!(
+            !left.iter().any(|key| key.starts_with(&announced)),
+            "{left:?}"
+        );
     })
     .await;
 }

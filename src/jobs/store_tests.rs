@@ -1,6 +1,7 @@
+use std::fs::File;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -1430,6 +1431,33 @@ async fn a_job_whose_worker_keeps_dying_dead_letters() {
             assert_eq!(store.count_failed(Queue::Cache).await.expect("failed"), 1);
         })
         .await;
+    }
+}
+
+/// Its holder may still run, but it must not block the key for ever.
+#[tokio::test]
+async fn a_claim_that_nobody_can_read_lapses_after_twice_its_lease() {
+    let (raw, dir) = fs_store();
+    let store = job_store(raw.clone(), ClaimMode::Atomic);
+    let job = dummy_envelope("cache.ns:sha256:torn");
+    let claim = job_claim_path(&job.lock_key);
+    store.enqueue(job).await.expect("enqueue");
+    raw.put(&claim, Bytes::from_static(b"{"))
+        .await
+        .expect("tear the claim");
+
+    let lease = JobQueueConfig::default().claim_ttl_secs;
+    for (age, stays) in [(lease * 2 - 10, true), (lease * 2 + 10, false)] {
+        File::options()
+            .write(true)
+            .open(dir.path().join(&claim))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+        let outcome = store.claim_one(Queue::Cache).await.expect("claim");
+        assert!(outcome.claimed.is_none(), "after {age} s");
+        let left = raw.exists(&claim).await.expect("look for the claim");
+        assert_eq!(left, stays, "after {age} s");
     }
 }
 
