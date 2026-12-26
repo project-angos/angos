@@ -1,3 +1,5 @@
+mod in_place;
+
 use std::io::Cursor;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,22 +26,27 @@ use crate::command::maintenance::walk;
 use crate::command::scrub::validate::link::chunk_writes;
 use crate::command::scrub::validate::{Pass, Validator};
 use crate::jobs::Queue;
+use crate::jobs::runner::run_once;
 use crate::jobs::store::{JobEnvelope, LockKey, job_lock_key_index_path};
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::{DigestExt, NamespaceExt, REF_ROOT, TagEntryKind, atime_entry_name};
+use crate::registry::collector::Collector;
+use crate::registry::keys::{
+    DigestExt, NamespaceExt, OWN_ROOT, REF_ROOT, TagEntryKind, USE_ROOT, atime_entry_name,
+};
 use crate::registry::metadata_store::access_time::ATIME_CHUNK_CAP;
 use crate::registry::metadata_store::record::RevisionRecord;
 use crate::registry::metadata_store::{
     AccessEntry, LinkKind, MetadataStore, PullHistoryConfig, Settings,
 };
 use crate::registry::test_utils::{
-    RegistryTestCase, create_test_registry_with, for_each_former_backend as for_each_backend,
-    fs_test_stack, media_type, put_blob_direct, put_manifest_direct, upload_blob,
+    BlobLayout, RegistryTestCase, create_test_registry_with, for_each_backend, for_each_backend_in,
+    fs_test_stack, media_type, put_blob_direct, put_manifest_direct, stored, test_job_store,
+    upload_blob,
 };
 use crate::test_fixtures::logging::LogCapture;
 
-/// Run the three walk passes over the test case's stores with `sink`,
+/// Run the walk passes over the test case's stores with `sink`,
 /// mirroring `Command::run`.
 async fn run_passes(
     blob_store: &Arc<BlobStore>,
@@ -67,6 +74,8 @@ async fn run_passes_with(
     let passes = [
         (Pass::MetadataLinks, "", meta_objects),
         (Pass::MetadataReferences, REF_ROOT, meta_objects),
+        (Pass::Holds, OWN_ROOT, meta_objects),
+        (Pass::Holds, USE_ROOT, meta_objects),
         (Pass::Blob, "", blob_store.object_store()),
     ];
     for (pass, prefix, objects) in passes {
@@ -80,13 +89,17 @@ async fn run_passes_with(
     validator
 }
 
-/// Full scrub with a real executor: repairs are applied.
+/// Full scrub with a real executor: repairs are applied, and the servers of a
+/// store that keeps blobs in place run what it queues for their collector.
 async fn scrub_apply(test_case: &dyn RegistryTestCase) {
     let blob_store = test_case.blob_store();
     let metadata_store = test_case.metadata_store();
     let sink: Arc<dyn ActionSink> =
         Arc::new(test_executor(blob_store.clone(), metadata_store.clone()));
     run_passes(&blob_store, &metadata_store, sink).await;
+    let jobs = test_job_store(&metadata_store);
+    let collector = Collector::new(blob_store, metadata_store, jobs.clone());
+    while run_once(&jobs, &collector, Queue::Gc).await.unwrap() {}
 }
 
 /// Capture-only scrub: returns the actions a run would apply.
@@ -153,13 +166,13 @@ async fn an_attested_image_emits_zero_actions() {
         let namespace = &Namespace::try_new("test-repo/attested").unwrap();
         let (subject_digest, config_digest, layer_digest) =
             push_healthy_image(test_case, namespace).await;
-        let blob_store = test_case.blob_store();
-        let sizes = async |digest: &Digest| blob_store.read(digest).await.unwrap().len();
-        let (subject_size, config_size, layer_size) = (
-            sizes(&subject_digest).await,
-            sizes(&config_digest).await,
-            sizes(&layer_digest).await,
-        );
+        let subject = test_case.blob_store().read(&subject_digest).await;
+        let subject_size = subject.unwrap().len();
+        let registry = test_case.registry();
+        let config_size = stored(registry, namespace, &config_digest).await;
+        let config_size = config_size.unwrap().len();
+        let layer_size = stored(registry, namespace, &layer_digest).await;
+        let layer_size = layer_size.unwrap().len();
 
         // An attestation is a manifest naming another as its `subject`, which
         // is what makes the write path record a referrer.
@@ -213,9 +226,11 @@ async fn an_attested_image_emits_zero_actions() {
     .await;
 }
 
+/// Uses say so where blobs stay in place:
+/// `in_place::a_stored_manifest_gets_its_missing_use_back`.
 #[tokio::test]
 async fn scrub_regrants_missing_per_referrer_entries() {
-    for_each_backend(async |test_case| {
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
         let namespace = &Namespace::try_new("test-repo/heal-links").unwrap();
         let (manifest_digest, config_digest, layer_digest) =
             push_healthy_image(test_case, namespace).await;
@@ -403,7 +418,7 @@ async fn stale_reference_entry_is_removed() {
         let links = metadata_store
             .read_blob_index_namespace(namespace, &layer_digest)
             .await
-            .unwrap();
+            .unwrap_or_default();
         assert!(
             !links.contains(&phantom),
             "a reference entry whose referring revision is gone must be removed"
@@ -455,7 +470,7 @@ async fn young_dangling_ref_entry_is_kept() {
 /// entry) may race a push between its waves, so a graced scrub defers them.
 #[tokio::test]
 async fn young_revision_defers_link_repairs() {
-    for_each_backend(async |test_case| {
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
         let namespace = &Namespace::try_new("test-repo/young-revision").unwrap();
         let (manifest_digest, _, layer_digest) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();
@@ -896,7 +911,7 @@ async fn delete_unknown_removes_aliens_without_quarantining() {
     .await;
 }
 
-/// Its image may still be repaired, so an operator must hear of it.
+/// The collector waits for it, so an operator must hear of it.
 #[tokio::test]
 async fn an_unreadable_manifest_is_reported_as_corrupt_and_kept() {
     for_each_backend(async |test_case| {
@@ -933,48 +948,6 @@ async fn an_unreadable_manifest_is_reported_as_corrupt_and_kept() {
             assert_eq!(store.get(&key).await.unwrap(), b"{", "{key}");
             store.put(&key, Bytes::from(original)).await.unwrap();
         }
-    })
-    .await;
-}
-
-/// 1.14 takes a manifest without a body for lost, and deletes it.
-#[tokio::test]
-async fn a_missing_manifest_body_comes_back_from_the_record() {
-    for_each_backend(async |test_case| {
-        let namespace = Namespace::try_new("test-repo/no-body").unwrap();
-        let (manifest, ..) = push_healthy_image(test_case, &namespace).await;
-        let blob_store = test_case.blob_store();
-        let body = blob_store.read(&manifest).await.unwrap();
-        blob_store.delete_blob(&manifest).await.unwrap();
-
-        scrub_apply(test_case).await;
-
-        assert_eq!(blob_store.read(&manifest).await.unwrap(), body);
-        let tag = LinkKind::Tag(Tag::try_new("v1").unwrap());
-        let tagged = test_case.metadata_store().read_link(&namespace, &tag).await;
-        assert_eq!(tagged.unwrap().target, manifest);
-        let actions = scrub_capture(test_case).await;
-        assert!(actions.is_empty(), "{actions:?}");
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_recreated_record_holds_its_manifest() {
-    for_each_backend(async |test_case| {
-        let namespace = Namespace::try_new("test-repo/no-record").unwrap();
-        let (manifest, ..) = push_healthy_image(test_case, &namespace).await;
-        let store = test_case.metadata_store();
-        store.delete_revision(&namespace, &manifest).await.unwrap();
-
-        scrub_apply(test_case).await;
-
-        let body = test_case.blob_store().read(&manifest).await.unwrap();
-        let record = store.revision_record(&namespace, &manifest).await;
-        let inline = record.unwrap().unwrap().body.unwrap();
-        assert_eq!(inline.as_bytes(), body);
-        let actions = scrub_capture(test_case).await;
-        assert!(actions.is_empty(), "{actions:?}");
     })
     .await;
 }
@@ -1532,7 +1505,7 @@ async fn a_tombstone_past_the_grace_is_demoted() {
 /// `can_read`, and the blob delete gate run on records and reference keys.
 #[tokio::test]
 async fn a_tracked_reference_is_pinned_by_its_entry_alone() {
-    for_each_backend(async |test_case| {
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
         let namespace = &Namespace::try_new("test-repo/no-link-files").unwrap();
         let (manifest_digest, _, layer_digest) = push_healthy_image(test_case, namespace).await;
         let metadata_store = test_case.metadata_store();

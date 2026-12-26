@@ -81,7 +81,7 @@ impl Collector {
             } else if is_finished(object.as_ref(), target).await? {
                 // The write that named the digest was lost, or an older one came
                 // after it. A grant may be there all the same.
-                warn!("Leaving '{key}' as it is: it is finished, but its session is not");
+                warn!("Leaving '{key}' to scrub: it is finished, but its session is not");
             } else {
                 object.discard_upload(target).await?;
             }

@@ -153,15 +153,6 @@ where
     for_each_backend_in(EVERY_LAYOUT, test).await;
 }
 
-/// [`for_each_backend`] over the former layout alone, the one that scrub and
-/// prune know how to maintain.
-pub async fn for_each_former_backend<F>(test: F)
-where
-    F: AsyncFn(&dyn RegistryTestCase),
-{
-    for_each_backend_in(&[BlobLayout::Former], test).await;
-}
-
 /// Run `test` once per registry backend and layout given, naming the active
 /// ones in the captured output and running the case's cleanup afterwards.
 pub async fn for_each_backend_in<F>(layouts: &[BlobLayout], test: F)

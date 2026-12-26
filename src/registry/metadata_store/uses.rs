@@ -98,6 +98,18 @@ impl MetadataStore {
             .try_filter_map(|name| ready(Ok(name.parse().ok())))
     }
 
+    /// The uses `namespace` has of `digest`, whatever stands behind them, 1.14's
+    /// references aside.
+    pub async fn list_uses(
+        &self,
+        namespace: &Namespace,
+        digest: &Digest,
+    ) -> Result<Vec<UseEntry>, Error> {
+        self.use_entries(&digest.use_namespace_dir(namespace))
+            .try_collect()
+            .await
+    }
+
     /// Announce that `manifest` uses `digest`, under the nonce of its push.
     pub async fn put_use(
         &self,

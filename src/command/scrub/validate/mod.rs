@@ -5,6 +5,7 @@
 //! counted, so one bad object never aborts a walk.
 
 mod blob;
+mod in_place;
 mod jobs;
 mod link;
 mod reference;
@@ -12,7 +13,7 @@ mod reference;
 mod tests;
 
 use std::collections::HashSet;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -30,7 +31,7 @@ use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 
-/// One of the three walk passes. Later passes rely on earlier repairs: links
+/// One of the four walk passes. Later passes rely on earlier repairs: links
 /// are healed and grants reconciled before entries are pruned against them,
 /// and the index is healed before blob GC reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,10 @@ pub enum Pass {
     MetadataLinks,
     /// Metadata store, the `v2/ref/` subtree: the blob-index reference keys.
     MetadataReferences,
+    /// Metadata store, the `v2/own/` and `v2/use/` subtrees: which namespace
+    /// holds which blob in a store that keeps blobs in place, and for which
+    /// manifest.
+    Holds,
     /// Blob store: blob data and upload artifacts.
     Blob,
 }
@@ -61,7 +66,8 @@ pub struct Validator {
     /// walk does not repeat their prefix-level actions.
     handled: Mutex<HashSet<u64>>,
     /// Digests the reference walk read live references for: a witness,
-    /// independent of the per-blob listing, against which blob GC decides.
+    /// independent of the per-blob listing, against which blob GC decides. And
+    /// the ids of the bytes that grants name.
     seen_refs: Mutex<HashSet<u64>>,
 }
 
@@ -143,7 +149,31 @@ impl Validator {
                     link,
                 },
             ) => self.validate_ref(key, &digest, &namespace, link).await,
+            (
+                Pass::Holds,
+                KeyCategory::Own {
+                    digest, namespace, ..
+                },
+            ) => self.validate_holds(&namespace, &digest).await,
+            (Pass::Holds, KeyCategory::Reclaim { entry, .. }) => {
+                self.validate_reclaim(key, &entry).await
+            }
+            (
+                Pass::Holds,
+                KeyCategory::Use {
+                    digest,
+                    namespace,
+                    entry,
+                },
+            ) => self.validate_use(key, &namespace, &digest, &entry).await,
+            (Pass::MetadataLinks, KeyCategory::UsesKnown { namespace }) => {
+                self.validate_uses_known(key, &namespace).await
+            }
             (Pass::Blob, KeyCategory::BlobData { digest }) => self.validate_blob(&digest).await,
+            (Pass::Blob, KeyCategory::PlacedData { id }) => self.validate_placed_data(id).await,
+            (Pass::Blob, KeyCategory::UploadSession { id }) => {
+                self.validate_upload_session(key, id).await
+            }
             (
                 Pass::Blob,
                 KeyCategory::UploadArtifact {
@@ -235,6 +265,17 @@ impl Validator {
             .await?;
         self.stats.corrupt.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Take in that a key the walk read holds `held`, a digest or an id.
+    pub async fn witness(&self, held: impl Hash) {
+        let hash = self.hasher.hash_one(held);
+        self.seen_refs.lock().await.insert(hash);
+    }
+
+    pub async fn is_witnessed(&self, held: impl Hash) -> bool {
+        let hash = self.hasher.hash_one(held);
+        self.seen_refs.lock().await.contains(&hash)
     }
 
     /// Claim a once-per-container emission. Returns `false` when another key

@@ -401,7 +401,7 @@ async fn a_request_waits_for_few_calls_in_a_row() {
         2,
         "before the pending key and after: {asked:?}"
     );
-    // A grant without the job that looks after it would stay for good.
+    // A grant without the job that looks after it waits for a scrub.
     let put = |key: &str| {
         let puts = |call: &String| call.starts_with("Put ") && call.contains(key);
         asked.iter().position(puts).unwrap()

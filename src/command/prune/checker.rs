@@ -72,6 +72,9 @@ impl RetentionChecker {
     /// ownership before it links the manifest, so neither bytes nor a grant
     /// younger than the window is considered. The executor re-checks the
     /// references and the own key's age at apply time before revoking.
+    ///
+    /// A store that keeps blobs in place needs no such sweep: the servers'
+    /// collector takes back what nothing uses.
     pub async fn sweep_orphan_grants(
         &self,
         orphans: OrphanNamespaces,
@@ -79,6 +82,9 @@ impl RetentionChecker {
         sink: &dyn ActionSink,
         concurrency: usize,
     ) -> Result<(), Error> {
+        if self.metadata_store.switched_now().await? {
+            return Ok(());
+        }
         let ctx = GrantSweep {
             blob_store: &self.blob_store,
             metadata_store: &self.metadata_store,
@@ -576,9 +582,8 @@ mod tests {
     use crate::registry::metadata_store::LinkMetadata;
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
-        self, FSRegistryTestCase, RegistryTestCase, angos_report, drop_links,
-        for_each_former_backend as for_each_backend, metadata_store_over, put_blob_direct,
-        seed_links,
+        self, BlobLayout, FSRegistryTestCase, RegistryTestCase, angos_report, drop_links,
+        for_each_backend, for_each_backend_in, metadata_store_over, put_blob_direct, seed_links,
     };
     use crate::registry::{Registry, RegistryConfig};
 
@@ -1434,7 +1439,7 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_grant_is_retained_without_policies() {
-        for_each_backend(async |test_case| {
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
             let namespace = Namespace::try_new("test-repo/no-rules").unwrap();
             let blob = seed_grant_only_blob(test_case, &namespace).await;
             let metadata_store = test_case.metadata_store();
@@ -1456,9 +1461,27 @@ mod tests {
         .await;
     }
 
+    /// Its servers take back what nothing uses, whatever the policies say.
+    #[tokio::test]
+    async fn a_store_with_blobs_in_place_leaves_its_grants_to_the_collector() {
+        for_each_backend_in(&[BlobLayout::InPlace], async |test_case| {
+            let namespace = Namespace::try_new("ghost/app").unwrap();
+            seed_grant_only_blob(test_case, &namespace).await;
+
+            let sink = Mutex::new(Vec::new());
+            checker(test_case, Some(KEEP_NOTHING))
+                .sweep_orphan_grants(OrphanNamespaces::Cleared, Duration::zero(), &sink, 4)
+                .await
+                .unwrap();
+
+            assert!(sink.lock().unwrap().is_empty());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn unowned_namespace_grant_is_revoked_only_while_orphans_are_cleared() {
-        for_each_backend(async |test_case| {
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
             let namespace = Namespace::try_new("ghost/app").unwrap();
             let blob = seed_grant_only_blob(test_case, &namespace).await;
             let metadata_store = test_case.metadata_store();
@@ -1494,7 +1517,7 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_grant_is_revoked_when_no_rule_retains_it() {
-        for_each_backend(async |test_case| {
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
             let namespace = Namespace::try_new("test-repo/dropped").unwrap();
             let blob = seed_grant_only_blob(test_case, &namespace).await;
             let metadata_store = test_case.metadata_store();
@@ -1535,7 +1558,7 @@ mod tests {
     /// second prune.
     #[tokio::test]
     async fn only_a_live_manifest_reference_keeps_a_grant_from_the_sweep() {
-        for_each_backend(async |test_case| {
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
             let live = Namespace::try_new("test-repo/live-ref").unwrap();
             let stale = Namespace::try_new("test-repo/stale-ref").unwrap();
             let blob = seed_grant_only_blob(test_case, &live).await;

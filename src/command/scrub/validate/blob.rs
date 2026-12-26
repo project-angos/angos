@@ -1,8 +1,6 @@
 //! Blob-data and upload-artifact validation. Runs last, once the index has
 //! been healed, so an empty index really means no references.
 
-use std::hash::BuildHasher;
-
 use tracing::warn;
 
 use angos_oci::{Digest, Namespace};
@@ -15,7 +13,7 @@ use crate::command::maintenance::executor::object_younger_than_grace;
 use crate::command::scrub::validate::Validator;
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::upload_session::SessionFile;
-use crate::registry::keys::DigestExt;
+use crate::registry::keys::{DigestExt, Placement};
 
 impl Validator {
     /// Validate one blob's `data` object against its (already healed) index.
@@ -24,9 +22,17 @@ impl Validator {
             // Referenced: per-entry link probing is the reference pass's job,
             // and config-relative grant reclamation is prune's.
             Ok(index) if !index.is_empty() => Ok(()),
-            // Unreferenced bytes. The executor re-verifies liveness under a gc
-            // run marker before deleting.
-            Ok(_) | Err(RegistryError::NotFound) => self.reclaim_orphan_blob(digest).await,
+            // Unreferenced bytes, unless a grant holds them. The executor
+            // re-verifies liveness under a gc run marker before deleting, or
+            // leaves both to the collector.
+            Ok(_) | Err(RegistryError::NotFound) => {
+                if self.metadata_store.switched().await
+                    && self.is_granted(digest, Placement::Digest).await?
+                {
+                    return Ok(());
+                }
+                self.reclaim_orphan_blob(digest).await
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -38,8 +44,7 @@ impl Validator {
         // The index read pages one directory listing while the reference walk
         // scanned the whole store; disagreement means a listing dropped a key
         // it holds, so the bytes may well be live.
-        let hash = self.hasher.hash_one(digest);
-        if self.seen_refs.lock().await.contains(&hash) {
+        if self.is_witnessed(digest).await {
             warn!(
                 "scrub: blob '{digest}' reads as unreferenced but the reference walk found references \
                  for it; refusing to reclaim, the backend's listing is incomplete"

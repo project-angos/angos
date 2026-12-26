@@ -198,6 +198,16 @@ async fn sweep_one_ref(
         {
             continue;
         }
+        // In a store that keeps blobs in place, a reference tells of a use,
+        // wherever the bytes are.
+        if ctx.metadata_store.switched().await
+            && ctx
+                .metadata_store
+                .reference_backed(&namespace, &link, blob)
+                .await?
+        {
+            continue;
+        }
         warn!("prune: purging the entry '{link}' of byteless blob '{blob}' in '{namespace}'");
         ctx.sink
             .apply(Action::RemoveBlobIndexLink {
@@ -225,7 +235,7 @@ mod tests {
     use crate::registry::keys::NamespaceExt;
     use crate::registry::metadata_store::LinkKind;
     use crate::registry::test_utils::{
-        create_test_repositories, for_each_former_backend as for_each_backend,
+        create_test_repositories, for_each_backend, put_blob_direct, seed_links,
     };
 
     fn resolver() -> RepositoryResolver {
@@ -507,6 +517,53 @@ mod tests {
                     .is_err(),
                 "a byteless entry past the window must be purged"
             );
+        })
+        .await;
+    }
+
+    /// Where blobs stay in place, the bytes behind the reference of a stored
+    /// manifest may be elsewhere.
+    #[tokio::test]
+    async fn a_byteless_reference_of_a_stored_manifest_goes_in_the_former_layout_alone() {
+        for_each_backend(async |test_case| {
+            let namespace = Namespace::try_new("test-repo/elsewhere").unwrap();
+            let blob_store = test_case.blob_store();
+            let metadata_store = test_case.metadata_store();
+            let manifest = put_blob_direct(&blob_store, b"a manifest").await;
+            let revision = (LinkKind::Digest(manifest.clone()), manifest.clone());
+            seed_links(&metadata_store, &namespace, &[revision])
+                .await
+                .unwrap();
+            let layer = Digest::sha256_of_bytes(b"elsewhere");
+            let entry = LinkKind::ReferencedBy(manifest);
+            metadata_store
+                .insert_reference(&namespace, &layer, &entry)
+                .await
+                .unwrap();
+
+            let switched = metadata_store.switched().await;
+            let sink: Mutex<Vec<Action>> = Mutex::new(Vec::new());
+            sweep_byteless_refs(&blob_store, &metadata_store, Duration::zero(), &sink, 4)
+                .await
+                .unwrap();
+            let actions = sink.into_inner().unwrap();
+            assert_eq!(actions.is_empty(), switched, "{actions:?}");
+
+            // The executor decides the same, for a reference backed after the sweep.
+            let removal = Action::RemoveBlobIndexLink {
+                namespace: namespace.clone(),
+                blob: layer.clone(),
+                link: entry.clone(),
+            };
+            test_executor(blob_store, metadata_store.clone())
+                .apply(removal)
+                .await
+                .unwrap();
+            let links = metadata_store
+                .read_blob_index_namespace(&namespace, &layer)
+                .await
+                .unwrap_or_default();
+            assert_eq!(links.contains(&entry), switched);
         })
         .await;
     }

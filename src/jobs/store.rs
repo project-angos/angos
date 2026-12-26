@@ -1101,8 +1101,8 @@ impl JobStore {
     /// A pending envelope to claim, `None` when it is gone or will not parse.
     /// An unparseable one is dropped: the scan walks keys in ascending time
     /// order, so leaving it would strand every job queued after it. A later
-    /// request or `angos reconcile` queues the lost work again, but for a gc
-    /// step.
+    /// request or `angos reconcile` queues the lost work again; for a gc step
+    /// only `angos scrub` does.
     async fn read_claimable(
         &self,
         queue: Queue,

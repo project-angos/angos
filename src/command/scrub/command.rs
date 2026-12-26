@@ -21,7 +21,7 @@ use crate::command::scrub::validate::{Pass, Validator};
 use crate::configuration::Configuration;
 use crate::registry::Registry;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::REF_ROOT;
+use crate::registry::keys::{OWN_ROOT, REF_ROOT, USE_ROOT};
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
 
@@ -111,6 +111,12 @@ impl Command {
     pub async fn run(&mut self) -> Result<(), Error> {
         self.walk_pass(Pass::MetadataLinks, "").await?;
         self.walk_pass(Pass::MetadataReferences, REF_ROOT).await?;
+        if self.metadata_store.switched_now().await? {
+            // Before the blob pass, which spares the bytes that a grant read here
+            // names.
+            self.walk_pass(Pass::Holds, OWN_ROOT).await?;
+            self.walk_pass(Pass::Holds, USE_ROOT).await?;
+        }
         self.walk_pass(Pass::Blob, "").await?;
         // Listings and queued jobs are derived state the walk leaves alone;
         // which of them still resolve is decided against the configuration.
@@ -144,7 +150,9 @@ impl Command {
 
     async fn walk_pass(&self, pass: Pass, prefix: &str) -> Result<(), Error> {
         let objects = match pass {
-            Pass::MetadataLinks | Pass::MetadataReferences => self.metadata_store.object_store(),
+            Pass::MetadataLinks | Pass::MetadataReferences | Pass::Holds => {
+                self.metadata_store.object_store()
+            }
             Pass::Blob => self.blob_store.object_store(),
         };
         let validator = &self.validator;
@@ -161,6 +169,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use bytes::Bytes;
+    use chrono::{TimeDelta, Utc};
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -168,8 +177,10 @@ mod tests {
 
     use super::*;
     use crate::command::maintenance::action::LOST_AND_FOUND_PREFIX;
-    use crate::registry::keys::{GC_ROOT, gc_run_name};
-    use crate::registry::test_utils::seed_manifest;
+    use crate::registry::keys::{
+        DigestExt, GC_ROOT, GrantId, OwnEntry, UniqueId, UseEntry, gc_run_name,
+    };
+    use crate::registry::test_utils::{seed_manifest, switch_to_in_place_blobs};
     use crate::test_fixtures::configuration::parse_config;
 
     fn scrub_config(root: &str) -> Configuration {
@@ -288,6 +299,41 @@ mod tests {
                 runs < 4,
                 "the store must converge within a few runs (still emitting {emitted})"
             );
+        }
+    }
+
+    /// One key of each root that tells who holds a blob, as crashes leave it.
+    #[tokio::test]
+    async fn command_run_audits_the_holds_of_a_switched_store() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = scrub_config(&temp_dir.path().to_string_lossy());
+        let seed = Command::try_new(&options(/* dry_run= */ true, 2), &config)
+            .await
+            .unwrap();
+        switch_to_in_place_blobs(&seed.metadata_store).await;
+        let namespace = Namespace::try_new("test-repo/app").unwrap();
+        let blob = Digest::sha256_of_bytes(b"blob");
+        let nonce = UniqueId::at(Utc::now() - TimeDelta::days(1));
+        let id = GrantId::Unique(nonce);
+        let manifest = Digest::sha256_of_bytes(b"never stored");
+        let condemned = OwnEntry::Condemned { id, nonce };
+        let use_entry = UseEntry { manifest, nonce };
+        let keys = [
+            format!("{}/{condemned}", blob.own_namespace_dir(&namespace)),
+            format!("{}/{use_entry}", blob.use_namespace_dir(&namespace)),
+        ];
+        let objects = seed.metadata_store.object_store();
+        for key in &keys {
+            objects.put(key, Bytes::new()).await.unwrap();
+        }
+
+        let mut command = Command::try_new(&options(/* dry_run= */ false, 4), &config)
+            .await
+            .unwrap();
+        command.run().await.unwrap();
+
+        for key in &keys {
+            assert!(!objects.exists(key).await.unwrap(), "{key} is a leftover");
         }
     }
 

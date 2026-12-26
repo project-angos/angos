@@ -192,8 +192,8 @@ fn pushed<'a>(
     }
 }
 
-/// Whether a task of the schedule crashed, which leaves what the collector
-/// cannot see.
+/// Whether a task of the schedule crashed, which leaves to a scrub what the
+/// collector cannot see.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Crash {
     None,
@@ -736,8 +736,8 @@ impl<S: ObjectStore + ?Sized> Site<S> {
         Ok(())
     }
 
-    /// Have the collector look at what a crash left without a job, and delete
-    /// what is over.
+    /// What a scrub does about what a crash left without a job, by the exact
+    /// rules it has for the keys of this layout.
     async fn audit(&self) -> Result<(), String> {
         let store = &self.metadata_store;
         let old = |id: UniqueId| !store.settings.may_be_in_flight(id.created_at(), self.now);
@@ -813,8 +813,8 @@ impl<S: ObjectStore + ?Sized> Site<S> {
     }
 
     /// The invariants hold while the collector catches up, which then leaves
-    /// nothing no manifest needs, but for what a crash hid from it until
-    /// [`Self::audit`]; and nothing at all once the manifests are deleted too.
+    /// nothing no manifest needs, but for what a crash hid from it until a
+    /// scrub; and nothing at all once the manifests are deleted too.
     async fn check(&mut self, crash: Crash) -> Result<(), String> {
         self.check_invariants().await?;
         self.sweep_sessions().await?;
@@ -989,7 +989,7 @@ async fn an_abandoned_upload_goes_with_its_bytes() {
         site.now += TimeDelta::minutes(2);
         assert_eq!(site.collector.sweep_sessions(site.now).await.unwrap(), 3);
         let left = keys(object.as_ref()).await.unwrap();
-        // What cannot be read is not the sweeper's to judge.
+        // What cannot be read is a scrub's to judge.
         for kept in [slow.session_path(), unreadable.session_path()] {
             assert!(left.contains(&kept), "{kept} is gone");
         }
@@ -1939,7 +1939,7 @@ async fn a_manifest_whose_record_is_unreadable_can_be_deleted() {
 
             assert!(!store.revision_exists(&owner, &MANIFEST).await.unwrap());
             site.drain().await.unwrap();
-            // Without it, nothing told the collector of the layer.
+            // Without it, a scrub finds the layer that nothing uses.
             assert_eq!(site.readable(&owner).await.unwrap(), !body_is_there);
         }
         site.audit().await.unwrap();

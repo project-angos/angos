@@ -442,7 +442,12 @@ impl Validator {
         // A referenced digest is pinned by this revision's per-referrer entry,
         // never by a key of its own, so ownership of the target is the whole
         // gate and the repair is that entry.
+        let switched = self.metadata_store.switched_or_fail().await?;
         for target in referenced_digests(&manifest) {
+            if switched {
+                self.ensure_use(namespace, revision, record.nonce, &target)
+                    .await?;
+            }
             if !self.metadata_store.can_read(namespace, &target).await? {
                 debug!(
                     "scrub: '{namespace}' holds no reference to '{target}'; \
