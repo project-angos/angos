@@ -55,6 +55,13 @@ impl State {
 pub struct MemoryStore(Mutex<State>);
 
 impl MemoryStore {
+    /// Makes the object at `key`, if any, read as last written at `modified`.
+    pub fn set_modified(&self, key: &str, modified: DateTime<Utc>) {
+        if let Some(object) = self.state().objects.get_mut(key) {
+            object.modified = modified;
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap()
     }

@@ -1,6 +1,8 @@
 //! Test fixtures, exported to other crates by the `test-util` feature: fault
-//! injection and an in-memory store.
+//! injection, an in-memory store, and the interleaving explorer that runs
+//! concurrent tasks over it.
 
+mod explorer;
 mod memory;
 
 use std::sync::Arc;
@@ -9,10 +11,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
 
+pub use explorer::{Explorer, Failure, Gate, Task, World};
 pub use memory::MemoryStore;
 
 use crate::{
-    BoxedReader, ByteStream, ChildrenPage, Claim, Error, IsCurrent, MultipartUploadPage,
+    BoxedReader, ByteStream, Children, ChildrenPage, Claim, Error, IsCurrent, MultipartUploadPage,
     ObjectMeta, ObjectStore, Page, UploadProgress, UploadTarget,
 };
 
@@ -117,6 +120,20 @@ impl StoreOp<'_> {
     }
 }
 
+/// How much of the keys below a prefix one call of a [`HookedStore`] sees. No
+/// real listing is a snapshot: what changes between two of its calls shows, or
+/// not, by where it was then.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ListingStep {
+    /// Every key asked for.
+    #[default]
+    Whole,
+    /// One directory, as on a file system.
+    Directory,
+    /// One page of at most so many keys, as on S3.
+    Page(u16),
+}
+
 /// Runs before every delegated call; an error short-circuits it.
 #[async_trait]
 pub trait StoreHook: Send + Sync {
@@ -129,11 +146,67 @@ pub trait StoreHook: Send + Sync {
 pub struct HookedStore<H> {
     inner: Arc<dyn ObjectStore>,
     hook: H,
+    listing_step: ListingStep,
 }
 
 impl<H> HookedStore<H> {
     pub fn new(inner: Arc<dyn ObjectStore>, hook: H) -> Self {
-        Self { inner, hook }
+        Self::listing_by(ListingStep::Whole, inner, hook)
+    }
+
+    pub fn listing_by(listing_step: ListingStep, inner: Arc<dyn ObjectStore>, hook: H) -> Self {
+        Self {
+            inner,
+            hook,
+            listing_step,
+        }
+    }
+}
+
+impl<H: StoreHook> HookedStore<H> {
+    /// Up to `n` keys under `prefix` after `after`, read as a file system does:
+    /// one directory at a time, each when its turn comes.
+    async fn walk(&self, prefix: &str, n: u16, after: Option<&str>) -> Result<Page<String>, Error> {
+        let n = usize::from(n);
+        let root = prefix.trim_end_matches('/');
+        let mut items = Vec::new();
+        // Keys, and directories ending in `/`; the last one sorts first.
+        let mut pending = vec![String::new()];
+        while let Some(path) = pending.pop()
+            && items.len() <= n
+        {
+            if !path.is_empty() && !path.ends_with('/') {
+                items.push(path);
+                continue;
+            }
+            let directory = format!("{root}/{path}");
+            let directory = directory.trim_matches('/');
+            self.hook
+                .before(StoreOp::ListChildren { prefix: directory })
+                .await?;
+            let Children {
+                sub_prefixes,
+                objects,
+            } = self.inner.list_all_children(directory).await?;
+            let below = sub_prefixes
+                .into_iter()
+                .map(|name| format!("{path}{name}/"));
+            let mut children: Vec<String> = below
+                .chain(objects.into_iter().map(|name| format!("{path}{name}")))
+                // A directory the cursor lies in still holds keys after it.
+                .filter(|child| {
+                    after.is_none_or(|after| {
+                        child.as_str() > after || (child.ends_with('/') && after.starts_with(child))
+                    })
+                })
+                .collect();
+            children.sort_unstable_by(|a, b| b.cmp(a));
+            pending.extend(children);
+        }
+        let more = items.len() > n;
+        items.truncate(n);
+        let next_token = more.then(|| items.last().cloned()).flatten();
+        Ok(Page { items, next_token })
     }
 }
 
@@ -185,6 +258,14 @@ impl<H: StoreHook> ObjectStore for HookedStore<H> {
         token: Option<String>,
         start_after: Option<String>,
     ) -> Result<Page<String>, Error> {
+        let n = match self.listing_step {
+            ListingStep::Directory => {
+                let after = token.or(start_after);
+                return self.walk(prefix, n, after.as_deref()).await;
+            }
+            ListingStep::Page(keys) => n.min(keys),
+            ListingStep::Whole => n,
+        };
         self.hook.before(StoreOp::List { prefix }).await?;
         self.inner.list_after(prefix, n, token, start_after).await
     }
@@ -196,6 +277,10 @@ impl<H: StoreHook> ObjectStore for HookedStore<H> {
         token: Option<String>,
         start_after: Option<String>,
     ) -> Result<ChildrenPage, Error> {
+        let n = match self.listing_step {
+            ListingStep::Page(keys) => n.min(keys),
+            ListingStep::Whole | ListingStep::Directory => n,
+        };
         self.hook.before(StoreOp::ListChildren { prefix }).await?;
         self.inner
             .list_children(prefix, n, token, start_after)
@@ -292,4 +377,28 @@ impl<H: StoreHook> ObjectStore for HookedStore<H> {
             .list_multipart_uploads(key_marker, upload_id_marker)
             .await
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::object_store_conformance;
+
+    struct Pass;
+
+    #[async_trait]
+    impl StoreHook for Pass {
+        async fn before(&self, _: StoreOp<'_>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    object_store_conformance!((
+        HookedStore::listing_by(
+            ListingStep::Directory,
+            Arc::new(MemoryStore::default()),
+            Pass
+        ),
+        ()
+    ));
 }
