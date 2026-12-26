@@ -382,11 +382,7 @@ mod tests {
 
     #[test]
     fn partial_blob_headers_carry_length_and_content_range() {
-        let range = ResponseRange {
-            start: 5,
-            end: 10,
-            total_length: Some(100),
-        };
+        let range = ResponseRange::try_new(5, 10, Some(100)).unwrap();
         let headers = partial_blob_headers(&digest(), range.length(), range).unwrap();
         assert_eq!(headers[&CONTENT_LENGTH], "6");
         assert_eq!(headers[&CONTENT_RANGE], "bytes 5-10/100");

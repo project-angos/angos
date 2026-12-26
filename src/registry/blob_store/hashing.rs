@@ -74,8 +74,8 @@ impl AlgorithmHasher {
 
     fn digest(&self) -> OciDigest {
         match self {
-            Self::Sha256(h) => OciDigest::from_finalized(Algorithm::Sha256, h.clone().finalize()),
-            Self::Sha512(h) => OciDigest::from_finalized(Algorithm::Sha512, h.clone().finalize()),
+            Self::Sha256(h) => OciDigest::from_sha256(h.clone().finalize()),
+            Self::Sha512(h) => OciDigest::from_sha512(h.clone().finalize()),
         }
     }
 }

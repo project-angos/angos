@@ -389,7 +389,7 @@ impl Registry {
             let (reader, _) = read(None).await?;
             return Ok(whole_blob_response(digest, total_length, reader));
         };
-        let (reader, _) = read(Some(served.start)).await?;
+        let (reader, _) = read(Some(served.start())).await?;
         let reader: BoxedReader = Box::new(reader.take(served.length()));
 
         Ok(BlobStream {
