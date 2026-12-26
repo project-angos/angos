@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, Write};
+use std::io::{Cursor, Error as IoError, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +10,7 @@ use tokio::io::AsyncReadExt;
 use tokio::spawn;
 use tokio::time::{sleep, timeout};
 use tracing::Level;
+use tracing::subscriber::set_default;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
 use wiremock::matchers::{body_bytes, header, method, path, query_param, query_param_is_missing};
@@ -152,12 +153,12 @@ fn manifest_response() -> ResponseTemplate {
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
 impl Write for LogCapture {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         self.0.lock().unwrap().extend_from_slice(buf);
         Ok(buf.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
     }
 }
@@ -1061,7 +1062,7 @@ async fn upload_spans_record_no_credential_or_signed_state() {
         .with_writer(log_capture.clone())
         .with_ansi(false)
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    let guard = set_default(subscriber);
 
     client
         .put_upload(
@@ -1286,7 +1287,7 @@ async fn put_manifest_warns_on_an_unparseable_advertised_digest() {
         .with_writer(log_capture.clone())
         .with_ansi(false)
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    let guard = set_default(subscriber);
 
     let result = client
         .put_manifest(put_manifest_request(None), b"{}".to_vec())

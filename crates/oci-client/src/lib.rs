@@ -7,7 +7,7 @@ mod write;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::io;
+use std::io::Error as IoError;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::{Arc, Weak};
@@ -106,7 +106,7 @@ async fn read_capped(response: Response, limit: usize) -> Result<Option<Vec<u8>>
     let capacity = known_size
         .and_then(|size| usize::try_from(size).ok())
         .unwrap_or_default();
-    let stream = response.bytes_stream().map_err(io::Error::other);
+    let stream = response.bytes_stream().map_err(IoError::other);
     let mut body = Vec::with_capacity(capacity);
     StreamReader::new(stream)
         .take(limit as u64 + 1)
@@ -658,7 +658,7 @@ impl RegistryClient {
             _ => None,
         };
         let length = parse_header(&response, CONTENT_LENGTH)?;
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        let stream = response.bytes_stream().map_err(IoError::other);
 
         Ok(FetchedBlob {
             length,

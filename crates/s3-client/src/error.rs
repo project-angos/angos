@@ -1,5 +1,6 @@
 use std::error::Error as StdError;
-use std::{fmt, io};
+use std::fmt;
+use std::io::{Error as IoError, ErrorKind};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -28,9 +29,9 @@ impl fmt::Display for Error {
 
 impl StdError for Error {}
 
-impl From<io::Error> for Error {
-    fn from(err: io::Error) -> Self {
-        if err.kind() == io::ErrorKind::NotFound {
+impl From<IoError> for Error {
+    fn from(err: IoError) -> Self {
+        if err.kind() == ErrorKind::NotFound {
             Error::NotFound(err.to_string())
         } else {
             Error::Io(err.to_string())
@@ -44,9 +45,9 @@ mod tests {
 
     #[test]
     fn test_from_io_error_keeps_not_found_apart() {
-        let missing: Error = io::Error::new(io::ErrorKind::NotFound, "missing").into();
+        let missing: Error = IoError::new(ErrorKind::NotFound, "missing").into();
         assert!(matches!(missing, Error::NotFound(_)));
-        let denied: Error = io::Error::new(io::ErrorKind::PermissionDenied, "denied").into();
+        let denied: Error = IoError::new(ErrorKind::PermissionDenied, "denied").into();
         assert!(matches!(denied, Error::Io(_)));
     }
 }

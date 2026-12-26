@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::future::Future;
-use std::io;
+use std::io::Error;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,7 +201,7 @@ pub enum RequestBody<S> {
     Stream { content_length: u64, stream: S },
 }
 
-pub type ByteStream = Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send + Unpin + 'static>;
+pub type ByteStream = Box<dyn Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'static>;
 
 #[derive(Clone, Copy, Default)]
 pub struct SendOpts {
@@ -379,7 +379,7 @@ impl S3Client {
         stream: S,
     ) -> Result<S3Response, StreamedFailure>
     where
-        S: Stream<Item = Result<Bytes, io::Error>> + Send + Unpin + 'static,
+        S: Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'static,
     {
         let (sent_tx, mut sent_rx) = watch::channel(content_length == 0);
         let mut unsent = content_length;
@@ -543,7 +543,7 @@ impl S3Client {
         request_timeout: Option<Duration>,
     ) -> Result<Response, S3Error>
     where
-        S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+        S: Stream<Item = Result<Bytes, Error>> + Send + 'static,
     {
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();

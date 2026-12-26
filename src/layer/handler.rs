@@ -1,7 +1,7 @@
 //! The layer index job handler: walks a layer's tar stream and stores its
 //! listing.
 
-use std::io::{self, Read};
+use std::io::{Error as IoError, Read};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -79,7 +79,7 @@ impl IndexLayerJobHandler {
             let checkpoints = Checkpoints::from_inflater(checkpoints);
             runtime
                 .block_on(store.put_checkpoints(&layer, chunk, &checkpoints))
-                .map_err(io::Error::other)
+                .map_err(IoError::other)
         };
         let walked = spawn_blocking(move || {
             index_stream(Stored(SyncIoBridge::new(reader)), limits, store_chunk)
@@ -140,10 +140,10 @@ impl IndexLayerJobHandler {
 struct Stored<R>(R);
 
 impl<R: Read> Read for Stored<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         self.0
             .read(buf)
-            .map_err(|e| io::Error::new(e.kind(), RegistryError::from(e)))
+            .map_err(|e| IoError::new(e.kind(), RegistryError::from(e)))
     }
 }
 

@@ -1,3 +1,5 @@
+use serde_json::Error as JsonError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid digest: {0}")]
@@ -7,7 +9,7 @@ pub enum Error {
     #[error("invalid reference: {0}")]
     Reference(String),
     #[error("invalid manifest JSON: {0}")]
-    ManifestJson(#[from] serde_json::Error),
+    ManifestJson(#[from] JsonError),
     #[error("invalid manifest: {0}")]
     Manifest(String),
     #[error("invalid media range: {0}")]

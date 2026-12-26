@@ -417,6 +417,7 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
+    use tempfile::tempdir;
     use tokio::io::AsyncReadExt;
     use tokio::time::timeout;
     use wiremock::matchers::{method, path};
@@ -563,7 +564,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn try_new_loads_upstream_tls_files_on_single_worker_runtime() {
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
         let ca_bundle_path = tmp_dir.path().join("ca.pem");
         fs::write(&ca_bundle_path, ca_bundle_pem()).unwrap();
 

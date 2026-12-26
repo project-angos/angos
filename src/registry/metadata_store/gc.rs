@@ -267,6 +267,7 @@ mod tests {
 
     use bytes::Bytes;
     use chrono::{TimeDelta, Utc};
+    use serde_json::json;
     use tokio::join;
     use tokio::time::sleep;
     use uuid::Uuid;
@@ -603,7 +604,7 @@ mod tests {
 
         let config_digest = upload_blob(registry, &namespace, br#"{"torn":true}"#).await;
         let media_type = MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap();
-        let content = serde_json::to_vec(&serde_json::json!({
+        let content = serde_json::to_vec(&json!({
             "schemaVersion": 2,
             "mediaType": media_type,
             "config": {
@@ -673,7 +674,7 @@ mod tests {
 
         let config_digest = upload_blob(registry, &namespace, br#"{"gc":true}"#).await;
         let media_type = MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap();
-        let content = serde_json::to_vec(&serde_json::json!({
+        let content = serde_json::to_vec(&json!({
             "schemaVersion": 2,
             "mediaType": media_type,
             "config": {

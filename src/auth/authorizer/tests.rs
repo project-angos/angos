@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use tracing::Level;
+use tracing::subscriber::with_default;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -69,7 +70,7 @@ fn log_denial_uses_audit_identity_without_oidc_claims() {
         from_registry_token: false,
     };
 
-    tracing::subscriber::with_default(subscriber, || log_denial("test reason", &identity));
+    with_default(subscriber, || log_denial("test reason", &identity));
 
     let logs = log_capture.contents();
     for audited in [

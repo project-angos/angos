@@ -21,7 +21,7 @@ use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::signal::ctrl_c;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::spawn;
+use tokio::{select, spawn};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::layer as fmt_layer;
@@ -324,7 +324,7 @@ fn scanner_main(options: &scanner::Options, loader: &Loader) -> i32 {
         }
     };
     runtime.block_on(traced(document.observability, async {
-        tokio::select! {
+        select! {
             result = scanner::run(options, document.scanner) => report("Scanner", result),
             // Scans in flight end with the runtime, which kills their scanners;
             // the registry retries their jobs.
@@ -409,7 +409,7 @@ async fn run_worker(
     let worker = Arc::new(worker::Command::try_new(&worker_options, &config).await?);
     spawn(reload_on_change(loader, watches, worker.clone()));
 
-    tokio::select! {
+    select! {
         () = worker.run() => Ok(()),
         () = shutdown_signal() => {
             info!("Shutdown signal received, draining in-flight jobs");
@@ -430,7 +430,7 @@ async fn run_server(
     let server = Arc::new(server::Command::try_new(&config).await?);
     spawn(reload_on_change(loader, watches, server.clone()));
 
-    tokio::select! {
+    select! {
         result = server.run() => result,
         () = shutdown_signal() => {
             info!("Shutdown signal received, draining in-flight requests");
@@ -449,7 +449,7 @@ async fn shutdown_signal() {
     #[cfg(unix)]
     match signal(SignalKind::terminate()) {
         Ok(mut sigterm) => {
-            tokio::select! {
+            select! {
                 _ = ctrl_c => {}
                 _ = sigterm.recv() => {}
             }

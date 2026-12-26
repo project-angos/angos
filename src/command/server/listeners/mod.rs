@@ -234,6 +234,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
+    use tokio::spawn;
+
     use super::*;
     use crate::command::server::server_context::tests::create_test_server_context;
 
@@ -305,7 +307,7 @@ mod tests {
         let connections = Connections::default();
 
         let served = connections.clone();
-        let loop_handle = tokio::spawn(async move {
+        let loop_handle = spawn(async move {
             accept_loop(listener, &connector, &context, &timeouts, &served).await
         });
 
@@ -353,7 +355,7 @@ mod tests {
         let timeouts =
             ArcSwap::from_pointee(RequestTimeouts::from_config(&ListenerBaseConfig::default()));
 
-        let loop_handle = tokio::spawn(async move {
+        let loop_handle = spawn(async move {
             accept_loop(
                 listener,
                 &connector,
@@ -399,7 +401,7 @@ mod tests {
             grace: Duration::from_secs(1),
         });
 
-        let loop_handle = tokio::spawn(async move {
+        let loop_handle = spawn(async move {
             accept_loop(
                 listener,
                 &connector,

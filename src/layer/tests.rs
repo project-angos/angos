@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::fs::create_dir_all;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Error, ErrorKind, Read, Write};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -501,7 +501,7 @@ fn indexes_a_gzipped_layer_and_extracts_a_file_from_a_checkpoint() {
     assert_eq!(out, b"#!/bin/sh\necho hello\n");
 
     let (plain, plain_entries) = index_stream(Cursor::new(&tar), LIMITS, |_, _| {
-        Err(io::Error::other("a plain tar has no checkpoints"))
+        Err(Error::other("a plain tar has no checkpoints"))
     })
     .unwrap();
     assert!(!plain.compressed);
@@ -542,7 +542,7 @@ fn indexing_refuses_a_layer_past_its_limits() {
         index_stream(Cursor::new(tar), limits, |_, _| Ok(()))
             .map(|_| ())
             .map_err(|e| e.kind())
-            == Err(io::ErrorKind::FileTooLarge)
+            == Err(ErrorKind::FileTooLarge)
     };
     let tar = gzip(&layer_tar(1024 * 1024));
     let small = IndexLimits {
