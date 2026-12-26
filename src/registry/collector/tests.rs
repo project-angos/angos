@@ -395,6 +395,13 @@ impl<S: ObjectStore + ?Sized> Site<S> {
         manifest
     }
 
+    /// Have the store say that it switched `at` that moment.
+    async fn set_switched(&self, at: DateTime<Utc>) -> Result<(), StorageError> {
+        let body = json!({"switched_at": at}).to_string();
+        let store = self.metadata_store.object_store();
+        store.put(LAYOUT_KEY, Bytes::from(body)).await
+    }
+
     /// Leave the grant as an evaluation did a whole window ago, its close due.
     async fn condemn(&self, owner: &Namespace, id: GrantId) {
         let close = GcJob::close(owner, &LAYER_DIGEST, id);
@@ -1591,7 +1598,8 @@ async fn a_manifest_that_told_of_no_use_keeps_its_layer() {
     .await;
 }
 
-/// Its age is that of the key, for its name has none.
+/// Its age is that of the key, for its name has none, and counts until the
+/// collector runs.
 #[tokio::test]
 async fn a_reference_of_1_14_counts_as_a_use() {
     for_each_site(async |mut site| {
@@ -1601,6 +1609,7 @@ async fn a_reference_of_1_14_counts_as_a_use() {
         );
         site.seed(&owner, Held::InPlace).await;
         // A server that has yet to learn of the switch is pushing.
+        site.set_switched(Utc::now()).await.unwrap();
         let link = LinkKind::ReferencedBy(MANIFEST.clone());
         store
             .insert_reference(&owner, &LAYER_DIGEST, &link)
@@ -1624,6 +1633,36 @@ async fn a_reference_of_1_14_counts_as_a_use() {
         store.delete_revision(&owner, &MANIFEST).await.unwrap();
         site.delete_blob(&owner).await.unwrap();
         assert!(!site.readable(&owner).await.unwrap());
+    })
+    .await;
+}
+
+/// The push of a manifest writes a reference for 1.14 to a layer stored before
+/// the switch, and that stays behind when the manifest goes.
+#[tokio::test]
+async fn a_layer_can_be_deleted_right_after_the_manifests_pushed_a_moment_ago() {
+    for_each_site(async |site| {
+        for held in EVERY_HOLD {
+            let owner = Namespace::try_new(&format!("{held:?}").to_lowercase()).unwrap();
+            site.seed(&owner, held).await;
+            let former = site
+                .seed_former_manifest(&owner, "former", OldReference::Written)
+                .await;
+            for manifest in [&former, &*OTHER_MANIFEST] {
+                site.push_held(&owner, manifest).await.unwrap();
+            }
+            for manifest in [&former, &*OTHER_MANIFEST] {
+                let refused = site.delete_blob(&owner).await;
+                assert!(
+                    matches!(refused, Err(Error::BlobReferenced)),
+                    "held {held:?}: {refused:?}"
+                );
+                site.delete_manifest(&owner, manifest).await.unwrap();
+            }
+            let deleted = site.delete_blob(&owner).await;
+            assert!(deleted.is_ok(), "held {held:?}: {deleted:?}");
+            assert!(!site.readable(&owner).await.unwrap(), "held {held:?}");
+        }
     })
     .await;
 }
@@ -1913,11 +1952,7 @@ async fn a_step_due_before_the_collector_may_run_comes_back_a_request_later() {
         let grant = site.seed(&owner, Held::InPlace).await;
         let store = &site.metadata_store;
         for (switched_at, runs) in [(Utc::now(), false), (DateTime::UNIX_EPOCH, true)] {
-            let body = json!({"switched_at": switched_at}).to_string();
-            site.metadata
-                .put(LAYOUT_KEY, Bytes::from(body))
-                .await
-                .unwrap();
+            site.set_switched(switched_at).await.unwrap();
             let close = GcJob::close(&owner, &LAYER_DIGEST, grant.id());
             let envelope =
                 JobEnvelope::try_new(Queue::Gc, close.kind(), "gc.test", &close).unwrap();

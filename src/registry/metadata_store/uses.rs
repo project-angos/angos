@@ -74,15 +74,23 @@ impl MetadataStore {
             .try_buffer_unordered(at_once);
 
         let mut uses = pin!(stream::select(named, referring));
-        let (mut young, mut entries) = (false, Vec::new());
+        let (mut young, mut young_reference, mut entries) = (false, false, Vec::new());
         while let Some((recorded, fresh, entry)) = uses.try_next().await? {
             if recorded {
                 return Ok(Uses::Recorded);
             }
-            young |= fresh;
-            entries.extend(entry);
+            match entry {
+                Some(entry) => {
+                    young |= fresh;
+                    entries.push(entry);
+                }
+                None => young_reference |= fresh,
+            }
         }
 
+        // A push of this layout announces a use before it writes a reference, and
+        // none of the former one runs any more once the collector does.
+        young |= young_reference && !self.collects().await?;
         Ok(if young {
             Uses::Young
         } else {

@@ -10,15 +10,15 @@ use std::env;
 use std::rc::Rc;
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use chrono::{DateTime, TimeDelta, Utc};
 use tokio::time::sleep;
 
 use angos_oci::Namespace;
 use angos_storage::test_util::{Explorer, Gate, ListingStep, Task, World};
 
 use super::{
-    CACHE_INDEX, Crash, EVERY_HOLD, Held, LAYER, LAYER_DIGEST, MANIFEST, Missing, OTHER_IMAGE,
-    OTHER_MANIFEST, OldReference, Site, keys, pushed,
+    CACHE_INDEX, Crash, EVERY_HOLD, Held, IMAGE, LAYER, LAYER_DIGEST, MANIFEST, Missing,
+    OTHER_IMAGE, OTHER_MANIFEST, OldReference, Site, keys, pushed,
 };
 use crate::command::maintenance::categorize::{KeyCategory, categorize};
 use crate::jobs::Queue;
@@ -27,6 +27,7 @@ use crate::registry::collector::GcJob;
 use crate::registry::keys::{
     BlobId, DigestExt, GrantId, OwnEntry, Placement, ReclaimEntry, UniqueId,
 };
+use crate::registry::metadata_store::LinkKind;
 use crate::registry::metadata_store::uses::Uses;
 use crate::registry::push::{Push, Relied};
 use crate::registry::test_utils::put_blob_direct;
@@ -586,14 +587,19 @@ async fn a_repeated_closing_request_races_the_deletion_of_its_blob() {
 }
 
 /// The next push relies on what the first one keeps, even while the grant is
-/// being replaced.
+/// being replaced; and so does the one that pushes `again` a manifest deleted a
+/// moment ago, whose reference for 1.14 is still there.
 #[tokio::test(start_paused = true)]
 async fn a_blob_delete_races_the_pushes_of_manifests_naming_it() {
-    for (pushes, max_preemptions) in [(1, 2), (2, 1)] {
-        let scenario = format!("blob delete and {pushes} pushes");
+    for (pushes, again, max_preemptions) in [(1, false, 2), (2, false, 1), (1, true, 2)] {
+        let scenario = format!("blob delete and {pushes} pushes, again: {again}");
         explore_holds(&scenario, max_preemptions, async |site, held| {
             let owner = Namespace::try_new("owner").unwrap();
             site.seed(&owner, held).await;
+            if again {
+                site.push_held(&owner, &MANIFEST).await.unwrap();
+                site.delete_manifest(&owner, &MANIFEST).await.unwrap();
+            }
             let (pusher, pushed_to) = (site.clone(), owner.clone());
             let refused = Rc::new(Cell::new(false));
             let push_refused = refused.clone();
@@ -623,6 +629,42 @@ async fn a_blob_delete_races_the_pushes_of_manifests_naming_it() {
         })
         .await;
     }
+}
+
+/// A server that has yet to learn of the switch announces a manifest by the
+/// reference alone. The collector may start as soon as that push has ended, in
+/// the middle of the delete too.
+#[tokio::test(start_paused = true)]
+async fn a_blob_delete_is_refused_from_a_push_of_the_former_layout_to_its_manifest() {
+    explore_holds("blob delete and former push", 3, async |site, held| {
+        let owner = Namespace::try_new("owner").unwrap();
+        site.seed(&owner, held).await;
+        let manifest = put_blob_direct(&site.blob_store, &IMAGE.body).await;
+        let link = LinkKind::ReferencedBy(manifest.clone());
+        site.metadata_store
+            .insert_reference(&owner, &LAYER_DIGEST, &link)
+            .await
+            .unwrap();
+        site.set_switched(Utc::now()).await.unwrap();
+        let (pusher, pushed_to) = (site.clone(), owner.clone());
+        vec![
+            task("former push", async move {
+                pusher
+                    .metadata_store
+                    .put_revision(&pushed_to, &manifest, None, None, None)
+                    .await?;
+                pusher.set_switched(DateTime::UNIX_EPOCH).await?;
+                Ok(())
+            }),
+            task("delete", async move {
+                match site.delete_blob(&owner).await {
+                    Err(Error::BlobReferenced) if site.readable(&owner).await? => Ok(()),
+                    outcome => Err(Error::Internal(format!("the delete ends as {outcome:?}"))),
+                }
+            }),
+        ]
+    })
+    .await;
 }
 
 /// The client had the layer kept by asking for it, so its close replaces the
