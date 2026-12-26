@@ -21,7 +21,8 @@ use crate::registry::blob_store::BlobStore;
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::test_utils::{
-    FsTestStack, downstream_client, fs_test_stack, media_type, put_blob_direct, seed_manifest,
+    EVERY_LAYOUT, FsTestStack, create_test_registry, downstream_client, fs_test_stack,
+    fs_test_stack_in, media_type, put_blob_direct, put_manifest_direct, seed_manifest,
     test_downstream,
 };
 use crate::replication::pipeline::{
@@ -1420,38 +1421,56 @@ async fn push_index_recovers_typeless_child_content_type_from_link() {
     drop(mock_server);
 }
 
-/// The copy at the digest path is for 1.14 alone.
+/// The registry cache of `BuildKit` is an index of layers, which no retry makes
+/// manifests; an image among them is read from its record.
 #[tokio::test]
-async fn an_index_child_is_read_from_its_record() {
+async fn an_index_replicates_its_manifests_and_never_a_layer() {
     metrics_provider::initialize_metrics();
-    let mock_server = MockServer::start().await;
-    let stack = fs_test_stack();
-    let (blob_store, metadata_store) = (&stack.blob_store, &stack.metadata_store);
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
-    let (image, config, layer) = seed_manifest(blob_store, metadata_store, &namespace).await;
-    blob_store.delete_blob(&image).await.unwrap();
-    let index = json!({
-        "schemaVersion": 2,
-        "mediaType": OCI_INDEX_MEDIA_TYPE,
-        "manifests": [{
-            "mediaType": OCI_MANIFEST_MEDIA_TYPE,
-            "digest": image,
-            "size": 1,
-        }],
-    });
-    let index = index.to_string().into_bytes();
-    let digest = Digest::sha256_of_bytes(&index);
+    for layout in EVERY_LAYOUT {
+        let mock_server = MockServer::start().await;
+        let stack = fs_test_stack_in(*layout).await;
+        let (blob_store, metadata_store) = (&stack.blob_store, &stack.metadata_store);
+        let namespace = Namespace::try_new(NAMESPACE).unwrap();
+        let (image, config, layer) = seed_manifest(blob_store, metadata_store, &namespace).await;
+        let registry = create_test_registry(blob_store.clone(), metadata_store.clone());
+        let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
+        let ctx = push_context(&downstream, blob_store, metadata_store, &namespace);
+        let tag = Tag::try_new("v2").unwrap();
+        let index = async |child: &Digest| {
+            let body = json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_INDEX_MEDIA_TYPE,
+                "manifests": [{
+                    "mediaType": OCI_MANIFEST_MEDIA_TYPE,
+                    "digest": child,
+                    "size": 1,
+                }],
+            });
+            let body = body.to_string().into_bytes();
+            let reference = Reference::Tag(tag.clone());
+            let put = put_manifest_direct(&registry, &namespace, &reference, None, &body)
+                .await
+                .unwrap();
+            (put.digest, body)
+        };
 
-    let tag = Tag::try_new("v2").unwrap();
-    mount_blobs_present(&mock_server, NAMESPACE, &[&config, &layer]).await;
-    mount_manifest_put(&mock_server, NAMESPACE, &image.to_string(), &image).await;
-    mount_manifest_put(&mock_server, NAMESPACE, tag.as_ref(), &digest).await;
+        mount_blobs_present(&mock_server, NAMESPACE, &[&config, &layer]).await;
+        mount_manifest_put(&mock_server, NAMESPACE, &image.to_string(), &image).await;
+        let (digest, body) = index(&image).await;
+        // Only 1.14 needs this copy of the manifest: its record holds the body.
+        blob_store.delete_blob(&image).await.unwrap();
+        mount_manifest_put(&mock_server, NAMESPACE, tag.as_ref(), &digest).await;
+        push_manifest(&ctx, &digest, Some(&tag), body)
+            .await
+            .unwrap();
 
-    let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let ctx = push_context(&downstream, blob_store, metadata_store, &namespace);
-    push_manifest(&ctx, &digest, Some(&tag), index)
-        .await
-        .unwrap();
+        let (digest, body) = index(&layer).await;
+        let refused = push_manifest(&ctx, &digest, None, body).await;
+        assert!(
+            matches!(refused, Err(Error::InvalidManifest(_))),
+            "{refused:?}"
+        );
+    }
 }
 
 /// A body that can never parse is terminal: reporting it as `Internal` would

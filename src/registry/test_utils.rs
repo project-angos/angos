@@ -50,7 +50,8 @@ use crate::metrics_provider;
 use crate::policy::RetentionPolicy;
 use crate::registry::blob_store::config::TransportFields;
 use crate::registry::blob_store::{BlobStore, BlobStoreConfig, FsBackendConfig, S3BackendConfig};
-use crate::registry::keys::NamespaceExt;
+use crate::registry::holding::{Access, readable};
+use crate::registry::keys::{LAYOUT_KEY, NamespaceExt};
 use crate::registry::manifest::{
     DEFAULT_MAX_MANIFEST_SIZE_BYTES, ReferencePolicy, StoreManifest, hosted_manifest_error,
 };
@@ -81,6 +82,15 @@ pub struct FsTestStack {
     pub dir: TempDir,
     pub metadata_store: Arc<MetadataStore>,
     pub blob_store: Arc<BlobStore>,
+}
+
+/// A [`fs_test_stack`] of that `layout`.
+pub async fn fs_test_stack_in(layout: BlobLayout) -> FsTestStack {
+    let stack = fs_test_stack();
+    if layout == BlobLayout::InPlace {
+        switch_to_in_place_blobs(&stack.metadata_store).await;
+    }
+    stack
 }
 
 pub fn fs_test_stack() -> FsTestStack {
@@ -123,21 +133,66 @@ pub fn single_repo_resolver(name: &str, repository: Repository) -> Arc<Repositor
     Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).expect("test resolver"))
 }
 
-/// Run `test` once per registry backend, naming the active one in the captured
-/// output and running the case's cleanup afterwards.
+/// The blob layout of a test's store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlobLayout {
+    /// The one 1.14 reads, which a store keeps until it is told to switch.
+    Former,
+    InPlace,
+}
+
+pub const EVERY_LAYOUT: &[BlobLayout] = &[BlobLayout::Former, BlobLayout::InPlace];
+
+/// Run `test` once per registry backend and layout, for the behaviour both
+/// layouts owe. One that looks at the keys of a layout pins it with
+/// [`for_each_backend_in`].
 pub async fn for_each_backend<F>(test: F)
 where
     F: AsyncFn(&dyn RegistryTestCase),
 {
-    let cases: [Box<dyn RegistryTestCase>; 2] = [
-        Box::new(FSRegistryTestCase::new()),
-        Box::new(S3RegistryTestCase::new()),
-    ];
-    for case in cases {
-        eprintln!("running against the {} backend", case.name());
-        test(case.as_ref()).await;
-        case.cleanup().await;
+    for_each_backend_in(EVERY_LAYOUT, test).await;
+}
+
+/// [`for_each_backend`] over the former layout alone, the one that scrub and
+/// prune know how to maintain.
+pub async fn for_each_former_backend<F>(test: F)
+where
+    F: AsyncFn(&dyn RegistryTestCase),
+{
+    for_each_backend_in(&[BlobLayout::Former], test).await;
+}
+
+/// Run `test` once per registry backend and layout given, naming the active
+/// ones in the captured output and running the case's cleanup afterwards.
+pub async fn for_each_backend_in<F>(layouts: &[BlobLayout], test: F)
+where
+    F: AsyncFn(&dyn RegistryTestCase),
+{
+    for layout in layouts {
+        let cases: [Box<dyn RegistryTestCase>; 2] = [
+            Box::new(FSRegistryTestCase::new()),
+            Box::new(S3RegistryTestCase::new()),
+        ];
+        for case in cases {
+            eprintln!("running against the {} backend, {layout:?}", case.name());
+            if *layout == BlobLayout::InPlace {
+                switch_to_in_place_blobs(&case.metadata_store()).await;
+            }
+            test(case.as_ref()).await;
+            case.cleanup().await;
+        }
     }
+}
+
+/// Have `store` use the in-place layout, for so long that its collector runs.
+pub async fn switch_to_in_place_blobs(store: &MetadataStore) {
+    let body = json!({"switched_at": DateTime::UNIX_EPOCH}).to_string();
+    store
+        .object_store()
+        .put(LAYOUT_KEY, Bytes::from(body))
+        .await
+        .unwrap();
+    assert!(store.switched_now().await.unwrap());
 }
 
 /// A [`MetadataStore`] over `object`.
@@ -310,7 +365,7 @@ pub fn referrers_request(namespace: &Namespace, subject: &Digest) -> GetReferrer
     }
 }
 
-/// Open an upload session as a client does.
+/// Open an upload session as a client does, in the layout the store uses.
 pub async fn start_upload(registry: &Registry, namespace: &Namespace) -> UploadSessionId {
     let request = StartUploadRequest {
         namespace: namespace.clone(),
@@ -326,13 +381,7 @@ pub async fn start_upload(registry: &Registry, namespace: &Namespace) -> UploadS
 /// Upload `content` through the full registry upload state machine, returning
 /// its SHA-256 digest.
 pub async fn upload_blob(registry: &Registry, namespace: &Namespace, content: &[u8]) -> Digest {
-    let session_id = UploadSessionId::generate();
-    registry
-        .blob_store
-        .create_upload(namespace, &session_id, None)
-        .await
-        .unwrap();
-
+    let session_id = start_upload(registry, namespace).await;
     let body = content.to_vec();
     let digest = Digest::sha256_of_bytes(&body);
     registry
@@ -350,21 +399,6 @@ pub async fn upload_blob(registry: &Registry, namespace: &Namespace, content: &[
         .await
         .unwrap();
     digest
-}
-
-/// Take the body out of the record of a stored manifest, as 1.14 wrote it.
-pub async fn drop_inline_body(store: &MetadataStore, namespace: &Namespace, digest: &Digest) {
-    let record = store.revision_record(namespace, digest).await.unwrap();
-    let mut record = record.unwrap();
-    record.body = None;
-    store
-        .object_store()
-        .put(
-            &namespace.revision_record_path(digest),
-            Bytes::from(serde_json::to_vec(&record).unwrap()),
-        )
-        .await
-        .unwrap();
 }
 
 /// How much of an upload the registry says it has.
@@ -498,11 +532,12 @@ pub async fn get_blob(
     digest: &Digest,
     range: Option<RequestRange>,
 ) -> Result<Response<ResponseBody>, Error> {
-    let has_access = if repository.is_pull_through() {
-        registry.metadata_store.owns(namespace, digest).await?
+    let access = if repository.is_pull_through() {
+        Access::Granted
     } else {
-        registry.metadata_store.can_read(namespace, digest).await?
+        Access::Referenced
     };
+    let hold = readable(&registry.metadata_store, namespace, digest, access).await?;
     let request = GetBlobRequest {
         namespace: namespace.clone(),
         digest: digest.clone(),
@@ -511,10 +546,12 @@ pub async fn get_blob(
     };
     let served = if repository.is_pull_through() {
         registry
-            .get_cached_blob(repository, &request, has_access, false)
+            .get_cached_blob(repository, &request, hold, /* allow_redirect= */ false)
             .await?
-    } else if has_access {
-        registry.serve_local_blob(&request, false).await?
+    } else if let Some(hold) = hold {
+        registry
+            .serve_local_blob(&request, hold, /* allow_redirect= */ false)
+            .await?
     } else {
         return Err(Error::BlobUnknown);
     };
@@ -676,6 +713,14 @@ impl FSRegistryTestCase {
             ),
             ..case
         }
+    }
+
+    /// The same case over a store of that `layout`.
+    pub async fn in_layout(self, layout: BlobLayout) -> Self {
+        if layout == BlobLayout::InPlace {
+            switch_to_in_place_blobs(&self.metadata_store).await;
+        }
+        self
     }
 
     pub fn blob_root(&self) -> PathBuf {

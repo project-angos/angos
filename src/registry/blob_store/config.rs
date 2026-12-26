@@ -140,6 +140,8 @@ mod tests {
     use angos_oci::Digest;
     use angos_secret::Secret;
 
+    use crate::registry::keys::Placement;
+
     use super::*;
 
     #[tokio::test]
@@ -152,7 +154,7 @@ mod tests {
         let backend = config.build_backend().unwrap();
         assert_eq!(
             backend
-                .presigned_url(&Digest::sha256_of_bytes(b"blob"), None)
+                .presigned_url_at(&Digest::sha256_of_bytes(b"blob"), Placement::Digest, None)
                 .await
                 .unwrap(),
             None,
@@ -176,7 +178,7 @@ mod tests {
         let backend = config.build_backend().unwrap();
         assert!(
             backend
-                .presigned_url(&Digest::sha256_of_bytes(b"blob"), None)
+                .presigned_url_at(&Digest::sha256_of_bytes(b"blob"), Placement::Digest, None)
                 .await
                 .unwrap()
                 .is_some(),

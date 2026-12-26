@@ -21,6 +21,7 @@ use crate::jobs::Queue;
 use crate::jobs::store::{QueueDepthRefresh, queue_depth_refresh_loop};
 
 pub mod setup;
+mod upkeep;
 
 pub enum ServiceListener {
     Insecure(InsecureListener),
@@ -64,8 +65,9 @@ pub struct Command {
     listener: ServiceListener,
     /// `None` when `[global.job_queue]` is not configured.
     pending_refresh: Option<PendingRefreshTask>,
-    /// The claim loops draining the in-process queue. A reload swaps in the
-    /// generation it built and stops the one it displaces.
+    /// The claim loops draining the in-process queue, and the upkeep of the
+    /// store. A reload swaps in the generation it built and stops the one it
+    /// displaces.
     in_process_loops: ArcSwap<InProcessLoops>,
 }
 
@@ -76,6 +78,7 @@ impl Command {
             registry,
             depth_refresh,
             claim_pools,
+            upkeep,
         } = setup::build_registry(config, &auth_cache).await?;
         let context = ServerContext::try_new(config, registry)?;
 
@@ -94,6 +97,7 @@ impl Command {
             let tracker = TaskTracker::new();
             // Queue depth is read off the shared store, so the replication
             // gauges are published here even though `angos worker` drains it.
+            // The upkeep of the store publishes those of the gc queue.
             for queue in [Queue::Cache, Queue::Replication, Queue::Scan, Queue::Index] {
                 tracker.spawn(queue_depth_refresh_loop(
                     Arc::clone(&refresh),
@@ -111,7 +115,7 @@ impl Command {
         Ok(Command {
             listener,
             pending_refresh,
-            in_process_loops: ArcSwap::from_pointee(InProcessLoops::spawn(claim_pools)),
+            in_process_loops: ArcSwap::from_pointee(InProcessLoops::spawn(claim_pools, upkeep)),
         })
     }
 
@@ -121,6 +125,7 @@ impl Command {
             registry,
             depth_refresh,
             claim_pools,
+            upkeep,
         } = setup::build_registry(config, &auth_cache).await?;
         let context = ServerContext::try_new(config, registry)?;
 
@@ -165,7 +170,7 @@ impl Command {
         // The displaced loops stop claiming and finish what they hold. Both
         // generations share the store's keys, so nothing enqueued is lost.
         self.in_process_loops
-            .store(Arc::new(InProcessLoops::spawn(claim_pools)));
+            .store(Arc::new(InProcessLoops::spawn(claim_pools, upkeep)));
 
         Ok(())
     }

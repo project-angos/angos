@@ -1,4 +1,6 @@
+use chrono::Utc;
 use tokio::io::{AsyncRead, AsyncReadExt, Take, copy, sink};
+use tokio::try_join;
 use tracing::{instrument, warn};
 
 use angos_oci::http_range::ByteWindow;
@@ -12,6 +14,9 @@ use angos_oci_service::{BlobWritten, NoContent, StartUpload, UploadSession};
 use crate::event_webhook::event::{Event, EventActor, EventSubject};
 use crate::registry::blob_ownership::{GrantOutcome, grant_existing, promote_and_grant};
 use crate::registry::blob_store::hashing::{Hasher, HashingReader};
+use crate::registry::blob_store::in_place_upload::{Appended, InPlaceSession};
+use crate::registry::holding::{any_grant, finish_staged, finish_upload, grant_again, mount};
+use crate::registry::keys::{BlobId, Placement, UniqueId};
 use crate::registry::{Error, Registry, repository_name};
 
 /// Caps the namespaces a from-less mount reads off the blob index and
@@ -26,15 +31,30 @@ pub const DEFAULT_MAX_BLOB_SIZE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 /// Bytes of a refused chunk read before it is answered.
 const MAX_DRAINED_BODY: u64 = 64 * 1024 * 1024;
 
-/// Answers `error` to a chunk once its body is read, up to
-/// [`MAX_DRAINED_BODY`]: closing over an unread body resets the connection,
-/// which can cost the client the answer.
-async fn refuse_chunk<S, T>(stream: S, error: Error) -> Result<T, Error>
+/// Reads a body nobody wants, up to [`MAX_DRAINED_BODY`]: closing over an
+/// unread body resets the connection, which can cost the client the answer.
+async fn drain<S>(stream: S)
 where
     S: AsyncRead + Unpin,
 {
     let _ = copy(&mut stream.take(MAX_DRAINED_BODY), &mut sink()).await;
+}
+
+/// Answers `error` to a chunk once its body is read.
+async fn refuse_chunk<S, T>(stream: S, error: Error) -> Result<T, Error>
+where
+    S: AsyncRead + Unpin,
+{
+    drain(stream).await;
     Err(error)
+}
+
+/// The session a request writes to, for the case that it can never complete.
+#[derive(Clone, Copy)]
+enum OpenUpload<'a> {
+    Staged(&'a Namespace, &'a UploadSessionId),
+    /// With what the request knows of its progress.
+    InPlace(BlobId, &'a InPlaceSession),
 }
 
 impl Registry {
@@ -95,18 +115,24 @@ impl Registry {
         }
     }
 
-    /// Grants `namespace` a reference to `mount.digest`, re-checked against the
+    /// Grants `namespace` a reference to `blob`, re-checked against the
     /// authorized `source`. `Ok(None)` means the source no longer holds the
     /// blob or its bytes are gone, which the spec lets fall back to a regular
     /// upload session.
     async fn try_cross_repo_mount(
         &self,
         namespace: &Namespace,
-        mount: &BlobMount,
+        blob: &BlobMount,
         source: &Namespace,
     ) -> Result<Option<Digest>, Error> {
-        if self.blob_store.size(&mount.digest).await.is_err()
-            || !self.can_read_local(source, &mount.digest).await?
+        if self.metadata_store.switched_or_fail().await? {
+            let access = self.local_access(source);
+            let target = (namespace, &blob.digest);
+            let granted = mount(&self.collector, target, source, access, Utc::now()).await?;
+            return Ok(granted.map(|_| blob.digest.clone()));
+        }
+        if self.blob_store.size(&blob.digest).await.is_err()
+            || !self.can_read_local(source, &blob.digest).await?
         {
             return Ok(None);
         }
@@ -115,29 +141,32 @@ impl Registry {
             &self.blob_store,
             &self.metadata_store,
             namespace,
-            &mount.digest,
+            &blob.digest,
         )
         .await?
         {
-            GrantOutcome::Granted => Ok(Some(mount.digest.clone())),
+            GrantOutcome::Granted => Ok(Some(blob.digest.clone())),
             // Vanished or reclaiming bytes both degrade to a fresh session.
             GrantOutcome::BytesAbsent | GrantOutcome::ReclaimBlocked => Ok(None),
         }
     }
 
     /// Source namespaces whose read policy must permit the caller: `[from]`
-    /// when set and owning the blob, else every namespace referencing it.
-    /// Empty when the mount cannot be satisfied.
+    /// when set, else every namespace referencing the blob. Empty when the
+    /// mount is known not to be satisfiable.
     pub async fn mount_source_candidates(
         &self,
         mount: &BlobMount,
     ) -> Result<Vec<Namespace>, Error> {
-        if self.blob_store.size(&mount.digest).await.is_err() {
+        // In the in-place layout only a hold tells where the bytes are, and the
+        // mount itself looks for that of its source.
+        let in_place = self.metadata_store.switched_or_fail().await?;
+        if !in_place && self.blob_store.size(&mount.digest).await.is_err() {
             return Ok(Vec::new());
         }
 
         if let Some(from) = &mount.from {
-            let readable = self.can_read_local(from, &mount.digest).await?;
+            let readable = in_place || self.can_read_local(from, &mount.digest).await?;
             return Ok(if readable {
                 vec![from.clone()]
             } else {
@@ -157,10 +186,18 @@ impl Registry {
         namespace: &Namespace,
         digest_algorithm: Option<Algorithm>,
     ) -> Result<UploadSession, Error> {
-        let session_id = UploadSessionId::generate();
-        self.blob_store
-            .create_upload(namespace, &session_id, digest_algorithm)
-            .await?;
+        let session_id = if self.metadata_store.switched_or_fail().await? {
+            let id = BlobId::from(UniqueId::generate());
+            let session = InPlaceSession::try_new(namespace, digest_algorithm)?;
+            self.blob_store.put_in_place_session(id, &session).await?;
+            UploadSessionId::from(id)
+        } else {
+            let session_id = UploadSessionId::generate();
+            self.blob_store
+                .create_upload(namespace, &session_id, digest_algorithm)
+                .await?;
+            session_id
+        };
 
         Ok(UploadSession {
             namespace: namespace.clone(),
@@ -190,12 +227,7 @@ impl Registry {
             ));
         };
         let digest = target.digest;
-        if self.blob_store.size(&digest).await.is_ok()
-            && self
-                .metadata_store
-                .can_read(&request.namespace, &digest)
-                .await?
-        {
+        if self.is_uploaded(&request.namespace, &digest).await? {
             return Ok(StartUpload::Completed(Box::new(BlobWritten {
                 namespace: request.namespace,
                 digest,
@@ -226,6 +258,17 @@ impl Registry {
             )
             .await?,
         )))
+    }
+
+    /// Whether `namespace` holds `digest`, so that a client need not upload it.
+    async fn is_uploaded(&self, namespace: &Namespace, digest: &Digest) -> Result<bool, Error> {
+        let store = &self.metadata_store;
+        if store.switched_or_fail().await? {
+            let access = self.local_access(namespace);
+            let size = self.advertised_size(namespace, digest, access).await?;
+            return Ok(size.is_some());
+        }
+        Ok(self.blob_store.size(digest).await.is_ok() && store.can_read(namespace, digest).await?)
     }
 
     /// Starts a cross-repository blob mount from `source`, the namespace the
@@ -278,8 +321,7 @@ impl Registry {
     /// overflow, and a deceptive Content-Length cannot smuggle extra bytes.
     async fn admit_chunk<S>(
         &self,
-        namespace: &Namespace,
-        session_id: &UploadSessionId,
+        upload: OpenUpload<'_>,
         committed: u64,
         content_range: Option<ByteWindow>,
         content_length: Option<u64>,
@@ -298,7 +340,7 @@ impl Registry {
         let limit = self.config.max_blob_size_bytes;
         let remaining = match content_length {
             Some(length) => {
-                self.reject_if_oversized(namespace, session_id, committed.saturating_add(length))
+                self.reject_if_oversized(upload, committed.saturating_add(length))
                     .await?;
                 limit
             }
@@ -312,20 +354,18 @@ impl Registry {
     /// the client will never account for.
     async fn check_written(
         &self,
-        namespace: &Namespace,
-        session_id: &UploadSessionId,
+        upload: OpenUpload<'_>,
         committed: u64,
         content_range: Option<ByteWindow>,
         content_length: Option<u64>,
         new_total: u64,
     ) -> Result<(), Error> {
-        self.reject_if_oversized(namespace, session_id, new_total)
-            .await?;
+        self.reject_if_oversized(upload, new_total).await?;
         if content_length.is_none()
             && let Some(range) = content_range
             && !range.covers(new_total.saturating_sub(committed))
         {
-            self.abort_upload_quietly(namespace, session_id).await;
+            self.abort_upload_quietly(upload).await;
             return Err(Error::RangeNotSatisfiable);
         }
         Ok(())
@@ -335,13 +375,12 @@ impl Registry {
     /// past `max_blob_size_bytes`, consuming the chunked guard byte.
     async fn reject_if_oversized(
         &self,
-        namespace: &Namespace,
-        session_id: &UploadSessionId,
+        upload: OpenUpload<'_>,
         new_total: u64,
     ) -> Result<(), Error> {
         let limit = self.config.max_blob_size_bytes;
         if new_total > limit {
-            self.abort_upload_quietly(namespace, session_id).await;
+            self.abort_upload_quietly(upload).await;
             return Err(Error::BlobBodyTooLarge {
                 limit: usize::try_from(limit).unwrap_or(usize::MAX),
             });
@@ -352,8 +391,15 @@ impl Registry {
     /// Best-effort abort of a session that can never complete. A cleanup
     /// failure is logged rather than surfaced, since the caller already has a
     /// terminal error to return.
-    async fn abort_upload_quietly(&self, namespace: &Namespace, session_id: &UploadSessionId) {
-        if let Err(error) = self.blob_store.delete_upload(namespace, session_id).await {
+    async fn abort_upload_quietly(&self, upload: OpenUpload<'_>) {
+        let blob_store = &self.blob_store;
+        let aborted = match upload {
+            OpenUpload::Staged(namespace, session_id) => {
+                blob_store.delete_upload(namespace, session_id).await
+            }
+            OpenUpload::InPlace(id, session) => blob_store.cancel_in_place(id, session).await,
+        };
+        if let Err(error) = aborted {
             warn!("Failed to abort upload session: {error}");
         }
     }
@@ -367,15 +413,21 @@ impl Registry {
     where
         S: AsyncRead + Unpin + Send + Sync + 'static,
     {
+        if let Ok(id) = BlobId::try_from(&request.session_id) {
+            return self.patch_in_place(id, request, stream).await;
+        }
+        // Only for its error: while the store cannot tell its layout, the upload
+        // could not be closed either.
+        self.metadata_store.switched_or_fail().await?;
         let session = self
             .blob_store
             .read_session(&request.namespace, &request.session_id)
             .await?;
         let committed = session.committed_offset;
+        let upload = OpenUpload::Staged(&request.namespace, &request.session_id);
         let bounded = self
             .admit_chunk(
-                &request.namespace,
-                &request.session_id,
+                upload,
                 committed,
                 request.content_range,
                 request.content_length,
@@ -407,8 +459,7 @@ impl Registry {
             .await?;
 
         self.check_written(
-            &request.namespace,
-            &request.session_id,
+            upload,
             committed,
             request.content_range,
             request.content_length,
@@ -422,6 +473,188 @@ impl Registry {
             received: size,
             min_chunk_size: self.blob_store.min_chunk_size(),
         })
+    }
+
+    /// The in-place session `found`, if `namespace` may go on with it.
+    fn usable_session(
+        &self,
+        namespace: &Namespace,
+        found: Option<InPlaceSession>,
+    ) -> Option<InPlaceSession> {
+        let session = found?;
+        // Only a store that has switched has any.
+        self.metadata_store.met_in_place_layout();
+        // Past the window the sweeper may be about to take it.
+        let idle = Utc::now() - session.last_activity;
+        let usable = !session.cancelled
+            && session.namespace == *namespace
+            && idle <= self.metadata_store.settings.request_window();
+        usable.then_some(session)
+    }
+
+    /// The session of upload `id`, which takes chunks until a closing request
+    /// names its digest.
+    async fn writable_session(
+        &self,
+        namespace: &Namespace,
+        id: BlobId,
+    ) -> Result<InPlaceSession, Error> {
+        let found = self.blob_store.in_place_session(id).await?;
+        self.usable_session(namespace, found)
+            .filter(|session| session.digest.is_none())
+            .ok_or(Error::BlobUploadUnknown)
+    }
+
+    async fn patch_in_place<S>(
+        &self,
+        id: BlobId,
+        request: PatchUploadRequest,
+        stream: S,
+    ) -> Result<UploadSession, Error>
+    where
+        S: AsyncRead + Unpin + Send + Sync + 'static,
+    {
+        let (range, length) = (request.content_range, request.content_length);
+        let session = self.writable_session(&request.namespace, id).await?;
+        let committed = session.progress.size;
+        let upload = OpenUpload::InPlace(id, &session);
+        let bounded = self
+            .admit_chunk(upload, committed, range, length, stream)
+            .await?;
+        let min_chunk_size = self.blob_store.min_chunk_size();
+        if let Some(min) = min_chunk_size
+            && session.would_rewrite(min, length)
+        {
+            return refuse_chunk(bounded, Error::ChunkTooSmall { min }).await;
+        }
+        let Appended { session, claim, .. } = self
+            .blob_store
+            .append_in_place(id, session, Box::new(bounded), length, None)
+            .await?;
+        let received = session.progress.size;
+        let upload = OpenUpload::InPlace(id, &session);
+        self.check_written(upload, committed, range, length, received)
+            .await?;
+        // Only the holder of the last claim gets here, so nobody stored a longer
+        // progress.
+        if let Some(mut claim) = claim {
+            let stored = self.blob_store.put_in_place_session(id, &session);
+            let store = self.blob_store.object_store().as_ref();
+            claim.hold(store, stored).await?;
+        }
+
+        Ok(UploadSession {
+            namespace: request.namespace,
+            session_id: request.session_id,
+            received,
+            min_chunk_size,
+        })
+    }
+
+    /// Close upload `id`, whose session names the digest from then on.
+    async fn complete_in_place<S>(
+        &self,
+        id: BlobId,
+        request: &CompleteUploadRequest,
+        stream: S,
+    ) -> Result<(), Error>
+    where
+        S: AsyncRead + Unpin + Send + Sync + 'static,
+    {
+        let (namespace, digest) = (&request.namespace, &request.digest);
+        let blob = (namespace, digest);
+        let (found, shared) = try_join!(
+            self.blob_store.in_place_session(id),
+            any_grant(&self.metadata_store, Some(namespace), digest),
+        )?;
+        let Some(session) = self.usable_session(namespace, found) else {
+            return self.complete_unknown(namespace, digest, stream).await;
+        };
+        if let Some(named) = &session.digest {
+            if named != digest {
+                return refuse_chunk(stream, Error::DigestInvalid).await;
+            }
+            // The answer to the first request was lost, or its work was cut off
+            // once the body was in.
+            drain(stream).await;
+            return self.complete_again(id, blob, &session).await;
+        }
+
+        let (range, length) = (request.content_range, request.content_length);
+        let committed = session.progress.size;
+        // Refused before the body is stored, or the session would report an
+        // offset below what the storage has.
+        if committed > 0
+            && let Err(e) = session.hasher()?.digest(digest.algorithm())
+        {
+            return refuse_chunk(stream, e).await;
+        }
+        let upload = OpenUpload::InPlace(id, &session);
+        let stream = self
+            .admit_chunk(upload, committed, range, length, stream)
+            .await?;
+        let algorithm = Some(digest.algorithm());
+        let Appended {
+            session, hasher, ..
+        } = self
+            .blob_store
+            .append_in_place(id, session, Box::new(stream), length, algorithm)
+            .await?;
+        let upload = OpenUpload::InPlace(id, &session);
+        self.check_written(upload, committed, range, length, session.progress.size)
+            .await?;
+        let uploaded = hasher.digest(digest.algorithm())?;
+        if &uploaded != digest {
+            warn!("Expected digest '{digest}', got '{uploaded}'");
+            self.abort_upload_quietly(upload).await;
+            return Err(Error::DigestInvalid);
+        }
+        finish_upload(&self.collector, blob, id, session, shared, Utc::now()).await?;
+        Ok(())
+    }
+
+    /// Answer a closing request run again: the upload may have to be finished
+    /// still, and the client may have deleted the blob since.
+    async fn complete_again(
+        &self,
+        id: BlobId,
+        blob: (&Namespace, &Digest),
+        session: &InPlaceSession,
+    ) -> Result<(), Error> {
+        let progress = &session.progress;
+        match self.blob_store.finish_in_place(id, progress).await {
+            Ok(()) => {}
+            // Its bytes are gone, or a cancel came first.
+            Err(Error::NotFound | Error::RangeNotSatisfiable) => {
+                return Err(Error::BlobUploadUnknown);
+            }
+            Err(e) => return Err(e),
+        }
+        let placement = Placement::Id(id);
+        grant_again(&self.collector, blob, placement, progress.size, Utc::now())
+            .await?
+            .map(|_| ())
+            .ok_or(Error::BlobUploadUnknown)
+    }
+
+    /// Answer a closing request without a session on a store that has switched:
+    /// the `201` of a former one may have been lost, and then the namespace
+    /// holds the blob.
+    async fn complete_unknown<S>(
+        &self,
+        namespace: &Namespace,
+        digest: &Digest,
+        stream: S,
+    ) -> Result<(), Error>
+    where
+        S: AsyncRead + Unpin,
+    {
+        drain(stream).await;
+        if self.is_uploaded(namespace, digest).await? {
+            Ok(())
+        } else {
+            Err(Error::BlobUploadUnknown)
+        }
     }
 
     #[instrument(
@@ -441,28 +674,43 @@ impl Registry {
     where
         S: AsyncRead + Unpin + Send + Sync + 'static,
     {
-        let CompleteUploadRequest {
-            namespace,
-            session_id,
-            digest,
-            content_range,
-            content_length,
-        } = request;
-        let (namespace, session_id, digest) = (&namespace, &session_id, &digest);
-
         // The event fires before the finalize, so a completed blob can never
         // go unnotified; a later failure leaves a false positive instead.
-        let repository = repository_name(self.resolver.resolve(namespace));
+        let repository = repository_name(self.resolver.resolve(&request.namespace));
         let event = Event::new(
             EventSubject::BlobPush {
-                digest: digest.clone(),
+                digest: request.digest.clone(),
             },
-            namespace,
+            &request.namespace,
             &repository,
             actor.as_ref(),
         );
         self.dispatch_events(&[event]).await?;
 
+        let written = BlobWritten {
+            namespace: request.namespace.clone(),
+            digest: request.digest.clone(),
+        };
+        match BlobId::try_from(&request.session_id) {
+            Ok(id) => self.complete_in_place(id, &request, stream).await?,
+            Err(()) => self.complete_staged(&request, stream).await?,
+        }
+        Ok(written)
+    }
+
+    /// Close an upload whose session is of the former layout, as one opened by
+    /// 1.14 or right before the store switched is.
+    async fn complete_staged<S>(
+        &self,
+        request: &CompleteUploadRequest,
+        stream: S,
+    ) -> Result<(), Error>
+    where
+        S: AsyncRead + Unpin + Send + Sync + 'static,
+    {
+        let (namespace, session_id, digest) =
+            (&request.namespace, &request.session_id, &request.digest);
+        let (content_range, content_length) = (request.content_range, request.content_length);
         // An unknown session reads as empty only so the blob-exists path below
         // can answer a retry whose 201 was lost; anything else it reaches 404s.
         let session = match self.blob_store.read_session(namespace, session_id).await {
@@ -470,20 +718,19 @@ impl Registry {
             Err(Error::BlobUploadUnknown) => None,
             Err(e) => return Err(e),
         };
+        let in_place = self.metadata_store.switched_or_fail().await?;
+        if in_place && session.is_none() {
+            return self.complete_unknown(namespace, digest, stream).await;
+        }
         let committed = session
             .as_ref()
             .map_or(0, |session| session.committed_offset);
+        let upload = OpenUpload::Staged(namespace, session_id);
         let mut stream = self
-            .admit_chunk(
-                namespace,
-                session_id,
-                committed,
-                content_range,
-                content_length,
-                stream,
-            )
+            .admit_chunk(upload, committed, content_range, content_length, stream)
             .await?;
         if committed == 0
+            && !in_place
             && self
                 .complete_existing_upload(namespace, digest, content_length, &mut stream)
                 .await?
@@ -491,10 +738,7 @@ impl Registry {
             if let Err(error) = self.blob_store.delete_upload(namespace, session_id).await {
                 warn!("Failed to delete completed upload state: {error}");
             }
-            return Ok(BlobWritten {
-                namespace: namespace.clone(),
-                digest: digest.clone(),
-            });
+            return Ok(());
         }
 
         let Some(session) = session else {
@@ -513,25 +757,22 @@ impl Registry {
             )
             .await?;
 
-        self.check_written(
-            namespace,
-            session_id,
-            committed,
-            content_range,
-            content_length,
-            new_total,
-        )
-        .await?;
+        self.check_written(upload, committed, content_range, content_length, new_total)
+            .await?;
 
         if &upload_digest != digest {
             warn!("Expected digest '{digest}', got '{upload_digest}'");
             // The session can never complete now: its bytes hash to something
             // the client did not ask for, so reclaim them here rather than
             // leaving a full upload for scrub.
-            self.abort_upload_quietly(namespace, session_id).await;
+            self.abort_upload_quietly(upload).await;
             return Err(Error::DigestInvalid);
         }
 
+        if in_place {
+            let blob = (namespace, digest);
+            return finish_staged(&self.collector, blob, session_id, new_total).await;
+        }
         // A promotion leaves no session behind, so there is nothing to clean.
         promote_and_grant(
             &self.blob_store,
@@ -541,12 +782,7 @@ impl Registry {
             digest,
             new_total,
         )
-        .await?;
-
-        Ok(BlobWritten {
-            namespace: namespace.clone(),
-            digest: digest.clone(),
-        })
+        .await
     }
 
     #[instrument]
@@ -554,11 +790,30 @@ impl Registry {
         &self,
         request: DeleteUploadRequest,
     ) -> Result<NoContent, Error> {
-        self.blob_store
-            .delete_upload(&request.namespace, &request.session_id)
-            .await?;
+        let (namespace, session_id) = (&request.namespace, &request.session_id);
+        if let Ok(id) = BlobId::try_from(session_id) {
+            self.cancel_in_place(namespace, id).await?;
+        } else {
+            self.blob_store.delete_upload(namespace, session_id).await?;
+        }
 
         Ok(NoContent)
+    }
+
+    async fn cancel_in_place(&self, namespace: &Namespace, id: BlobId) -> Result<(), Error> {
+        let found = match self.blob_store.in_place_session(id).await? {
+            Some(found) if !found.cancelled => found,
+            // Nothing to cancel is no error, as with a staged upload.
+            _ => return Ok(()),
+        };
+        let session = self
+            .usable_session(namespace, Some(found))
+            .ok_or(Error::BlobUploadUnknown)?;
+        match session.digest {
+            // A grant may name its bytes, so only the sweeper may take them.
+            Some(_) => Ok(()),
+            None => self.blob_store.cancel_in_place(id, &session).await,
+        }
     }
 
     #[instrument]
@@ -566,15 +821,21 @@ impl Registry {
         &self,
         request: GetUploadRequest,
     ) -> Result<UploadSession, Error> {
-        let summary = self
-            .blob_store
-            .upload_summary(&request.namespace, &request.session_id)
-            .await?;
+        let (namespace, session_id) = (&request.namespace, &request.session_id);
+        let received = if let Ok(id) = BlobId::try_from(session_id) {
+            self.writable_session(namespace, id).await?.progress.size
+        } else {
+            let summary = self
+                .blob_store
+                .upload_summary(namespace, session_id)
+                .await?;
+            summary.size
+        };
 
         Ok(UploadSession {
             namespace: request.namespace,
             session_id: request.session_id,
-            received: summary.size,
+            received,
             min_chunk_size: self.blob_store.min_chunk_size(),
         })
     }
@@ -590,7 +851,7 @@ mod tests {
     use async_trait::async_trait;
     use http::StatusCode;
     use http::header::{LOCATION, RANGE};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::io::{AsyncWriteExt, duplex};
     use tokio::join;
 
     use angos_oci::header::OCI_CHUNK_MIN_LENGTH;
@@ -604,13 +865,14 @@ mod tests {
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
     use crate::registry::blob_store::BlobStore;
-    use crate::registry::keys::NamespaceExt;
-    use crate::registry::metadata_store::LinkKind;
+    use crate::registry::holding::{Access, readable};
+    use crate::registry::keys::{BlobId, NamespaceExt, UniqueId};
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
-        FSRegistryTestCase, RegistryTestCase, create_test_registry, create_test_repositories,
-        for_each_backend, put_blob_direct, response_digest, response_header, response_session_id,
-        test_job_store,
+        BlobLayout, EVERY_LAYOUT, FSRegistryTestCase, RegistryTestCase, create_test_registry,
+        create_test_repositories, for_each_backend, for_each_backend_in, put_blob_direct, received,
+        response_digest, response_header, response_session_id, start_upload, stored,
+        test_job_store, upload_blob,
     };
     use crate::registry::{Error, Registry, RegistryConfig};
 
@@ -782,11 +1044,7 @@ mod tests {
             );
 
             assert!(
-                registry
-                    .metadata_store
-                    .can_read(target, &digest)
-                    .await
-                    .unwrap(),
+                registry.can_read_local(target, &digest).await.unwrap(),
                 "mount must grant the target namespace a reference"
             );
         })
@@ -836,11 +1094,7 @@ mod tests {
             );
 
             assert!(
-                !registry
-                    .metadata_store
-                    .can_read(target, &digest)
-                    .await
-                    .unwrap(),
+                !registry.can_read_local(target, &digest).await.unwrap(),
                 "a failed mount must not grant the target namespace a reference"
             );
         })
@@ -923,11 +1177,7 @@ mod tests {
                 "mount must fall back when the authorized source does not hold the blob"
             );
             assert!(
-                !registry
-                    .metadata_store
-                    .can_read(target, &digest)
-                    .await
-                    .unwrap(),
+                !registry.can_read_local(target, &digest).await.unwrap(),
                 "target must not be granted a reference from an unauthorized source"
             );
         })
@@ -964,7 +1214,9 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert!(candidates.is_empty(), "{candidates:?}");
+            // In place, the mount alone looks whether it holds the blob.
+            let looked = !ownership.known_switched();
+            assert_eq!(candidates.is_empty(), looked, "{candidates:?}");
 
             // Lexicographic order guards the sort-before-truncate determinism.
             let candidates = registry
@@ -998,13 +1250,7 @@ mod tests {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = vec![b'p'; FULL_CHUNK];
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             let stream = Cursor::new(content.clone());
             let response = registry
@@ -1050,15 +1296,8 @@ mod tests {
                 format!("0-{}", content.len() + additional_content.len() - 1)
             );
 
-            let summary = registry
-                .blob_store
-                .upload_summary(namespace, &session_id)
-                .await
-                .unwrap();
-            assert_eq!(
-                summary.size,
-                (content.len() + additional_content.len()) as u64
-            );
+            let size = received(registry, namespace, &session_id).await.unwrap();
+            assert_eq!(size, (content.len() + additional_content.len()) as u64);
         })
         .await;
     }
@@ -1139,7 +1378,7 @@ mod tests {
                 )
                 .await
                 .expect("the closing PUT may carry a last chunk of any size");
-            assert_eq!(registry.blob_store.read(&digest).await.unwrap(), content);
+            assert_eq!(stored(registry, namespace, &digest).await.unwrap(), content);
         })
         .await;
     }
@@ -1151,18 +1390,13 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
-            let session_id = &UploadSessionId::generate();
             let content = b"sent past the committed offset";
             let content_length = Some(content.len() as u64);
             let content_range = Some(ByteWindow {
                 start: 7,
                 end: None,
             });
-            registry
-                .blob_store
-                .create_upload(namespace, session_id, None)
-                .await
-                .unwrap();
+            let session_id = &start_upload(registry, namespace).await;
 
             let (body, mut writer) = duplex(1);
             let (refused, sent) = join!(
@@ -1223,13 +1457,7 @@ mod tests {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"chunked upload with no declared length";
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             registry
                 .handle_patch_upload(
@@ -1261,7 +1489,7 @@ mod tests {
                 .expect("completing a chunked upload must succeed");
 
             assert_eq!(
-                registry.blob_store.read(&expected_digest).await.unwrap(),
+                stored(registry, namespace, &expected_digest).await.unwrap(),
                 content
             );
         })
@@ -1274,13 +1502,7 @@ mod tests {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"test complete content";
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             let stream = Cursor::new(content);
             registry
@@ -1318,16 +1540,12 @@ mod tests {
 
             assert_eq!(response_digest(&response), expected_digest);
 
-            let stored_content = registry.blob_store.read(&expected_digest).await.unwrap();
+            let stored_content = stored(registry, namespace, &expected_digest).await.unwrap();
             assert_eq!(stored_content, content);
 
-            let blob_index = registry
-                .metadata_store
-                .read_blob_index(&expected_digest)
-                .await
-                .unwrap();
-            let namespace_links = blob_index.get(namespace).unwrap();
-            assert!(namespace_links.contains(&LinkKind::Blob(expected_digest.clone())));
+            let store = &registry.metadata_store;
+            let hold = readable(store, namespace, &expected_digest, Access::Granted).await;
+            assert!(hold.unwrap().is_some());
         })
         .await;
     }
@@ -1341,13 +1559,7 @@ mod tests {
                 let registry = test_case.registry();
                 let namespace = &Namespace::try_new("test-repo").unwrap();
                 let content = b"monolithic upload body";
-                let session_id = UploadSessionId::generate();
-
-                registry
-                    .blob_store
-                    .create_upload(namespace, &session_id, None)
-                    .await
-                    .unwrap();
+                let session_id = start_upload(registry, namespace).await;
 
                 let expected_digest = Digest::from_bytes(algorithm, content);
                 let response = registry
@@ -1368,7 +1580,7 @@ mod tests {
                     .unwrap();
 
                 assert_eq!(response_digest(&response), expected_digest);
-                let stored = registry.blob_store.read(&expected_digest).await.unwrap();
+                let stored = stored(registry, namespace, &expected_digest).await.unwrap();
                 assert_eq!(stored, content);
 
                 test_case.cleanup().await;
@@ -1377,65 +1589,81 @@ mod tests {
         .await;
     }
 
+    fn unknown_sessions() -> [UploadSessionId; 2] {
+        let in_place = BlobId::from(UniqueId::generate());
+        [UploadSessionId::generate(), UploadSessionId::from(in_place)]
+    }
+
     /// The spec answers a PUT naming a session the registry does not hold with
     /// `BLOB_UPLOAD_UNKNOWN`, not a 201.
     #[tokio::test]
     async fn completing_an_unknown_session_is_rejected() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = &Namespace::try_new("test-repo").unwrap();
-        let content = b"body for a session that was never opened";
-        let digest = Digest::sha256_of_bytes(content);
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let content = b"body for a session that was never opened";
+            let digest = Digest::sha256_of_bytes(content);
+            let switched = registry.metadata_store.known_switched();
 
-        let error = registry
-            .handle_complete_upload(
-                None,
-                CompleteUploadRequest {
-                    namespace: namespace.clone(),
-                    session_id: UploadSessionId::generate(),
-                    digest: digest.clone(),
-                    content_range: None,
-                    content_length: Some(content.len() as u64),
-                },
-                Cursor::new(content.to_vec()),
-            )
-            .await
-            .expect_err("a PUT naming an unknown session must not store the blob");
+            for session_id in unknown_sessions() {
+                let error = registry
+                    .handle_complete_upload(
+                        None,
+                        CompleteUploadRequest {
+                            namespace: namespace.clone(),
+                            session_id,
+                            digest: digest.clone(),
+                            content_range: None,
+                            content_length: Some(content.len() as u64),
+                        },
+                        Cursor::new(content.to_vec()),
+                    )
+                    .await
+                    .expect_err("a PUT naming an unknown session must not store the blob");
 
-        assert!(matches!(error, Error::BlobUploadUnknown), "got {error:?}");
-        assert!(
-            registry.blob_store.read(&digest).await.is_err(),
-            "the rejected PUT must not have stored the blob"
-        );
+                assert!(matches!(error, Error::BlobUploadUnknown), "got {error:?}");
+                assert!(
+                    stored(registry, namespace, &digest).await.is_err(),
+                    "the rejected PUT must not have stored the blob"
+                );
+            }
+            // A client may make up any id.
+            assert_eq!(registry.metadata_store.known_switched(), switched);
+        })
+        .await;
     }
 
     /// The one case it still succeeds: a retry of a PUT whose 201 was lost.
     #[tokio::test]
     async fn completing_an_unknown_session_succeeds_once_the_blob_exists() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = test_case.registry();
-        let namespace = &Namespace::try_new("test-repo").unwrap();
-        let content = b"body whose 201 never reached the client";
-        let digest = put_blob_direct(&test_case.blob_store(), content).await;
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let content = b"body whose 201 never reached the client";
+            let digest = upload_blob(registry, namespace, content).await;
 
-        let response = registry
-            .handle_complete_upload(
-                None,
-                CompleteUploadRequest {
-                    namespace: namespace.clone(),
-                    session_id: UploadSessionId::generate(),
-                    digest: digest.clone(),
-                    content_range: None,
-                    content_length: Some(content.len() as u64),
-                },
-                Cursor::new(content.to_vec()),
-            )
-            .await
-            .expect("retrying a completed PUT must stay idempotent")
-            .into_response()
-            .unwrap();
+            for session_id in unknown_sessions() {
+                let response = registry
+                    .handle_complete_upload(
+                        None,
+                        CompleteUploadRequest {
+                            namespace: namespace.clone(),
+                            session_id,
+                            digest: digest.clone(),
+                            content_range: None,
+                            content_length: Some(content.len() as u64),
+                        },
+                        Cursor::new(content.to_vec()),
+                    )
+                    .await
+                    .expect("retrying a completed PUT must stay idempotent")
+                    .into_response()
+                    .unwrap();
 
-        assert_eq!(response_digest(&response), digest);
+                assert_eq!(response_digest(&response), digest);
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1447,13 +1675,7 @@ mod tests {
             // Its length undeclared, S3 stages what the first chunk holds past
             // a part, which must not pass for a short chunk.
             let (first_chunk, second_chunk) = full_content.split_at(FULL_CHUNK + 20);
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             registry
                 .handle_patch_upload(
@@ -1503,13 +1725,7 @@ mod tests {
 
             assert_eq!(response_digest(&response), expected_digest);
             assert_eq!(expected_digest.algorithm(), Algorithm::Sha512);
-            let (mut reader, _) = registry
-                .blob_store
-                .reader(&expected_digest, None)
-                .await
-                .unwrap();
-            let mut stored = Vec::new();
-            reader.read_to_end(&mut stored).await.unwrap();
+            let stored = stored(registry, namespace, &expected_digest).await.unwrap();
             assert!(
                 stored == *full_content,
                 "the blob must hold the chunks in order"
@@ -1526,13 +1742,7 @@ mod tests {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"ten bytes!";
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             let result = registry
                 .handle_patch_upload(
@@ -1555,11 +1765,7 @@ mod tests {
                 "a chunk that undershoots its window must be refused, got {result:?}"
             );
             assert!(
-                registry
-                    .blob_store
-                    .upload_summary(namespace, &session_id)
-                    .await
-                    .is_err(),
+                received(registry, namespace, &session_id).await.is_err(),
                 "a chunked chunk refused after its write must reclaim the session"
             );
         })
@@ -1574,13 +1780,7 @@ mod tests {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let committed = b"first chunk";
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
             registry
                 .handle_patch_upload(
                     PatchUploadRequest {
@@ -1615,59 +1815,55 @@ mod tests {
                 matches!(result, Err(Error::RangeNotSatisfiable)),
                 "a declared length outside its window must be refused, got {result:?}"
             );
-            let summary = registry
-                .blob_store
-                .upload_summary(namespace, &session_id)
+            let size = received(registry, namespace, &session_id)
                 .await
                 .expect("a chunk refused before its write must leave the session open");
             assert_eq!(
-                summary.size, offset,
+                size, offset,
                 "the refused chunk must not have been committed"
             );
         })
         .await;
     }
 
-    /// Of two `PATCH` requests racing at one offset only the first writes, so
-    /// the blob the session completes into holds the bytes its digest names.
+    /// Of two `PATCH` requests racing at one offset only one writes, so the
+    /// blob the session completes into holds the bytes its digest names.
     #[tokio::test]
     async fn a_patch_racing_another_at_its_offset_is_refused() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
-            let session_id = UploadSessionId::generate();
-            let winner = b"the winning body";
-            let loser = b"the losing body!";
+            let slow = b"the slower body.";
+            let quick = b"the quicker body";
 
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
             let patch = || PatchUploadRequest {
                 namespace: namespace.clone(),
                 session_id: session_id.clone(),
                 content_range: None,
-                content_length: Some(winner.len() as u64),
+                content_length: Some(slow.len() as u64),
             };
 
             // Through a one-byte pipe, the second byte goes in only once the
-            // first PATCH reads its body, by which time it holds the offset.
+            // first PATCH reads its body.
             let (body, mut writer) = duplex(1);
-            let (won, lost) = join!(registry.handle_patch_upload(patch(), body), async {
-                writer.write_all(&winner[..2]).await.unwrap();
-                let lost = registry
-                    .handle_patch_upload(patch(), Cursor::new(loser.to_vec()))
+            let answers = join!(registry.handle_patch_upload(patch(), body), async {
+                writer.write_all(&slow[..2]).await.unwrap();
+                let answer = registry
+                    .handle_patch_upload(patch(), Cursor::new(quick.to_vec()))
                     .await;
-                writer.write_all(&winner[2..]).await.unwrap();
-                lost
+                // Refused, the first one reads no further.
+                let _ = writer.write_all(&slow[2..]).await;
+                answer
             });
 
-            assert!(
-                matches!(lost, Err(Error::RangeNotSatisfiable)),
-                "a PATCH at an offset another is writing must be refused, got {lost:?}"
-            );
-            won.unwrap();
+            // Mostly the first to read its body holds the offset, but a short
+            // one written in place holds it from when it is stored.
+            let winner = match answers {
+                (Ok(_), Err(Error::RangeNotSatisfiable)) => slow,
+                (Err(Error::RangeNotSatisfiable), Ok(_)) => quick,
+                answers => panic!("one PATCH must be refused, got {answers:?}"),
+            };
             let digest = Digest::sha256_of_bytes(winner);
             registry
                 .handle_complete_upload(
@@ -1683,7 +1879,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(registry.blob_store.read(&digest).await.unwrap(), winner);
+            assert_eq!(stored(registry, namespace, &digest).await.unwrap(), winner);
         })
         .await;
     }
@@ -1716,7 +1912,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(response.status(), StatusCode::CREATED);
-            let content = registry.blob_store.read(&digest).await.unwrap();
+            let content = stored(registry, namespace, &digest).await.unwrap();
             assert!(content.is_empty(), "{content:?}");
         })
         .await;
@@ -1755,7 +1951,7 @@ mod tests {
                 *response_header(&response, &LOCATION),
                 format!("/v2/{namespace}/blobs/{digest}")
             );
-            assert_eq!(registry.blob_store.read(&digest).await.unwrap(), content);
+            assert_eq!(stored(registry, namespace, &digest).await.unwrap(), content);
         })
         .await;
     }
@@ -1789,7 +1985,7 @@ mod tests {
                 matches!(result, Err(Error::DigestInvalid)),
                 "a body that hashes to something else must be refused, got {result:?}"
             );
-            assert!(registry.blob_store.read(&claimed).await.is_err());
+            assert!(stored(registry, namespace, &claimed).await.is_err());
         })
         .await;
     }
@@ -1802,13 +1998,21 @@ mod tests {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"chunked upload hinted as sha512";
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, Some(Algorithm::Sha512))
+            let started = registry
+                .handle_start_upload(
+                    None,
+                    StartUploadRequest {
+                        namespace: namespace.clone(),
+                        digest_algorithm: Some(Algorithm::Sha512),
+                        target: None,
+                    },
+                    Cursor::new(Vec::new()),
+                )
                 .await
+                .unwrap()
+                .into_response()
                 .unwrap();
+            let session_id = response_session_id(&started);
             registry
                 .handle_patch_upload(
                     PatchUploadRequest {
@@ -1853,13 +2057,21 @@ mod tests {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"chunked upload hinted as sha512";
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, Some(Algorithm::Sha512))
+            let started = registry
+                .handle_start_upload(
+                    None,
+                    StartUploadRequest {
+                        namespace: namespace.clone(),
+                        digest_algorithm: Some(Algorithm::Sha512),
+                        target: None,
+                    },
+                    Cursor::new(Vec::new()),
+                )
                 .await
+                .unwrap()
+                .into_response()
                 .unwrap();
+            let session_id = response_session_id(&started);
             registry
                 .handle_patch_upload(
                     PatchUploadRequest {
@@ -1895,6 +2107,7 @@ mod tests {
         .await;
     }
 
+    /// Only a staged upload leaves a container to sweep.
     #[tokio::test]
     async fn test_complete_upload_succeeds_when_container_sweep_fails() {
         let test_case = FSRegistryTestCase::new();
@@ -1907,13 +2120,7 @@ mod tests {
         );
         let namespace = &Namespace::try_new("test-repo").unwrap();
         let content = b"test complete content despite cleanup failure";
-        let session_id = UploadSessionId::generate();
-
-        registry
-            .blob_store
-            .create_upload(namespace, &session_id, None)
-            .await
-            .unwrap();
+        let session_id = start_upload(&registry, namespace).await;
 
         registry
             .handle_patch_upload(
@@ -1948,7 +2155,9 @@ mod tests {
 
         assert_eq!(response_digest(&response), expected_digest);
         assert_eq!(
-            registry.blob_store.read(&expected_digest).await.unwrap(),
+            stored(&registry, namespace, &expected_digest)
+                .await
+                .unwrap(),
             content
         );
     }
@@ -1974,12 +2183,7 @@ mod tests {
             .await
             .unwrap();
 
-        let session_id = UploadSessionId::generate();
-        registry
-            .blob_store
-            .create_upload(second_namespace, &session_id, None)
-            .await
-            .unwrap();
+        let session_id = start_upload(&registry, second_namespace).await;
         registry
             .handle_patch_upload(
                 PatchUploadRequest {
@@ -2008,18 +2212,18 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(registry.blob_store.read(&digest).await.unwrap(), content);
+        assert_eq!(
+            stored(&registry, second_namespace, &digest).await.unwrap(),
+            content
+        );
         assert!(
             registry
-                .metadata_store
-                .can_read(second_namespace, &digest)
+                .can_read_local(second_namespace, &digest)
                 .await
                 .unwrap()
         );
         assert!(
-            registry
-                .blob_store
-                .upload_summary(second_namespace, &session_id)
+            received(&registry, second_namespace, &session_id)
                 .await
                 .is_err()
         );
@@ -2048,12 +2252,7 @@ mod tests {
             .await
             .unwrap();
 
-        let session_id = UploadSessionId::generate();
-        registry
-            .blob_store
-            .create_upload(second_namespace, &session_id, None)
-            .await
-            .unwrap();
+        let session_id = start_upload(&registry, second_namespace).await;
 
         registry
             .handle_complete_upload(
@@ -2072,15 +2271,12 @@ mod tests {
 
         assert!(
             registry
-                .metadata_store
-                .can_read(second_namespace, &digest)
+                .can_read_local(second_namespace, &digest)
                 .await
                 .unwrap()
         );
         assert!(
-            registry
-                .blob_store
-                .upload_summary(second_namespace, &session_id)
+            received(&registry, second_namespace, &session_id)
                 .await
                 .is_err()
         );
@@ -2093,13 +2289,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             registry
                 .handle_cancel_upload(DeleteUploadRequest {
@@ -2109,13 +2299,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert!(
-                registry
-                    .blob_store
-                    .upload_summary(namespace, &session_id)
-                    .await
-                    .is_err()
-            );
+            assert!(received(registry, namespace, &session_id).await.is_err());
         })
         .await;
     }
@@ -2126,13 +2310,7 @@ mod tests {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"test range content";
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             let response = registry
                 .handle_upload_status(GetUploadRequest {
@@ -2181,13 +2359,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             let stream = Cursor::new(b"some data".to_vec());
             registry
@@ -2229,13 +2401,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
-            let session_id = UploadSessionId::generate();
-
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             let stream = Cursor::new(b"test content".to_vec());
             registry
@@ -2273,11 +2439,7 @@ mod tests {
 
             assert!(matches!(result, Err(Error::DigestInvalid)));
             assert!(
-                registry
-                    .blob_store
-                    .upload_summary(namespace, &session_id)
-                    .await
-                    .is_err(),
+                received(registry, namespace, &session_id).await.is_err(),
                 "a completion whose bytes hash to the wrong digest must abort its session"
             );
         })
@@ -2285,21 +2447,17 @@ mod tests {
     }
 
     /// A re-PUT over an already-present blob is rejected on size as soon as
-    /// the surplus byte past its declared length is read.
+    /// the surplus byte past its declared length is read. In place, an upload
+    /// is written whatever is there.
     #[tokio::test]
     async fn test_complete_upload_existing_blob_rejects_oversized_body() {
-        for_each_backend(async |test_case| {
+        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
             let registry = test_case.registry();
             let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = vec![b'x'; 100];
             let digest = put_blob_direct(&registry.blob_store, &content).await;
 
-            let session_id = UploadSessionId::generate();
-            registry
-                .blob_store
-                .create_upload(namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, namespace).await;
 
             // Declare far fewer bytes than the body actually carries.
             let result = registry
@@ -2323,17 +2481,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_complete_upload_with_corrupted_hash_state_returns_error() {
-        let test_case = FSRegistryTestCase::new();
+        for layout in EVERY_LAYOUT {
+            completing_with_a_corrupted_hash_state(
+                FSRegistryTestCase::new().in_layout(*layout).await,
+            )
+            .await;
+        }
+    }
+
+    async fn completing_with_a_corrupted_hash_state(test_case: FSRegistryTestCase) {
         let registry = test_case.registry();
         let namespace = &Namespace::try_new("test-repo").unwrap();
         let content = b"test content that should not be lost";
-        let session_id = UploadSessionId::generate();
-
-        registry
-            .blob_store
-            .create_upload(namespace, &session_id, None)
-            .await
-            .unwrap();
+        let session_id = start_upload(registry, namespace).await;
 
         let stream = Cursor::new(content);
         registry
@@ -2349,58 +2509,48 @@ mod tests {
             .await
             .unwrap();
 
-        let summary = registry
-            .blob_store
-            .upload_summary(namespace, &session_id)
-            .await
-            .unwrap();
+        let size = received(registry, namespace, &session_id).await.unwrap();
 
-        assert_eq!(summary.size, content.len() as u64);
+        assert_eq!(size, content.len() as u64);
 
         // Corrupt the record so no final digest can be reconstructed.
-        let session_file = test_case
-            .blob_root()
-            .join(namespace.upload_session_path(&session_id));
+        let session_path = match BlobId::try_from(&session_id) {
+            Ok(id) => id.session_path(),
+            Err(()) => namespace.upload_session_path(&session_id),
+        };
+        let session_file = test_case.blob_root().join(session_path);
+        let session = fs::read(&session_file).unwrap();
         fs::write(&session_file, b"not-a-valid-session-record").unwrap();
 
-        let empty_stream = Cursor::new(Vec::new());
-        let result = registry
-            .handle_complete_upload(
-                None,
-                CompleteUploadRequest {
-                    namespace: namespace.clone(),
-                    session_id: session_id.clone(),
-                    digest: Digest::sha256_of_bytes(content),
-                    content_range: None,
-                    content_length: Some(0),
-                },
-                empty_stream,
-            )
-            .await;
-
+        let digest = Digest::sha256_of_bytes(content);
+        let complete = async || {
+            let request = CompleteUploadRequest {
+                namespace: namespace.clone(),
+                session_id: session_id.clone(),
+                digest: digest.clone(),
+                content_range: None,
+                content_length: Some(0),
+            };
+            let empty_stream = Cursor::new(Vec::new());
+            registry
+                .handle_complete_upload(None, request, empty_stream)
+                .await
+        };
         assert!(
-            result.is_err(),
+            complete().await.is_err(),
             "complete_upload should return error when hash state is corrupted"
         );
 
-        let upload_path = namespace.upload_path(&session_id);
-        let upload_file_path = test_case.blob_root().join(&upload_path);
-        assert!(
-            upload_file_path.exists(),
-            "upload data should NOT be deleted when hash state is corrupted"
-        );
-
-        let preserved_content = fs::read(&upload_file_path).unwrap();
-        assert_eq!(
-            preserved_content, content,
-            "original upload content should be preserved"
-        );
+        // The uploaded bytes are there still.
+        fs::write(&session_file, session).unwrap();
+        complete().await.unwrap();
+        assert_eq!(stored(registry, namespace, &digest).await.unwrap(), content);
     }
 
     /// A registry over the test case's stores with a tiny
     /// `max_blob_size_bytes`, so the cap can be exercised end-to-end.
     fn tiny_blob_cap_registry(
-        test_case: &FSRegistryTestCase,
+        test_case: &dyn RegistryTestCase,
         max_blob_size_bytes: u64,
     ) -> Arc<Registry> {
         let resolver = Arc::new(
@@ -2421,128 +2571,104 @@ mod tests {
 
     #[tokio::test]
     async fn patch_upload_known_length_over_cap_is_rejected_and_aborts_session() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = tiny_blob_cap_registry(&test_case, 8);
-        let namespace = &Namespace::try_new("test-repo").unwrap();
-        let session_id = UploadSessionId::generate();
+        for_each_backend(async |test_case| {
+            let registry = tiny_blob_cap_registry(test_case, 8);
+            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let session_id = start_upload(&registry, namespace).await;
 
-        registry
-            .blob_store
-            .create_upload(namespace, &session_id, None)
-            .await
-            .unwrap();
+            let content = b"way past the eight byte cap";
+            let result = registry
+                .handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range: None,
+                        content_length: Some(content.len() as u64),
+                    },
+                    Cursor::new(content.to_vec()),
+                )
+                .await;
 
-        let content = b"way past the eight byte cap";
-        let result = registry
-            .handle_patch_upload(
-                PatchUploadRequest {
-                    namespace: namespace.clone(),
-                    session_id: session_id.clone(),
-                    content_range: None,
-                    content_length: Some(content.len() as u64),
-                },
-                Cursor::new(content.to_vec()),
-            )
-            .await;
-
-        assert!(
-            matches!(result, Err(Error::BlobBodyTooLarge { limit: 8 })),
-            "a known-length body over the cap must be rejected with BlobBodyTooLarge"
-        );
-        assert!(
-            registry
-                .blob_store
-                .upload_summary(namespace, &session_id)
-                .await
-                .is_err(),
-            "the oversized upload session must be aborted, not committed"
-        );
+            assert!(
+                matches!(result, Err(Error::BlobBodyTooLarge { limit: 8 })),
+                "a known-length body over the cap must be rejected with BlobBodyTooLarge"
+            );
+            assert!(
+                received(&registry, namespace, &session_id).await.is_err(),
+                "the oversized upload session must be aborted, not committed"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn patch_upload_chunked_over_cap_is_rejected_and_aborts_session() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = tiny_blob_cap_registry(&test_case, 8);
-        let namespace = &Namespace::try_new("test-repo").unwrap();
-        let session_id = UploadSessionId::generate();
+        for_each_backend(async |test_case| {
+            let registry = tiny_blob_cap_registry(test_case, 8);
+            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let session_id = start_upload(&registry, namespace).await;
 
-        registry
-            .blob_store
-            .create_upload(namespace, &session_id, None)
-            .await
-            .unwrap();
+            // Chunked, so the body is bounded mid-stream and the overflow is only
+            // detected after the write.
+            let content = b"way past the eight byte cap";
+            let result = registry
+                .handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range: None,
+                        content_length: None,
+                    },
+                    Cursor::new(content.to_vec()),
+                )
+                .await;
 
-        // Chunked, so the body is bounded mid-stream and the overflow is only
-        // detected after the write.
-        let content = b"way past the eight byte cap";
-        let result = registry
-            .handle_patch_upload(
-                PatchUploadRequest {
-                    namespace: namespace.clone(),
-                    session_id: session_id.clone(),
-                    content_range: None,
-                    content_length: None,
-                },
-                Cursor::new(content.to_vec()),
-            )
-            .await;
-
-        assert!(
-            matches!(result, Err(Error::BlobBodyTooLarge { limit: 8 })),
-            "a chunked body over the cap must be rejected with BlobBodyTooLarge"
-        );
-        assert!(
-            registry
-                .blob_store
-                .upload_summary(namespace, &session_id)
-                .await
-                .is_err(),
-            "the oversized chunked upload session must be aborted, not committed"
-        );
+            assert!(
+                matches!(result, Err(Error::BlobBodyTooLarge { limit: 8 })),
+                "a chunked body over the cap must be rejected with BlobBodyTooLarge"
+            );
+            assert!(
+                received(&registry, namespace, &session_id).await.is_err(),
+                "the oversized chunked upload session must be aborted, not committed"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn complete_upload_chunked_over_cap_is_rejected_and_aborts_session() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = tiny_blob_cap_registry(&test_case, 8);
-        let namespace = &Namespace::try_new("test-repo").unwrap();
-        let session_id = UploadSessionId::generate();
+        for_each_backend(async |test_case| {
+            let registry = tiny_blob_cap_registry(test_case, 8);
+            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let session_id = start_upload(&registry, namespace).await;
 
-        registry
-            .blob_store
-            .create_upload(namespace, &session_id, None)
-            .await
-            .unwrap();
+            // A single chunked PUT carrying the whole body must also be bounded.
+            let content = b"single chunked PUT over the cap";
+            let digest = Digest::sha256_of_bytes(content);
+            let result = registry
+                .handle_complete_upload(
+                    None,
+                    CompleteUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        digest: digest.clone(),
+                        content_range: None,
+                        content_length: None,
+                    },
+                    Cursor::new(content.to_vec()),
+                )
+                .await;
 
-        // A single chunked PUT carrying the whole body must also be bounded.
-        let content = b"single chunked PUT over the cap";
-        let digest = Digest::sha256_of_bytes(content);
-        let result = registry
-            .handle_complete_upload(
-                None,
-                CompleteUploadRequest {
-                    namespace: namespace.clone(),
-                    session_id: session_id.clone(),
-                    digest: digest.clone(),
-                    content_range: None,
-                    content_length: None,
-                },
-                Cursor::new(content.to_vec()),
-            )
-            .await;
-
-        assert!(
-            matches!(result, Err(Error::BlobBodyTooLarge { limit: 8 })),
-            "a chunked PUT over the cap must be rejected with BlobBodyTooLarge"
-        );
-        assert!(
-            registry
-                .blob_store
-                .upload_summary(namespace, &session_id)
-                .await
-                .is_err(),
-            "the oversized chunked PUT session must be aborted, not committed"
-        );
+            assert!(
+                matches!(result, Err(Error::BlobBodyTooLarge { limit: 8 })),
+                "a chunked PUT over the cap must be rejected with BlobBodyTooLarge"
+            );
+            assert!(
+                received(&registry, namespace, &session_id).await.is_err(),
+                "the oversized chunked PUT session must be aborted, not committed"
+            );
+        })
+        .await;
     }
 
     /// A guarded grant that hits a covering collector run must fail closed
@@ -2557,12 +2683,7 @@ mod tests {
         let content = b"existing bytes under a collector run";
         let digest = put_blob_direct(&test_case.blob_store(), content).await;
 
-        let session_id = UploadSessionId::generate();
-        registry
-            .blob_store
-            .create_upload(namespace, &session_id, None)
-            .await
-            .unwrap();
+        let session_id = start_upload(registry, namespace).await;
 
         let result = store
             .with_gc_claim(&digest, &digest, async |_| {
@@ -2591,54 +2712,44 @@ mod tests {
 
     #[tokio::test]
     async fn patch_upload_at_cap_is_accepted() {
-        let test_case = FSRegistryTestCase::new();
-        let registry = tiny_blob_cap_registry(&test_case, 8);
-        let namespace = &Namespace::try_new("test-repo").unwrap();
-        let session_id = UploadSessionId::generate();
+        // The filesystem alone takes two short chunks in either layout.
+        for layout in EVERY_LAYOUT {
+            let test_case = FSRegistryTestCase::new().in_layout(*layout).await;
+            let registry = tiny_blob_cap_registry(&test_case, 8);
+            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let session_id = start_upload(&registry, namespace).await;
 
-        registry
-            .blob_store
-            .create_upload(namespace, &session_id, None)
-            .await
-            .unwrap();
+            // Exactly at the cap, via both the known-length and chunked paths.
+            registry
+                .handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range: None,
+                        content_length: Some(4),
+                    },
+                    Cursor::new(b"abcd".to_vec()),
+                )
+                .await
+                .expect("a body within the cap must be accepted");
+            registry
+                .handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range: Some(ByteWindow {
+                            start: 4,
+                            end: None,
+                        }),
+                        content_length: None,
+                    },
+                    Cursor::new(b"efgh".to_vec()),
+                )
+                .await
+                .expect("a chunked body that fills the cap exactly must be accepted");
 
-        // Exactly at the cap, via both the known-length and chunked paths.
-        registry
-            .handle_patch_upload(
-                PatchUploadRequest {
-                    namespace: namespace.clone(),
-                    session_id: session_id.clone(),
-                    content_range: None,
-                    content_length: Some(4),
-                },
-                Cursor::new(b"abcd".to_vec()),
-            )
-            .await
-            .expect("a body within the cap must be accepted");
-        registry
-            .handle_patch_upload(
-                PatchUploadRequest {
-                    namespace: namespace.clone(),
-                    session_id: session_id.clone(),
-                    content_range: Some(ByteWindow {
-                        start: 4,
-                        end: None,
-                    }),
-                    content_length: None,
-                },
-                Cursor::new(b"efgh".to_vec()),
-            )
-            .await
-            .expect("a chunked body that fills the cap exactly must be accepted");
-
-        let summary = registry
-            .blob_store
-            .upload_summary(namespace, &session_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            summary.size, 8,
-            "cumulative size must reach the cap exactly"
-        );
+            let size = received(&registry, namespace, &session_id).await.unwrap();
+            assert_eq!(size, 8, "cumulative size must reach the cap exactly");
+        }
     }
 }

@@ -576,8 +576,9 @@ mod tests {
     use crate::registry::metadata_store::LinkMetadata;
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
-        self, FSRegistryTestCase, RegistryTestCase, angos_report, drop_links, for_each_backend,
-        metadata_store_over, put_blob_direct, seed_links,
+        self, FSRegistryTestCase, RegistryTestCase, angos_report, drop_links,
+        for_each_former_backend as for_each_backend, metadata_store_over, put_blob_direct,
+        seed_links,
     };
     use crate::registry::{Registry, RegistryConfig};
 

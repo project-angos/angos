@@ -24,7 +24,8 @@ use angos_storage::{Error as StorageError, ObjectStore};
 use crate::registry::blob_store::BlobStore;
 use crate::registry::keys::NamespaceExt;
 use crate::registry::test_utils::{
-    RegistryTestCase, create_test_registry, for_each_backend, received, start_upload, stored,
+    BlobLayout, RegistryTestCase, create_test_registry, for_each_backend, for_each_backend_in,
+    received, start_upload, stored,
 };
 use crate::registry::{Error, Registry};
 
@@ -120,7 +121,7 @@ impl WaitsWithItsSession {
 #[async_trait]
 impl StoreHook for WaitsWithItsSession {
     async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
-        let is_session = |key: &str| key.ends_with("/session.json");
+        let is_session = |key: &str| key.ends_with("/session.json") || key.ends_with("/session");
         if op.writes() && op.target().is_some_and(is_session) {
             self.waits.notify_one();
             self.goes_on.notified().await;
@@ -232,9 +233,8 @@ async fn a_slow_request_is_not_dead(test_case: &dyn RegistryTestCase) {
     assert!(stored == slow, "wrong bytes");
 }
 
-#[tokio::test]
-async fn an_upload_outlives_its_server() {
-    for_each_backend(async |test_case| {
+async fn an_upload_outlives_its_server(layout: BlobLayout) {
+    for_each_backend_in(&[layout], async |test_case| {
         // Shorter than a part, no chunk may follow it on S3.
         let before = vec![b'b'; LONG];
         let mut uploads = Vec::new();
@@ -286,7 +286,8 @@ async fn a_chunk_that_was_cut_off_is_sent_again_at_once() {
     .await;
 }
 
-/// The staged bytes of an upload, which all its requests write to.
+/// The staged bytes of an upload of the former layout, which all its requests
+/// write to.
 struct Staged<'a> {
     upload: Upload<'a>,
     store: Arc<dyn ObjectStore>,
@@ -323,11 +324,11 @@ impl<'a> Staged<'a> {
     }
 }
 
-/// A request that is dead only to others writes to the same bytes as the one that
-/// took its place.
+/// In the former layout a request that is dead only to others writes to the same
+/// bytes as the one that took its place.
 #[tokio::test]
 async fn bytes_another_request_overwrote_are_no_blob() {
-    for_each_backend(async |test_case| {
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
         let staged = Staged::new(test_case, b"").await;
         let upload = &staged.upload;
         upload.patch(Cursor::new(b"right"), 5).await.unwrap();
@@ -354,7 +355,7 @@ async fn bytes_another_request_overwrote_are_no_blob() {
 /// client learns that it has to start again.
 #[tokio::test]
 async fn an_upload_that_lost_its_bytes_ends() {
-    for_each_backend(async |test_case| {
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
         let staged = Staged::new(test_case, &vec![b'b'; LONG]).await;
         let (upload, store) = (&staged.upload, &staged.store);
         let key = upload.namespace.upload_path(&upload.id);
@@ -375,7 +376,7 @@ async fn an_upload_that_lost_its_bytes_ends() {
 /// Writing the bytes of a session anew takes long, and may not come to its end.
 #[tokio::test]
 async fn bytes_that_are_right_are_not_written_again() {
-    for_each_backend(async |test_case| {
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
         let before = vec![b'b'; LONG];
         let staged = Staged::new(test_case, &before).await;
         let store = HookedStore::new(Arc::clone(&staged.store), KeepsWhatIsStaged);
@@ -403,7 +404,7 @@ impl StoreHook for KeepsWhatIsStaged {
 /// A request that waits for a dead one must not bring it back.
 #[tokio::test]
 async fn an_upload_that_is_cancelled_meanwhile_stays_so() {
-    for_each_backend(async |test_case| {
+    for_each_backend_in(&[BlobLayout::Former], async |test_case| {
         let staged = Staged::new(test_case, b"").await;
         let dead = format!("{}/chunk/0", staged.container);
         staged.store.put(&dead, Bytes::new()).await.unwrap();
@@ -424,4 +425,14 @@ async fn an_upload_that_is_cancelled_meanwhile_stays_so() {
         assert_eq!(staged.names().await, Vec::<String>::new());
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_upload_outlives_its_server_in_the_former_layout() {
+    an_upload_outlives_its_server(BlobLayout::Former).await;
+}
+
+#[tokio::test]
+async fn an_upload_outlives_its_server_in_place() {
+    an_upload_outlives_its_server(BlobLayout::InPlace).await;
 }

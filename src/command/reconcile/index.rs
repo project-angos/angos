@@ -256,8 +256,8 @@ mod tests {
     use crate::registry::keys::DigestExt;
     use crate::registry::metadata_store::LinkKind;
     use crate::registry::test_utils::{
-        fs_test_stack, put_blob_direct, repository_with_replication, seed_links, seed_manifest,
-        single_repo_resolver,
+        EVERY_LAYOUT, fs_test_stack, fs_test_stack_in, put_blob_direct,
+        repository_with_replication, seed_links, seed_manifest, single_repo_resolver,
     };
 
     fn enqueued(actions: &Mutex<Vec<Action>>) -> Vec<(String, bool)> {
@@ -279,92 +279,96 @@ mod tests {
     /// nothing.
     #[tokio::test]
     async fn reconcile_enqueues_unlisted_layers_of_indexing_repositories_only() {
-        let stack = fs_test_stack();
-        let namespace = Namespace::try_new("apps/web").unwrap();
-        let (image, _, layer) =
-            seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
-        // Only 1.14 needs this copy of the manifest: its record holds the body.
-        stack.blob_store.delete_blob(&image).await.unwrap();
-        let checker = |force: bool, indexes: bool| {
-            let mut repository = repository_with_replication("apps", Vec::new());
-            repository.index = indexes.then(|| {
-                ImagePolicy::new(&PolicyConfig {
-                    default: Some(IndexAction::Index),
-                    rules: Vec::new(),
-                })
+        for layout in EVERY_LAYOUT {
+            let stack = fs_test_stack_in(*layout).await;
+            let namespace = Namespace::try_new("apps/web").unwrap();
+            let (image, _, layer) =
+                seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
+            // Only 1.14 needs this copy of the manifest: its record holds the body.
+            stack.blob_store.delete_blob(&image).await.unwrap();
+            let checker = |force: bool, indexes: bool| {
+                let mut repository = repository_with_replication("apps", Vec::new());
+                repository.index = indexes.then(|| {
+                    ImagePolicy::new(&PolicyConfig {
+                        default: Some(IndexAction::Index),
+                        rules: Vec::new(),
+                    })
+                });
+                IndexChecker {
+                    blob_store: stack.blob_store.clone(),
+                    metadata_store: stack.metadata_store.clone(),
+                    resolver: single_repo_resolver("apps", repository),
+                    force,
+                    enqueue: true,
+                    hasher: RandomState::new(),
+                    seen: AsyncMutex::default(),
+                }
+            };
+
+            let sink = Mutex::new(Vec::new());
+            checker(false, true).check(&namespace, &sink).await.unwrap();
+            assert_eq!(enqueued(&sink), vec![(layer.to_string(), false)]);
+
+            let sink = Mutex::new(Vec::new());
+            checker(false, false)
+                .check(&namespace, &sink)
+                .await
+                .unwrap();
+            assert!(enqueued(&sink).is_empty(), "no index policy, no job");
+
+            // Listed: only a forced run walks it again. The seeded layer holds no
+            // tar, so the listing is written by hand.
+            let store = stack.metadata_store.object_store();
+            store
+                .put(
+                    &layer.layer_listing_path(),
+                    Bytes::from_static(
+                        br#"{"compressed":false,"uncompressed_size":0,"chunks":[]}"#,
+                    ),
+                )
+                .await
+                .unwrap();
+            let sink = Mutex::new(Vec::new());
+            checker(false, true).check(&namespace, &sink).await.unwrap();
+            assert!(enqueued(&sink).is_empty(), "a listed layer is left alone");
+            let sink = Mutex::new(Vec::new());
+            checker(true, true).check(&namespace, &sink).await.unwrap();
+            assert_eq!(enqueued(&sink), vec![(layer.to_string(), true)]);
+
+            // A listing of this version needs its body, which a scrub of 1.14
+            // moves away.
+            let listing = json!({
+                "version": u32::MAX,
+                "compressed": false,
+                "uncompressed_size": 0,
+                "chunks": [],
             });
-            IndexChecker {
-                blob_store: stack.blob_store.clone(),
-                metadata_store: stack.metadata_store.clone(),
-                resolver: single_repo_resolver("apps", repository),
-                force,
-                enqueue: true,
-                hasher: RandomState::new(),
-                seen: AsyncMutex::default(),
-            }
-        };
+            let listing = Bytes::from(listing.to_string());
+            store
+                .put(&layer.layer_listing_path(), listing)
+                .await
+                .unwrap();
+            let sink = Mutex::new(Vec::new());
+            checker(false, true).check(&namespace, &sink).await.unwrap();
+            assert_eq!(enqueued(&sink), vec![(layer.to_string(), false)]);
+            stack
+                .metadata_store
+                .put_listing_body(&layer, Vec::new())
+                .await
+                .unwrap();
+            let sink = Mutex::new(Vec::new());
+            checker(false, true).check(&namespace, &sink).await.unwrap();
+            assert!(enqueued(&sink).is_empty(), "nothing is missing");
 
-        let sink = Mutex::new(Vec::new());
-        checker(false, true).check(&namespace, &sink).await.unwrap();
-        assert_eq!(enqueued(&sink), vec![(layer.to_string(), false)]);
-
-        let sink = Mutex::new(Vec::new());
-        checker(false, false)
-            .check(&namespace, &sink)
-            .await
-            .unwrap();
-        assert!(enqueued(&sink).is_empty(), "no index policy, no job");
-
-        // Listed: only a forced run walks it again. The seeded layer holds no
-        // tar, so the listing is written by hand.
-        let store = stack.metadata_store.object_store();
-        store
-            .put(
-                &layer.layer_listing_path(),
-                Bytes::from_static(br#"{"compressed":false,"uncompressed_size":0,"chunks":[]}"#),
-            )
-            .await
-            .unwrap();
-        let sink = Mutex::new(Vec::new());
-        checker(false, true).check(&namespace, &sink).await.unwrap();
-        assert!(enqueued(&sink).is_empty(), "a listed layer is left alone");
-        let sink = Mutex::new(Vec::new());
-        checker(true, true).check(&namespace, &sink).await.unwrap();
-        assert_eq!(enqueued(&sink), vec![(layer.to_string(), true)]);
-
-        // A listing of this version needs its body, which a scrub of 1.14
-        // moves away.
-        let listing = json!({
-            "version": u32::MAX,
-            "compressed": false,
-            "uncompressed_size": 0,
-            "chunks": [],
-        });
-        let listing = Bytes::from(listing.to_string());
-        store
-            .put(&layer.layer_listing_path(), listing)
-            .await
-            .unwrap();
-        let sink = Mutex::new(Vec::new());
-        checker(false, true).check(&namespace, &sink).await.unwrap();
-        assert_eq!(enqueued(&sink), vec![(layer.to_string(), false)]);
-        stack
-            .metadata_store
-            .put_listing_body(&layer, Vec::new())
-            .await
-            .unwrap();
-        let sink = Mutex::new(Vec::new());
-        checker(false, true).check(&namespace, &sink).await.unwrap();
-        assert!(enqueued(&sink).is_empty(), "nothing is missing");
-
-        let refusal = Bytes::from_static(br#"{"reason":"not a tar stream"}"#);
-        store
-            .put(&layer.layer_listing_path(), refusal)
-            .await
-            .unwrap();
-        let sink = Mutex::new(Vec::new());
-        checker(false, true).check(&namespace, &sink).await.unwrap();
-        assert!(enqueued(&sink).is_empty(), "refused until forced");
+            let refusal = Bytes::from_static(br#"{"reason":"not a tar stream"}"#);
+            store
+                .put(&layer.layer_listing_path(), refusal)
+                .await
+                .unwrap();
+            let sink = Mutex::new(Vec::new());
+            checker(false, true).check(&namespace, &sink).await.unwrap();
+            assert!(enqueued(&sink).is_empty(), "refused until forced");
+        }
     }
 
     /// A listed layer no indexing repository uses is reclaimed, one they use

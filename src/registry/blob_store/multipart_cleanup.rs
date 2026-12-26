@@ -11,7 +11,7 @@ use angos_oci::{Namespace, UploadSessionId};
 
 use crate::registry::Error;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::{NamespaceExt, REPOS_ROOT};
+use crate::registry::keys::{BlobId, DATA_ROOT, NamespaceExt, REPOS_ROOT, parse_data_key};
 
 /// Fan-out for the per-upload session-marker probes.
 const ORPHAN_PROBE_CONCURRENCY: usize = 16;
@@ -28,6 +28,19 @@ pub struct OrphanMultipartUpload {
 fn parse_upload_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix(REPOS_ROOT)?.strip_prefix('/')?;
     rest.strip_suffix("/data")?.rsplit_once("/_uploads/")
+}
+
+/// The session of the upload writing to `key`, in either blob layout. `None`
+/// for a key no session writes to: angos never opened it, so it is not ours to
+/// abort.
+fn session_path(key: &str) -> Option<String> {
+    if let Some(data) = key.strip_prefix(DATA_ROOT) {
+        return parse_data_key(data.strip_prefix('/')?).map(BlobId::session_path);
+    }
+    let (namespace, session_id) = parse_upload_key(key)?;
+    let session_id: UploadSessionId = session_id.parse().ok()?;
+    let namespace = Namespace::try_new(namespace).ok()?;
+    Some(namespace.upload_session_path(&session_id))
 }
 
 /// Orphan multipart-upload cleanup. Discovery and abort are split so a dry-run
@@ -56,12 +69,7 @@ impl BlobStore {
                 if now.signed_duration_since(upload.initiated_at) < timeout {
                     return None;
                 }
-                let (namespace, session_id) = parse_upload_key(&upload.key)?;
-                let namespace = Namespace::try_new(namespace).ok()?;
-                // A key naming no session was never opened by angos, so it is
-                // not ours to abort.
-                let session_id: UploadSessionId = session_id.parse().ok()?;
-                let session_path = namespace.upload_session_path(&session_id);
+                let session_path = session_path(&upload.key)?;
                 Some((upload, session_path))
             });
             let page_orphans = stream::iter(candidates)
@@ -128,7 +136,10 @@ mod tests {
         UploadTarget,
     };
 
+    use angos_oci::Digest;
+
     use super::*;
+    use crate::registry::keys::{Placement, UniqueId};
 
     #[test]
     fn an_upload_key_parses_to_its_namespace_and_session() {
@@ -147,6 +158,23 @@ mod tests {
         ] {
             assert_eq!(parse_upload_key(key), parsed, "key {key:?}");
         }
+    }
+
+    #[test]
+    fn the_sweep_knows_the_session_behind_the_uploads_of_both_layouts() {
+        let id = UniqueId::generate();
+        let data = Placement::Id(id.into()).path(&Digest::sha256_of_bytes(b"blob"));
+        assert_eq!(session_path(&data), Some(format!("v2/up/{id}/session")));
+        assert_eq!(session_path("v2/data/xy/other"), None);
+        assert_eq!(session_path("v2/database"), None);
+
+        let session = UploadSessionId::generate();
+        let namespace = Namespace::try_new("org/repo").unwrap();
+        assert_eq!(
+            session_path(&namespace.upload_path(&session)),
+            Some(namespace.upload_session_path(&session))
+        );
+        assert_eq!(session_path("v2/repositories/repo/_uploads/x y/data"), None);
     }
 
     /// Reports one long-abandoned multipart upload and answers every `head`
@@ -278,25 +306,29 @@ mod tests {
             ),
             (StorageError::NotFound, true),
         ] {
-            let key = Namespace::try_new("test-repo")
-                .unwrap()
-                .upload_path(&UploadSessionId::generate());
-            let store = BlobStore::new(
-                Arc::new(OneStaleUpload {
-                    key: key.clone(),
-                    head_error,
-                }),
-                None,
-            );
+            let namespace = Namespace::try_new("test-repo").unwrap();
+            let in_place = Placement::Id(UniqueId::generate().into());
+            for key in [
+                namespace.upload_path(&UploadSessionId::generate()),
+                in_place.path(&Digest::sha256_of_bytes(b"blob")),
+            ] {
+                let store = BlobStore::new(
+                    Arc::new(OneStaleUpload {
+                        key: key.clone(),
+                        head_error: head_error.clone(),
+                    }),
+                    None,
+                );
 
-            let orphans = store
-                .list_orphan_multipart_uploads(Duration::hours(1))
-                .await
-                .expect("a failed probe must not fail the sweep");
+                let orphans = store
+                    .list_orphan_multipart_uploads(Duration::hours(1))
+                    .await
+                    .expect("a failed probe must not fail the sweep");
 
-            let keys: Vec<&str> = orphans.iter().map(|orphan| orphan.key.as_str()).collect();
-            let expected: &[&str] = if orphaned { &[key.as_str()] } else { &[] };
-            assert_eq!(keys, expected);
+                let keys: Vec<&str> = orphans.iter().map(|orphan| orphan.key.as_str()).collect();
+                let expected: &[&str] = if orphaned { &[key.as_str()] } else { &[] };
+                assert_eq!(keys, expected);
+            }
         }
     }
 }

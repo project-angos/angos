@@ -66,7 +66,7 @@ fn classify(
                 )
             }))
         }
-        Queue::Index => Ok(None),
+        Queue::Index | Queue::Gc => Ok(None),
         // Such a job could still complete on drain if the blob is already
         // local, but granting a reference to a namespace removed from
         // pull-through config serves nothing.

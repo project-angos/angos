@@ -809,8 +809,8 @@ mod tests {
     use crate::jobs::store::{ClaimMode, FailOutcome};
     use crate::registry::metadata_store::{LinkKind, MetadataStore, Settings};
     use crate::registry::test_utils::{
-        FSRegistryTestCase, RegistryTestCase, for_each_backend, metadata_store_over,
-        put_blob_direct, seed_links,
+        FSRegistryTestCase, RegistryTestCase, for_each_former_backend as for_each_backend,
+        metadata_store_over, put_blob_direct, seed_links,
     };
     use crate::replication::REPLICATION_DELETE_MANIFEST_KIND;
 

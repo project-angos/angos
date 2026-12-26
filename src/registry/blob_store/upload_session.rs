@@ -32,7 +32,7 @@ use angos_storage::{Claim, Error as StorageError, Page, paginated};
 use crate::registry::Error;
 use crate::registry::blob_store::hashing::{Hasher, HashingReader, hashing_stream};
 use crate::registry::blob_store::{BlobStore, UploadSummary};
-use crate::registry::keys::{DigestExt, NamespaceExt, REPOS_ROOT};
+use crate::registry::keys::{NamespaceExt, Placement, REPOS_ROOT};
 
 /// Bytes peeked from a chunked (`None`) body to tell an empty finalize from
 /// one carrying data.
@@ -434,8 +434,8 @@ impl BlobStore {
         })
     }
 
-    /// Finish the upload and promote the assembled data to its canonical blob
-    /// path.
+    /// Finish the upload and promote the assembled data to where the blob is to
+    /// be.
     ///
     /// The session record is consumed up front, so a re-run returns
     /// [`Error::BlobUploadUnknown`] instead of re-finalizing an already
@@ -451,6 +451,7 @@ impl BlobStore {
         session_id: &UploadSessionId,
         digest: &Digest,
         hashed_size: u64,
+        placement: Placement,
     ) -> Result<(), Error> {
         // Tells whether the record exists, and whether a request may have
         // written what no session tells of.
@@ -483,7 +484,7 @@ impl BlobStore {
             return Err(Error::DigestInvalid);
         }
 
-        let blob_key = digest.blob_path();
+        let blob_key = placement.path(digest);
         self.object
             .promote_upload(&upload_key, &blob_key, hashed_size)
             .await?;

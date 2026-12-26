@@ -101,6 +101,8 @@ pub async fn build_context(
             reference_write_concurrency: global.reference_write_concurrency,
             gc_grace_secs: global.gc_grace_secs,
             pull_history: global.pull_history,
+            request_window_secs: config.request_window_secs(),
+            gc_window_secs: config.gc_window_secs(),
             // No configuration knob: the linger is bounded by the writer
             // backoff the store itself defines.
             ..Settings::default()

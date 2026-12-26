@@ -17,11 +17,14 @@ use crate::event_webhook::event::EventKind;
 use crate::jobs::store::JobHandler;
 use crate::registry::Error as RegistryError;
 use crate::registry::Repository;
+use crate::registry::blob_store::BlobStore;
+use crate::registry::collector::Collector;
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
+use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository::Config;
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::registry::test_utils::{
-    FsTestStack, fs_test_stack, put_blob_direct, single_repo_resolver,
+    FsTestStack, fs_test_stack, put_blob_direct, single_repo_resolver, test_job_store,
 };
 use crate::test_fixtures::client::test_client_config;
 
@@ -55,6 +58,11 @@ async fn upstream_serving(content: &[u8]) -> MockServer {
         .mount(&server)
         .await;
     server
+}
+
+fn collector_over(blob_store: &Arc<BlobStore>, metadata_store: &Arc<MetadataStore>) -> Collector {
+    let jobs = test_job_store(metadata_store);
+    Collector::new(blob_store.clone(), metadata_store.clone(), jobs)
 }
 
 /// A fill makes the blob visible to the namespace and emits one `blob.push`
@@ -95,8 +103,7 @@ async fn cache_fill_emits_blob_push_with_internal_actor() {
 
     let handler = CacheFillJobHandler::new(
         mirror(&upstream).await,
-        blob_store,
-        metadata_store.clone(),
+        collector_over(&blob_store, &metadata_store),
         Some(Arc::new(dispatcher)),
         u64::MAX,
     );
@@ -130,8 +137,7 @@ async fn a_fill_grants_no_stored_bytes_the_upstream_does_not_serve() {
 
     let handler = CacheFillJobHandler::new(
         mirror(&upstream).await,
-        stack.blob_store.clone(),
-        stack.metadata_store.clone(),
+        collector_over(&stack.blob_store, &stack.metadata_store),
         None,
         u64::MAX,
     );
@@ -163,8 +169,7 @@ async fn a_fill_refuses_a_blob_past_max_blob_size() {
 
     let handler = CacheFillJobHandler::new(
         mirror(&upstream).await,
-        stack.blob_store.clone(),
-        stack.metadata_store.clone(),
+        collector_over(&stack.blob_store, &stack.metadata_store),
         None,
         8,
     );

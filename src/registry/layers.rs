@@ -29,6 +29,7 @@ use angos_oci::{Digest, Namespace};
 
 use crate::jobs::Queue;
 use crate::layer::{self, IndexLayerPayload, Indexed, Listing, elf, pem};
+use crate::registry::holding::Hold;
 use crate::registry::{Error, Registry};
 
 /// The boxed reader a layer file streams through. The gzip decode path is
@@ -69,19 +70,19 @@ impl Registry {
         // Any reader can name any layer the upstream has, so without an index
         // policy a request starts neither a fetch nor a job.
         let indexes = upstream.is_none_or(|repository| repository.index.is_some());
-        if !self.can_read_local(&namespace, &digest).await? {
+        let Some(hold) = self.local_hold(&namespace, &digest).await? else {
             // A pull-through namespace reads only what it fetched; the upstream
             // decides the rest, as it does for a blob GET.
             let upstream = upstream.filter(|_| indexes).ok_or(Error::BlobUnknown)?;
             upstream.head_blob(&[], &namespace, &digest).await?;
             self.dispatch_cache_fill(&namespace, &digest).await;
             return Ok(LayerEntries::Indexing);
-        }
+        };
         let Some(listing) = self.metadata_store.read_listing(&digest).await? else {
             if !indexes {
                 return Err(Error::BlobUnknown);
             }
-            match self.blob_store.size(&digest).await {
+            match self.blob_store.size_at(&digest, hold.placement()).await {
                 Ok(_) => {}
                 // Owned but the bytes are gone: fetch them again, and a later
                 // poll indexes them.
@@ -203,7 +204,7 @@ impl Registry {
             download,
             range,
         } = request;
-        let (listing, entry) = self.file_entry(&namespace, &digest, &path).await?;
+        let (hold, listing, entry) = self.file_entry(&namespace, &digest, &path).await?;
         let range = match range {
             Some(range) => range.resolve(entry.size)?,
             None => None,
@@ -230,7 +231,9 @@ impl Registry {
                 content_type
             };
 
-        let reader = self.stream_reader(&digest, &listing, offset, size).await?;
+        let reader = self
+            .stream_reader(&digest, hold, &listing, offset, size)
+            .await?;
         Ok(LayerFile {
             path,
             content_type,
@@ -254,14 +257,14 @@ impl Registry {
             digest,
             path,
         } = request;
-        let (listing, entry) = self.file_entry(&namespace, &digest, &path).await?;
+        let (hold, listing, entry) = self.file_entry(&namespace, &digest, &path).await?;
         let read = |offset: u64, length: u64| {
             // As many bytes as the file holds past `offset`, at most `length`.
             let size = length.min(entry.size.saturating_sub(offset));
             let (digest, listing) = (&digest, &listing);
             async move {
                 let mut bytes = Vec::new();
-                self.stream_reader(digest, listing, entry.offset + offset, size)
+                self.stream_reader(digest, hold, listing, entry.offset + offset, size)
                     .await?
                     .read_to_end(&mut bytes)
                     .await?;
@@ -289,17 +292,16 @@ impl Registry {
         Ok(LayerFileDetails::default())
     }
 
-    /// The layer's listing and the entry whose bytes `path` names: a file, or
-    /// the file a hard link points at.
+    /// How the namespace holds the layer, its listing, and the entry whose
+    /// bytes `path` names: a file, or the file a hard link points at.
     async fn file_entry(
         &self,
         namespace: &Namespace,
         digest: &Digest,
         path: &str,
-    ) -> Result<(Listing, LayerEntry), Error> {
-        if !self.can_read_local(namespace, digest).await? {
-            return Err(Error::BlobUnknown);
-        }
+    ) -> Result<(Hold, Listing, LayerEntry), Error> {
+        let hold = self.local_hold(namespace, digest).await?;
+        let hold = hold.ok_or(Error::BlobUnknown)?;
         let Some(Indexed::Listing(listing)) = self.metadata_store.read_listing(digest).await?
         else {
             return Err(Error::NotFound);
@@ -319,7 +321,7 @@ impl Registry {
             }
             _ => None,
         };
-        Ok((listing, entry.ok_or(Error::NotFound)?))
+        Ok((hold, listing, entry.ok_or(Error::NotFound)?))
     }
 
     /// The last entry at `path` that `wanted` takes, read out of the one chunk
@@ -348,6 +350,7 @@ impl Registry {
     async fn stream_reader(
         &self,
         digest: &Digest,
+        hold: Hold,
         listing: &Listing,
         offset: u64,
         size: u64,
@@ -355,8 +358,12 @@ impl Registry {
         if size == 0 {
             return Ok(Box::pin(empty()));
         }
+        let read = |start| {
+            self.blob_store
+                .reader_at(digest, hold.placement(), hold.size(), Some(start))
+        };
         if !listing.compressed {
-            let (reader, _) = self.blob_store.reader(digest, Some(offset)).await?;
+            let (reader, _) = read(offset).await?;
             return Ok(Box::pin(reader.take(size)));
         }
         // Only the chunk of checkpoints holding the one nearest `offset` is read.
@@ -380,7 +387,7 @@ impl Registry {
             .acquire_owned()
             .await
             .map_err(|e| Error::Internal(e.to_string()))?;
-        let (reader, _) = self.blob_store.reader(digest, Some(start)).await?;
+        let (reader, _) = read(start).await?;
         // The inflater is blocking; its output crosses to the response
         // through a bounded channel, so a slow client holds the decode back
         // rather than filling memory, and a gone or stalled client ends it.

@@ -1,10 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::DateTime;
 use tempfile::{NamedTempFile, TempDir};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use angos_oci::Namespace;
 
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::server::command::ServiceListener;
@@ -14,6 +17,10 @@ use crate::configuration::Configuration;
 use crate::jobs::Queue;
 use crate::jobs::store::{ClaimMode, JobEnvelope, JobStore};
 use crate::metrics_provider::initialize_metrics;
+use crate::registry::blob_store::in_place_upload::InPlaceSession;
+use crate::registry::collector::GcJob;
+use crate::registry::keys::{BlobId, Placement, UniqueId};
+use crate::registry::test_utils::{put_blob_direct, switch_to_in_place_blobs};
 use crate::test_fixtures::configuration::parse_config;
 use crate::test_fixtures::events::create_test_event;
 
@@ -264,4 +271,77 @@ async fn a_reload_refused_by_its_certificate_starts_no_loops() {
     "#,
     );
     assert_refused_without_new_loops(&command, &missing_cert).await;
+}
+
+/// Wait until `done` holds, for as long as a loop may take to get there.
+async fn wait_for(what: &str, done: impl AsyncFn() -> bool) {
+    let waited = timeout(Duration::from_secs(20), async {
+        while !done().await {
+            sleep(Duration::from_millis(20)).await;
+        }
+    });
+    waited.await.unwrap_or_else(|_| panic!("not {what}"));
+}
+
+/// `angos worker` leaves the gc queue to the servers, so they drain it even
+/// where it drains the others.
+#[tokio::test]
+async fn every_server_keeps_a_switched_store_clean() {
+    for extra in ["", "[global.job_queue]"] {
+        let (config, _blobs, _meta) = tempdir_config(extra);
+        let StoreContext {
+            blob_store,
+            metadata_store,
+            ..
+        } = bootstrap::maintenance_context(&config).await.unwrap();
+        switch_to_in_place_blobs(&metadata_store).await;
+        let blobs = blob_store.object_store();
+
+        let orphan = put_blob_direct(&blob_store, b"orphan").await;
+        let bytes = GcJob::Bytes {
+            digest: orphan.clone(),
+            placement: Placement::Digest,
+        };
+        let envelope = JobEnvelope::try_new(Queue::Gc, "gc.bytes", "gc.orphan", &bytes).unwrap();
+        let queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
+        queue.enqueue(envelope).await.unwrap();
+
+        let abandoned = BlobId::from(UniqueId::at(DateTime::UNIX_EPOCH));
+        let namespace = Namespace::try_new("app").unwrap();
+        let mut session = InPlaceSession::try_new(&namespace, None).unwrap();
+        session.last_activity = DateTime::UNIX_EPOCH;
+        blob_store
+            .put_in_place_session(abandoned, &session)
+            .await
+            .unwrap();
+
+        let command = Command::try_new(&config).await.unwrap();
+        wait_for("drained", async || blob_store.size(&orphan).await.is_err()).await;
+        wait_for("swept", async || {
+            !blobs.exists(&abandoned.session_path()).await.unwrap()
+        })
+        .await;
+
+        // Its loops end with it.
+        command.shutdown_with_timeout(Duration::from_secs(10)).await;
+        let envelope = JobEnvelope::try_new(Queue::Gc, "gc.bytes", "gc.late", &bytes).unwrap();
+        queue.enqueue(envelope).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(queue.count_pending(Queue::Gc, 0).await.unwrap(), 1);
+    }
+}
+
+/// The layout of 1.14 knows nothing of what a switched store needs done.
+#[tokio::test]
+async fn a_store_that_did_not_switch_has_no_gc_queue_drained() {
+    let (config, _blobs, _meta) = tempdir_config("");
+    let StoreContext { metadata_store, .. } =
+        bootstrap::maintenance_context(&config).await.unwrap();
+    let _command = Command::try_new(&config).await.unwrap();
+
+    let queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
+    let job = JobEnvelope::try_new(Queue::Gc, "test.foreign", "lock", &()).unwrap();
+    queue.enqueue(job).await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(queue.count_pending(Queue::Gc, 0).await.unwrap(), 1);
 }

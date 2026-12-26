@@ -26,6 +26,7 @@ use angos_oci_client::{RegistryClient, UploadSession};
 
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::holding::{Access, local_blob, readable};
 use crate::registry::manifest::read_manifest_body;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::replication::{Error, ReplicationDownstream};
@@ -282,12 +283,26 @@ async fn push_child_once(
         // they parse, so a child may name a layer of any size.
         let (metadata_store, blob_store) = (ctx.metadata_store, ctx.blob_store);
         let body = read_manifest_body(metadata_store, blob_store, ctx.namespace, child).await;
-        let child_body = body.map_err(|e| match e {
-            RegistryError::ManifestBodyTooLarge { limit } => Error::InvalidManifest(format!(
-                "index child '{child}' is over the {limit}-byte manifest limit"
-            )),
-            e => Error::Internal(format!("failed to read local manifest blob '{child}': {e}")),
-        })?;
+        let child_body = match body {
+            Ok(body) => body,
+            Err(RegistryError::ManifestBodyTooLarge { limit }) => {
+                return Err(Error::InvalidManifest(format!(
+                    "index child '{child}' is over the {limit}-byte manifest limit"
+                )));
+            }
+            Err(e) => {
+                // One of a `BuildKit` cache, which no retry makes a manifest.
+                let held = readable(metadata_store, ctx.namespace, child, Access::Granted).await;
+                if let (RegistryError::BlobUnknown, Ok(Some(_))) = (&e, held) {
+                    return Err(Error::InvalidManifest(format!(
+                        "index child '{child}' is a blob"
+                    )));
+                }
+                return Err(Error::Internal(format!(
+                    "failed to read local manifest blob '{child}': {e}"
+                )));
+            }
+        };
         Box::pin(push_reached(ctx, pushed, child, None, child_body)).await?;
         Ok::<_, Error>(())
     })
@@ -403,11 +418,11 @@ async fn upload_into_session(
     session: &UploadSession,
 ) -> Result<(), Error> {
     let client = &ctx.downstream.registry_client;
+    let opened = local_blob(ctx.blob_store, ctx.metadata_store, ctx.namespace, digest);
     let upload = async {
-        let (reader, content_length) =
-            ctx.blob_store.reader(digest, None).await.map_err(|e| {
-                Error::Internal(format!("failed to open local blob '{digest}': {e}"))
-            })?;
+        let (reader, content_length) = opened
+            .await
+            .map_err(|e| Error::Internal(format!("failed to open local blob '{digest}': {e}")))?;
         client
             .put_upload(
                 &session.url,

@@ -431,3 +431,62 @@ fn required_client_auth_without_a_ca_bundle_is_rejected() {
         "the error must name the missing key: {message}"
     );
 }
+
+#[test]
+fn the_collector_waits_out_the_longest_request() {
+    const FS: &str = "[blob_store.fs]\nroot_dir = \"/var/lib/registry\"";
+    let windows = |server: &str, stores: &str| {
+        let config = format!(
+            r#"
+            [server]
+            bind_address = "0.0.0.0"
+            {server}
+
+            {stores}
+            "#
+        );
+        let config = parse_config(&config).unwrap();
+        (
+            config.request_window_secs().get(),
+            config.gc_window_secs().get(),
+        )
+    };
+    let short = "query_timeout = 10\nquery_timeout_grace_period = 5";
+    let tls = "[server.tls]\nserver_certificate_bundle = \"server.pem\"\n\
+               server_private_key = \"server.key\"";
+    let s3 = |store: &str, timeouts: &str| {
+        format!(
+            r#"
+            [{store}.s3]
+            access_key_id = "key"
+            secret_key = "secret"
+            endpoint = "http://localhost:9000"
+            region = "region"
+            bucket = "bucket"
+            {timeouts}
+            "#
+        )
+    };
+    let blobs = |timeouts: &str| s3("blob_store", timeouts);
+
+    let day = 86_400;
+    assert_eq!(windows("", FS), (3660, day), "3600 s, and 60 s of grace");
+    assert_eq!(windows(tls, FS), (3660, day));
+    assert_eq!(windows(short, FS), (15, day));
+    let presigned = "operation_timeout_secs = 5\npresign_ttl_secs = 600";
+    assert_eq!(windows(short, &blobs(presigned)), (600, day));
+    let quick = "operation_timeout_secs = 5\npresign_ttl_secs = 5";
+    assert_eq!(windows(short, &blobs(quick)), (15, day));
+    // One call that S3 answers late may still delete what it names.
+    let slow = "operation_timeout_secs = 700\npresign_ttl_secs = 5";
+    assert_eq!(windows(short, &blobs(slow)), (700, day));
+    let apart = "[metadata_store.fs]\nroot_dir = \"/var/lib/metadata\"";
+    let slow_blobs = format!("{}\n{apart}", blobs(slow));
+    assert_eq!(windows(short, &slow_blobs), (700, day));
+    let default = blobs("presign_ttl_secs = 5");
+    assert_eq!(windows(short, &default), (900, day));
+    let metadata = format!("{FS}\n{}", s3("metadata_store", slow));
+    assert_eq!(windows(short, &metadata), (700, day));
+    let long = "query_timeout = 90000";
+    assert_eq!(windows(long, FS), (90_060, 90_060));
+}

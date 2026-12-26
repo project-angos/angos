@@ -32,6 +32,7 @@ use crate::layer::IndexLimits;
 use crate::layer::handler::IndexLayerJobHandler;
 use crate::registry::Registry;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::collector::Collector;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::replication::ReplicationJobHandler;
@@ -82,11 +83,13 @@ fn queue_concurrency(config: &Configuration, queue: Queue) -> NonZeroUsize {
         Queue::Cache => config.global.max_concurrent_cache_jobs,
         Queue::Scan => config.global.max_concurrent_scan_jobs,
         Queue::Index => config.global.max_concurrent_index_jobs,
+        Queue::Gc => NonZeroUsize::MIN,
     }
 }
 
 /// Parses and de-duplicates `--queue` values preserving command-line order,
-/// defaulting to every queue the configuration can drain.
+/// defaulting to every queue the configuration can drain but the gc one, which
+/// the servers drain themselves.
 fn resolve_queues(requested: &[String], scan_configured: bool) -> Result<Vec<Queue>, Error> {
     if requested.is_empty() {
         let mut queues = vec![Queue::Cache, Queue::Replication, Queue::Index];
@@ -320,8 +323,11 @@ impl WorkerContext {
             )),
             Queue::Cache => Arc::new(CacheFillJobHandler::new(
                 self.repositories.clone(),
-                self.blob_store.clone(),
-                self.metadata_store.clone(),
+                Collector::new(
+                    self.blob_store.clone(),
+                    self.metadata_store.clone(),
+                    consumer.clone(),
+                ),
                 self.registry.event_dispatcher(),
                 self.max_blob_size,
             )),
@@ -342,6 +348,11 @@ impl WorkerContext {
                 self.blob_store.clone(),
                 self.metadata_store.clone(),
                 self.index_limits,
+            )),
+            Queue::Gc => Arc::new(Collector::new(
+                self.blob_store.clone(),
+                self.metadata_store.clone(),
+                consumer.clone(),
             )),
         };
 

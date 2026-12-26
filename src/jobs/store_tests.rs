@@ -307,6 +307,21 @@ async fn future_storage_key_yields_next_ready_without_claiming() {
 }
 
 #[tokio::test]
+async fn a_job_enqueued_for_later_is_not_claimed_before() {
+    let h = harness();
+    let at = Utc::now() + ChronoDuration::hours(1);
+    let envelope = dummy_envelope("cache.ns:sha256:later");
+    h.store.enqueue_at(envelope, at).await.expect("enqueue");
+
+    let outcome = h.store.claim_one(Queue::Cache).await.expect("claim");
+    assert!(outcome.claimed.is_none());
+    assert_eq!(
+        outcome.next_ready.map(|ready| ready.timestamp_millis()),
+        Some(at.timestamp_millis())
+    );
+}
+
+#[tokio::test]
 async fn orphan_index_is_self_healed_on_next_lookup() {
     let h = harness();
     let lock_key = lock_key("cache.ns:sha256:orphan");
@@ -1463,6 +1478,69 @@ async fn a_claim_released_while_another_job_waits_for_it_costs_that_job_nothing(
         other.complete(second).await.expect("complete");
         assert_eq!(other.count_failed(Queue::Cache).await.expect("failed"), 0);
     }
+}
+
+/// Records every call.
+#[derive(Clone, Default)]
+struct RecordCalls(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl StoreHook for RecordCalls {
+    async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+        let mut calls = self.0.lock().unwrap();
+        calls.push(format!("{op:?}"));
+        Ok(())
+    }
+}
+
+/// No other job shares its lock key, so an index entry would only cost.
+#[tokio::test]
+async fn a_standalone_job_is_queued_with_one_write_and_never_indexed() {
+    let (inner, _dir) = fs_store();
+    let calls = RecordCalls::default();
+    let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(inner, calls.clone()));
+    metrics_provider::initialize_metrics();
+    let retry = JobQueueConfig {
+        max_attempts: 2,
+        retry_backoff_min_ms: 0,
+        retry_backoff_max_ms: 0,
+        ..JobQueueConfig::default()
+    };
+    let store = metadata_store_over(hooked);
+    let store = JobStore::with_retry_policy(&store, "test-worker", ClaimMode::Atomic, &retry);
+    let job = || JobEnvelope::try_new_standalone(Queue::Gc, "test.noop", &()).expect("envelope");
+    let claim = async || {
+        let claimed = store.claim_one(Queue::Gc).await.expect("claim").claimed;
+        claimed.expect("a job is claimed")
+    };
+
+    store.enqueue(job()).await.expect("enqueue");
+    {
+        let calls = calls.0.lock().unwrap();
+        let [queued] = &calls[..] else {
+            panic!("more than one call: {calls:?}");
+        };
+        assert!(
+            queued.contains("Put") && queued.contains("_jobs/pending/gc/"),
+            "{queued}"
+        );
+    }
+    // Every way for a job to end: retried and then dead-lettered, completed, and
+    // deleted by an operator.
+    store.fail(claim().await, "once").await.expect("fail");
+    store.fail(claim().await, "twice").await.expect("fail");
+    assert_eq!(store.count_failed(Queue::Gc).await.expect("failed"), 1);
+    store.enqueue(job()).await.expect("enqueue");
+    store.complete(claim().await).await.expect("complete");
+    store.enqueue(job()).await.expect("enqueue");
+    let [key] = &store.list_pending(Queue::Gc, 2).await.expect("list")[..] else {
+        panic!("one job is pending");
+    };
+    let deleted = store.delete_job(Queue::Gc, JobState::Pending, key).await;
+    deleted.expect("delete");
+    let calls = calls.0.lock().unwrap();
+    let indexed = calls.iter().find(|call| call.contains("_jobs/index/"));
+    assert_eq!(indexed, None);
 }
 
 /// A release by an instance that no longer owns the claim key must leave the

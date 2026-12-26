@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 use angos_cache::Config as CacheConfig;
 use serde::Deserialize;
@@ -38,9 +39,11 @@ mod tests;
 
 use crate::auth::authenticator::AuthConfig;
 use crate::auth::{oidc, webhook};
+use crate::configuration::listeners::TlsListenerConfig;
 use crate::event_webhook::config::EventWebhookConfig;
 use crate::policy::{CelRule, rules_use_pull_time};
 use crate::registry::blob_store::BlobStoreConfig;
+use crate::registry::metadata_store::DEFAULT_GC_WINDOW_SECS;
 use crate::registry::repository;
 
 /// Cross-section validation runs in [`Configuration::from_table`], the one
@@ -80,6 +83,39 @@ impl Configuration {
             RegistryStorageConfig::FS(fs) => BlobStoreConfig::FS(fs.clone()),
             RegistryStorageConfig::S3(s3) => BlobStoreConfig::S3(s3.clone()),
         }
+    }
+
+    /// The longest that anything may still take effect after it began: a
+    /// request, a download through a presigned URL, or a call to S3, whose
+    /// client may send it again until its timeout.
+    pub fn request_window_secs(&self) -> NonZeroU64 {
+        let (ServerConfig::Insecure(listener)
+        | ServerConfig::Tls(TlsListenerConfig { base: listener, .. })) = &self.server;
+        let served = listener
+            .query_timeout
+            .saturating_add(listener.query_timeout_grace_period.get());
+        let presigned = match &self.blob_store {
+            BlobStoreConfig::S3(s3) => s3.transport.presign_ttl_secs,
+            BlobStoreConfig::FS(_) => 0,
+        };
+        let operation = |store: &BlobStoreConfig| match store {
+            BlobStoreConfig::S3(s3) => s3.transport.operation_timeout_secs,
+            BlobStoreConfig::FS(_) => 0,
+        };
+        [
+            presigned,
+            operation(&self.blob_store),
+            operation(&self.resolve_registry_storage()),
+        ]
+        .into_iter()
+        .filter_map(NonZeroU64::new)
+        .fold(served, NonZeroU64::max)
+    }
+
+    /// How long the collector keeps an unused blob: a day, or how long a request
+    /// may run when that is longer.
+    pub fn gc_window_secs(&self) -> NonZeroU64 {
+        self.request_window_secs().max(DEFAULT_GC_WINDOW_SECS)
     }
 
     /// Deserialize an already parsed TOML tree. `raw` is the document the tree

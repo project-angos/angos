@@ -9,7 +9,7 @@
 //! [`MetadataStore::can_read`] serve the callers that read absence as
 //! "nothing references it".
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::ready;
 use std::ops::ControlFlow;
 use std::time::Instant;
@@ -24,7 +24,7 @@ use angos_oci::{Digest, Namespace, namespace_belongs_to};
 use angos_storage::Error as StorageError;
 
 use crate::registry::Error;
-use crate::registry::keys::{DigestExt, NamespaceExt};
+use crate::registry::keys::{DigestExt, OwnEntry, parse_holder_key};
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 
 /// The reference keys a bounded namespace lookup lists per page: a namespace
@@ -37,7 +37,7 @@ pub type BlobIndex = HashMap<Namespace, HashSet<LinkKind>>;
 
 impl MetadataStore {
     /// `namespace`'s `!r/` reference entries for `digest`.
-    async fn listed_ref_entries(
+    pub async fn listed_ref_entries(
         &self,
         namespace: &Namespace,
         digest: &Digest,
@@ -195,54 +195,80 @@ impl MetadataStore {
             .await
     }
 
-    /// The first `limit` local namespaces referencing `digest`, in name order;
-    /// empty when none do.
+    /// The first `limit` local namespaces referencing `digest`, or holding it by
+    /// a grant, in name order; empty when none do.
     pub async fn referencing_namespaces(
         &self,
         digest: &Digest,
         limit: usize,
     ) -> Result<Vec<Namespace>, Error> {
-        let mut namespaces: Vec<Namespace> = Vec::new();
+        let mut namespaces = BTreeSet::new();
         self.visit_referencing_namespaces(digest, None, |namespace| {
-            if namespaces.last() != Some(&namespace) {
-                namespaces.push(namespace);
+            namespaces.insert(namespace.clone());
+            if namespaces.len() > limit {
+                namespaces.pop_last();
             }
-            if namespaces.len() == limit {
+            // The rest of this walk sorts after every name kept so far.
+            if namespaces.len() == limit && namespaces.last() <= Some(&namespace) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
             }
         })
         .await?;
-        Ok(namespaces)
+        Ok(namespaces.into_iter().collect())
     }
 
     /// Passes the namespace of each reference key on `digest` to `visit`, in
-    /// name order from `after`, until it breaks. Keys list in namespace order,
-    /// since the `!` ending a namespace sorts below every character one holds,
-    /// so each page resumes past the last namespace it reached: one
-    /// referencing the blob through thousands of manifests costs a page, not a
-    /// read through.
+    /// name order from `after`, until it breaks. On a store that has switched,
+    /// the holders by a grant follow in a second walk, in name order again,
+    /// which a break in the first one does not prevent.
     async fn visit_referencing_namespaces(
         &self,
         digest: &Digest,
-        mut after: Option<String>,
+        after: Option<String>,
         mut visit: impl FnMut(Namespace) -> ControlFlow<()>,
     ) -> Result<(), Error> {
-        let dir = digest.blob_ref_dir();
+        let referencing = |key: &str| Namespace::try_new(&digest.parse_blob_ref(key)?.0).ok();
+        self.visit_namespaces_below(
+            &digest.blob_ref_dir(),
+            referencing,
+            after.clone(),
+            &mut visit,
+        )
+        .await?;
+        if self.switched().await {
+            let granted = |key: &str| match parse_holder_key(key)? {
+                (namespace, OwnEntry::Grant { .. }) => Some(namespace),
+                _ => None,
+            };
+            self.visit_namespaces_below(&digest.own_dir(), granted, after, &mut visit)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Passes the namespaces `parse` reads in the keys of `dir` to `visit`.
+    /// They list in namespace order, since the `!` ending a namespace sorts
+    /// below every character one holds, so each page resumes past the last
+    /// namespace it reached: one referencing the blob through thousands of
+    /// manifests costs a page, not a read through.
+    async fn visit_namespaces_below(
+        &self,
+        dir: &str,
+        parse: impl Fn(&str) -> Option<Namespace>,
+        mut after: Option<String>,
+        visit: &mut impl FnMut(Namespace) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
         loop {
             let page = self
                 .object_store()
-                .list_after(&dir, REF_PAGE, None, after.take())
+                .list_after(dir, REF_PAGE, None, after.take())
                 .await?;
             for key in &page.items {
-                let Some((raw, _)) = digest.parse_blob_ref(key) else {
-                    continue;
-                };
-                let Ok(namespace) = Namespace::try_new(&raw) else {
-                    continue;
-                };
-                if visit(namespace).is_break() {
+                if let Some(namespace) = parse(key)
+                    && visit(namespace).is_break()
+                {
                     return Ok(());
                 }
             }
@@ -259,7 +285,7 @@ impl MetadataStore {
     }
 
     /// The first namespace `accepts` keeps, in name order, among `repository`
-    /// and those under it referencing `digest`.
+    /// and those under it referencing `digest`, or holding it by a grant.
     pub async fn referencing_namespace_in(
         &self,
         digest: &Digest,
@@ -270,7 +296,7 @@ impl MetadataStore {
         let end = format!("{repository}0");
         let mut found = None;
         self.visit_referencing_namespaces(digest, Some(repository.to_string()), |namespace| {
-            if namespace.as_ref() >= end.as_str() {
+            if found.is_some() || namespace.as_ref() >= end.as_str() {
                 return ControlFlow::Break(());
             }
             if namespace_belongs_to(&namespace, repository) && accepts(&namespace) {
@@ -349,8 +375,7 @@ impl MetadataStore {
             // Asked of every manifest that ever named the blob, whose record
             // holds its body.
             LinkKind::ReferencedBy(referrer) => {
-                let record = namespace.revision_record_path(referrer);
-                return Ok(self.object_store().exists(&record).await?);
+                return self.revision_exists(namespace, referrer).await;
             }
             LinkKind::Tag(_) | LinkKind::Digest(_) | LinkKind::Referrer { .. } => {}
         }
@@ -473,10 +498,11 @@ mod tests {
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
     use crate::registry::Error;
+    use crate::registry::keys::{OwnEntry, Placement, ReclaimEntry, UniqueId};
     use crate::registry::metadata_store::{DEFAULT_REFERENCE_WRITE_CONCURRENCY, LinkKind};
     use crate::registry::test_utils::{
-        counting_metadata_store, create_link, drop_links, for_each_backend, fs_test_stack,
-        metadata_store_over, put_blob_direct,
+        BlobLayout, counting_metadata_store, create_link, drop_links, for_each_backend,
+        for_each_backend_in, fs_test_stack, metadata_store_over, put_blob_direct,
     };
 
     /// Records the most PUTs ever in flight at once.
@@ -561,12 +587,15 @@ mod tests {
                 namespaces.iter().map(ToString::to_string).collect()
             };
 
+            // Learning the layout lists too, once per process. A switched store
+            // has the grants to list as well.
+            let grants = usize::from(m.switched().await);
             lists.store(0, Ordering::SeqCst);
             let all = m.referencing_namespaces(&digest, 10).await.unwrap();
             assert_eq!(listed(all), names);
             assert_eq!(
                 lists.load(Ordering::SeqCst),
-                2,
+                2 + grants,
                 "the heavy namespace costs one page"
             );
             let first = m.referencing_namespaces(&digest, 2).await.unwrap();
@@ -584,6 +613,54 @@ mod tests {
                     .await
                     .unwrap(),
                 None
+            );
+        })
+        .await;
+    }
+
+    /// The holders by a grant are found among those by a reference, in name
+    /// order. A mount still being checked holds nothing.
+    #[tokio::test]
+    async fn referencing_namespaces_count_those_holding_a_grant() {
+        for_each_backend_in(&[BlobLayout::InPlace], async |test_case| {
+            let m = test_case.metadata_store();
+            let digest = &Digest::sha256_of_bytes(b"a layer of either layout");
+            let repo = |name: &str| Namespace::try_new(name).unwrap();
+            let (placement, size) = (Placement::Id(UniqueId::generate().into()), 4);
+            for name in ["app/b", "app/d"] {
+                m.grant(&repo(name), digest).await.unwrap();
+            }
+            for name in ["app/a", "app/b", "app/c"] {
+                m.put_grant(&repo(name), digest, placement, size)
+                    .await
+                    .unwrap();
+            }
+            let id = UniqueId::generate();
+            let pending = OwnEntry::Pending {
+                id,
+                placement,
+                size,
+            };
+            m.put_own(&repo("app/0"), digest, &pending).await.unwrap();
+            let nonce = UniqueId::generate();
+            m.put_reclaim(digest, &ReclaimEntry { nonce, placement })
+                .await
+                .unwrap();
+
+            let holders = ["app/a", "app/b", "app/c", "app/d"].map(repo);
+            for limit in 1..6 {
+                assert_eq!(
+                    m.referencing_namespaces(digest, limit).await.unwrap(),
+                    holders[..limit.min(4)],
+                    "the first {limit}"
+                );
+            }
+            let app = &repo("app");
+            assert_eq!(
+                m.referencing_namespace_in(digest, app, |namespace| *namespace == holders[0])
+                    .await
+                    .unwrap(),
+                Some(holders[0].clone())
             );
         })
         .await;

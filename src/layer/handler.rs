@@ -21,6 +21,7 @@ use crate::layer::{
 };
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::holding::{Hold, any_grant};
 use crate::registry::layers::encode;
 use crate::registry::metadata_store::MetadataStore;
 
@@ -59,7 +60,15 @@ impl IndexLayerJobHandler {
                 return Ok(());
             }
         }
-        let (reader, _) = match self.blob_store.reader(digest, None).await {
+        // The listing is one for every namespace that holds the layer.
+        let granted = any_grant(&self.metadata_store, None, digest).await?;
+        let hold = granted.map_or(Hold::References, |(_, grant)| Hold::Grant(grant.key));
+        let (placement, size) = (hold.placement(), hold.size());
+        let opened = self
+            .blob_store
+            .reader_at(digest, placement, size, None)
+            .await;
+        let (reader, _) = match opened {
             Ok(reader) => reader,
             Err(RegistryError::BlobUnknown) => {
                 debug!("Index of {digest} skipped: the layer is gone");

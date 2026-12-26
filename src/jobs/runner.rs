@@ -63,6 +63,7 @@ pub async fn claim_loop(
 /// token, then complete, fail, or abort on claim loss.
 pub async fn execute_one(consumer: &JobStore, handler: &dyn JobHandler, claimed: ClaimedJob) {
     let lock_key = claimed.envelope.lock_key.to_string();
+    let is_gc = claimed.envelope.queue == Queue::Gc;
     let lock_lost = claimed.lock_lost();
 
     let handler_result = select! {
@@ -73,6 +74,8 @@ pub async fn execute_one(consumer: &JobStore, handler: &dyn JobHandler, claimed:
     match handler_result {
         None => warn!(lock_key, "Lock lost during execution; aborting"),
         Some(Ok(())) => match consumer.complete(claimed).await {
+            // The collector tells of its many jobs itself, in a line each.
+            Ok(CompleteOutcome::Completed) if is_gc => {}
             Ok(CompleteOutcome::Completed) => info!(lock_key, "Job completed successfully"),
             Ok(CompleteOutcome::FailedOver(FailOutcome::Retried { next_at })) => {
                 warn!(lock_key, %next_at, "Commit failed; job scheduled for retry");
@@ -132,6 +135,7 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use chrono::{TimeDelta, Utc};
     use tempfile::TempDir;
     use tokio::spawn;
     use tokio::sync::Barrier;
@@ -260,6 +264,49 @@ mod tests {
             .await
             .expect("a local enqueue must wake the loop, not wait for its next poll");
         assert_eq!(ran.as_deref(), Some("cache.ns:sha256:woken"));
+        stop(&shutdown, tasks).await;
+    }
+
+    /// It would list the queue and find nothing to do, for each of the many
+    /// steps the collector queues for later.
+    #[tokio::test(start_paused = true)]
+    async fn an_enqueue_for_later_wakes_no_loop() {
+        metrics_provider::initialize_metrics();
+        let dir = TempDir::new().expect("temp dir");
+        let log = PollLog::default();
+        let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
+            Arc::new(StorageFsBackend::new(
+                dir.path(),
+                /* sync_to_disk= */ false,
+            )),
+            log.clone(),
+        ));
+        let store = Arc::new(JobStore::new(
+            &metadata_store_over(object),
+            "test-worker",
+            ClaimMode::Atomic,
+        ));
+        let (ran, _reports) = unbounded_channel();
+        let handler = Arc::new(ReportingHandler { ran, barrier: None });
+        let (shutdown, tasks) = spawn_loops(&store, &handler, 1);
+
+        // Until right after a poll, so that the next one is seconds away.
+        sleep(SETTLE).await;
+        let polls = || log.0.lock().expect("poll log").len();
+        let before = polls();
+        while polls() == before {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let before = polls();
+        let envelope =
+            JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:later", &());
+        let later = Utc::now() + TimeDelta::hours(1);
+        store
+            .enqueue_at(envelope.expect("envelope"), later)
+            .await
+            .expect("enqueue");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(polls(), before);
         stop(&shutdown, tasks).await;
     }
 

@@ -1,9 +1,8 @@
-//! Immutable revision and referrer records.
+//! Revision and referrer records.
 //!
-//! A stored manifest is one never-mutated record at
-//! [`NamespaceExt::revision_record_path`] whose existence makes the digest
-//! resolvable; a referrer is one record per (subject, referrer) whose body is
-//! the referring manifest's descriptor.
+//! A stored manifest is one record at [`NamespaceExt::revision_record_path`]
+//! whose existence makes the digest resolvable; a referrer is one record per
+//! (subject, referrer) whose body is the referring manifest's descriptor.
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -13,12 +12,12 @@ use angos_oci::{Descriptor, Digest, MediaType, Namespace};
 use angos_storage::Error as StorageError;
 
 use crate::registry::Error;
-use crate::registry::keys::NamespaceExt;
+use crate::registry::keys::{NamespaceExt, UniqueId};
 use crate::registry::metadata_store::{LinkMetadata, MetadataStore, stored_media_type};
 
-/// The stored body of a revision record: written once and never mutated, so
-/// a re-push of a stored digest keeps the record it already has.
-#[derive(Debug, Serialize, Deserialize)]
+/// The stored body of a revision record. A re-push of a stored digest changes
+/// nothing of it but, in the in-place layout, its nonce.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RevisionRecord {
     #[serde(
         default,
@@ -32,6 +31,10 @@ pub struct RevisionRecord {
     /// wrote, whose manifest is read from the blob store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// Drawn by the push that wrote the record, and named by the use keys it
+    /// wrote. `None` under the former layout, whose references say as much.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<UniqueId>,
 }
 
 impl MetadataStore {
@@ -50,6 +53,7 @@ impl MetadataStore {
             media_type,
             created_at: Some(authored_at.unwrap_or_else(Utc::now)),
             body,
+            nonce: None,
         })?;
         let created = self
             .object_store()
@@ -59,6 +63,21 @@ impl MetadataStore {
             self.index_namespace(namespace).await;
         }
         Ok(created)
+    }
+
+    /// Write the revision record over the one a former push may have left: a
+    /// record names the uses of one push alone.
+    pub async fn overwrite_revision(
+        &self,
+        namespace: &Namespace,
+        digest: &Digest,
+        record: &RevisionRecord,
+    ) -> Result<(), Error> {
+        let body = Bytes::from(serde_json::to_vec(record)?);
+        self.object_store()
+            .put(&namespace.revision_record_path(digest), body)
+            .await?;
+        Ok(())
     }
 
     /// Write the referrer record with one create-if-absent. The body is the
@@ -139,6 +158,9 @@ impl MetadataStore {
         };
         let record: RevisionRecord = serde_json::from_slice(&body)
             .map_err(|e| Error::Corrupt(format!("revision record {key}: {e}")))?;
+        if record.nonce.is_some() {
+            self.met_in_place_layout();
+        }
         Ok(Some(record))
     }
 

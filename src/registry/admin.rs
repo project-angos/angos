@@ -32,7 +32,10 @@ use crate::configuration::RegexPattern;
 use crate::configuration::global::NamespaceCounts;
 use crate::jobs::store::{Error as JobStoreError, parse_not_before};
 use crate::jobs::{JobState, Queue};
+use crate::registry::blob_store::UploadSummary;
+use crate::registry::blob_store::in_place_upload::InPlaceSession;
 use crate::registry::content_discovery::DEFAULT_PAGE_SIZE;
+use crate::registry::keys::BlobId;
 use crate::registry::manifest::read_manifest_body;
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry};
@@ -389,7 +392,8 @@ impl Registry {
     ) -> Result<RepositoriesBody, Error> {
         // One walk bucketed in memory: listing per repository would re-scan the
         // whole store once per configured repository.
-        let all_namespaces = self.collect_namespaces(None).await?;
+        let uploads = self.in_place_uploads().await?;
+        let all_namespaces = self.collect_namespaces(None, &uploads).await?;
 
         // Visible content is the whole criterion: testing the repository's own
         // name would read a namespace policy against a name that is none.
@@ -445,7 +449,10 @@ impl Registry {
         if self.resolver.owner(repository) != Some(repository) {
             return Err(Error::NameUnknown);
         }
-        let namespace_names = self.collect_namespaces(Some(scope.as_ref())).await?;
+        let uploads = self.in_place_uploads().await?;
+        let namespace_names = self
+            .collect_namespaces(Some(scope.as_ref()), &uploads)
+            .await?;
 
         // Filtering before the counts keeps a namespace the caller may not see
         // from costing three reads.
@@ -470,6 +477,7 @@ impl Registry {
         // Counting the page alone is what paging saves: the counts are three
         // enumerations per namespace, the names one walk for the whole scope.
         let counts = self.config.namespace_counts;
+        let uploads = &uploads;
         let namespaces: Vec<NamespaceInfo> = stream::iter(visible.drain(range))
             .map(|name| async move {
                 if counts == NamespaceCounts::Omitted {
@@ -482,6 +490,9 @@ impl Registry {
                 }
                 // The three counts read disjoint prefixes, so they go out together
                 // rather than paying one round trip after another per namespace.
+                let in_place = uploads
+                    .iter()
+                    .filter(|(_, upload)| upload.namespace == name);
                 let (tag_count, manifest_count, upload_count) = try_join!(
                     self.metadata_store
                         .stream_live_tags(&name, None)
@@ -491,7 +502,7 @@ impl Registry {
                         .try_fold(0usize, |count, _| async move { Ok(count + 1) }),
                     self.blob_store
                         .stream_uploads(&name)
-                        .try_fold(0usize, |count, _| async move { Ok(count + 1) }),
+                        .try_fold(in_place.count(), |count, _| async move { Ok(count + 1) }),
                 )?;
                 Ok::<_, Error>(NamespaceInfo {
                     name: name.to_string(),
@@ -605,24 +616,35 @@ impl Registry {
         namespace: &Namespace,
         page: PageRequest,
     ) -> Result<UploadsBody, Error> {
-        let mut session_ids: Vec<UploadSessionId> = self
+        let mut sessions: Vec<(UploadSessionId, Option<UploadSummary>)> = self
             .blob_store
             .stream_uploads(namespace)
+            .map_ok(|session_id| (session_id, None))
             .try_collect()
             .await?;
-        session_ids.sort();
-        let total = session_ids.len();
+        for (id, session) in self.in_place_uploads().await? {
+            if session.namespace == *namespace {
+                let summary = UploadSummary {
+                    size: session.progress.size,
+                    started_at: session.last_activity,
+                };
+                sessions.push((id.into(), Some(summary)));
+            }
+        }
+        sessions.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let total = sessions.len();
         let (range, next) = page_range(total, page);
 
         // `buffered` keeps the sorted order; an upload whose summary read fails
         // (reaped mid-listing) is skipped.
-        let uploads: Vec<UploadEntry> = stream::iter(session_ids.drain(range))
-            .map(|session_id| async move {
-                let summary = self
-                    .blob_store
-                    .upload_summary(namespace, &session_id)
-                    .await
-                    .ok()?;
+        let uploads: Vec<UploadEntry> = stream::iter(sessions.drain(range))
+            .map(|(session_id, summary)| async move {
+                let summary = if let Some(summary) = summary {
+                    summary
+                } else {
+                    let summary = self.blob_store.upload_summary(namespace, &session_id);
+                    summary.await.ok()?
+                };
                 Some(UploadEntry {
                     session_id,
                     size: summary.size,
@@ -1075,21 +1097,40 @@ impl Registry {
             }))
     }
 
+    /// [`BlobStore::open_in_place_uploads`](crate::registry::blob_store::BlobStore::open_in_place_uploads),
+    /// which only a store that has switched has any of.
+    async fn in_place_uploads(&self) -> Result<Vec<(BlobId, InPlaceSession)>, Error> {
+        if self.metadata_store.switched().await {
+            self.blob_store.open_in_place_uploads().await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     /// Every namespace across both stores, sorted and deduplicated; `scope`
     /// restricts the listing to one repository's key range. The blob store's
-    /// `_uploads` listing is merged to surface a namespace holding only
-    /// in-progress uploads.
+    /// `_uploads` listing and the uploads `in_place` are merged to surface a
+    /// namespace holding only in-progress uploads.
     ///
     /// Names come straight off the `v2/cat` index with no per-namespace
     /// content probe: an admin listing showing a name whose content was just
     /// emptied, until scrub reaps the key, is worth far more than one extra
     /// round trip per namespace.
-    async fn collect_namespaces(&self, scope: Option<&str>) -> Result<Vec<Namespace>, Error> {
+    async fn collect_namespaces(
+        &self,
+        scope: Option<&str>,
+        in_place: &[(BlobId, InPlaceSession)],
+    ) -> Result<Vec<Namespace>, Error> {
         let (mut namespaces, upload_namespaces) = try_join!(
             self.metadata_store.list_indexed_namespaces(scope),
             self.blob_store.collect_upload_namespaces(scope),
         )?;
         namespaces.extend(upload_namespaces);
+        let uploading = in_place.iter().map(|(_, upload)| &upload.namespace);
+        let in_scope = |namespace: &&Namespace| {
+            scope.is_none_or(|scope| namespace_belongs_to(namespace.as_ref(), scope))
+        };
+        namespaces.extend(uploading.filter(in_scope).cloned());
 
         namespaces.sort_unstable();
         namespaces.dedup();
@@ -1120,7 +1161,7 @@ mod tests {
     };
     use angos_oci::{
         Content, DOCKER_REFERENCE_DIGEST, Descriptor, Digest, IN_TOTO_PREDICATE_TYPE, Manifest,
-        Namespace, OCI_INDEX_MEDIA_TYPE, Platform, Reference, Tag, UploadSessionId,
+        Namespace, OCI_INDEX_MEDIA_TYPE, Platform, Reference, Tag,
     };
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
@@ -1142,7 +1183,7 @@ mod tests {
         create_test_registry_recording_pulls, create_test_registry_with_max_manifest_size,
         create_test_repositories, for_each_backend, fs_test_stack, media_type, metadata_store_over,
         put_access_entry_at, put_blob_direct, response_json, seed_links, single_repo_resolver,
-        test_job_store,
+        start_upload, test_job_store,
     };
     use crate::registry::{Error as RegistryError, Registry, RegistryConfig};
     use crate::test_fixtures::client::test_client_config;
@@ -1413,19 +1454,13 @@ mod tests {
             let registry = test_case.registry();
 
             let upload_only = Namespace::try_new("test-repo/upload-only").unwrap();
-            registry
-                .blob_store
-                .create_upload(&upload_only, &UploadSessionId::generate(), None)
-                .await
-                .unwrap();
+            start_upload(registry, &upload_only).await;
+            let elsewhere = Namespace::try_new("other-repo/upload-only").unwrap();
+            start_upload(registry, &elsewhere).await;
 
             let mixed = Namespace::try_new("test-repo/mixed").unwrap();
             create_test_blob(registry, &mixed, b"mixed content").await;
-            registry
-                .blob_store
-                .create_upload(&mixed, &UploadSessionId::generate(), None)
-                .await
-                .unwrap();
+            start_upload(registry, &mixed).await;
 
             let response = registry
                 .handle_list_namespaces(namespaces_of("test-repo"), &ALL_VISIBLE)
@@ -1446,6 +1481,7 @@ mod tests {
                     )
                 })
                 .collect();
+            assert_eq!(entries.len(), 2, "got: {entries:?}");
             assert!(
                 entries.contains(&("test-repo/upload-only", 0, 1)),
                 "an upload-only namespace must be listed with its upload count; got: {entries:?}"
@@ -2046,12 +2082,9 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let namespace = Namespace::try_new("test-repo/uploads").unwrap();
-            let session_id = UploadSessionId::generate();
-            registry
-                .blob_store
-                .create_upload(&namespace, &session_id, None)
-                .await
-                .unwrap();
+            let session_id = start_upload(registry, &namespace).await;
+            let elsewhere = Namespace::try_new("test-repo/elsewhere").unwrap();
+            start_upload(registry, &elsewhere).await;
 
             let body = response_json(
                 registry

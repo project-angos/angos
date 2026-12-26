@@ -48,6 +48,11 @@ pub fn beats(entry: &TagEntry, winner: &TagEntry) -> bool {
             || (entry.digest() == winner.digest() && matches!(winner, TagEntry::Deletion { .. })))
 }
 
+/// Whether a tag whose winning entry is `winner` points at `target`.
+pub fn points_at(winner: Option<&TagEntry>, target: &Digest) -> bool {
+    matches!(winner, Some(TagEntry::Set { digest, .. }) if digest == target)
+}
+
 /// The metadata a winning entry resolves to; `None` for a tombstone.
 /// `media_type` is always `None` because the winner comes from key names alone.
 pub fn live_metadata(entry: TagEntry) -> Option<LinkMetadata> {
@@ -83,13 +88,29 @@ impl MetadataStore {
         authored_at: Option<DateTime<Utc>>,
     ) -> Result<bool, Error> {
         let winner = self.resolve_tag_winner(namespace, tag).await?;
-        let same_target = matches!(
-            winner.as_ref(),
-            Some(TagEntry::Set { digest, .. }) if digest == target
-        );
-        let newest = winner.and_then(|winner| winner.authored_at());
+        let moves = !points_at(winner.as_ref(), target);
+        let written = self
+            .supersede_tag(namespace, tag, target, authored_at, winner.as_ref())
+            .await?;
+        if moves {
+            self.index_namespace(namespace).await;
+        }
+        Ok(written)
+    }
+
+    /// [`Self::put_tag_entry`] over the `winner` its caller read, which leaves
+    /// the catalog to that caller.
+    pub async fn supersede_tag(
+        &self,
+        namespace: &Namespace,
+        tag: &Tag,
+        target: &Digest,
+        authored_at: Option<DateTime<Utc>>,
+        winner: Option<&TagEntry>,
+    ) -> Result<bool, Error> {
+        let newest = winner.and_then(TagEntry::authored_at);
         // Compared at the millisecond the entry key encodes.
-        let replay = same_target
+        let replay = points_at(winner, target)
             && authored_at
                 .zip(newest)
                 .is_some_and(|(authored_at, newest)| {
@@ -103,9 +124,6 @@ impl MetadataStore {
         // The key name is the whole record, so the body is empty.
         let key = namespace.tag_entry_path(tag, created_at, TagEntryKind::Set, target);
         self.object_store().put(&key, Bytes::new()).await?;
-        if !same_target {
-            self.index_namespace(namespace).await;
-        }
         Ok(true)
     }
 
@@ -182,7 +200,7 @@ impl MetadataStore {
     /// The winner of the tag's newest complete entry group, tombstones
     /// included; `None` when the tag has no entries. Reads until the ordinal
     /// changes, so a same-millisecond pair straddling a page is never split.
-    async fn resolve_tag_winner(
+    pub async fn resolve_tag_winner(
         &self,
         namespace: &Namespace,
         tag: &Tag,

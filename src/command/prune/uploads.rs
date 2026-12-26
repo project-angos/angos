@@ -224,7 +224,9 @@ mod tests {
     use crate::command::maintenance::test_helper::test_executor;
     use crate::registry::keys::NamespaceExt;
     use crate::registry::metadata_store::LinkKind;
-    use crate::registry::test_utils::{create_test_repositories, for_each_backend};
+    use crate::registry::test_utils::{
+        create_test_repositories, for_each_former_backend as for_each_backend,
+    };
 
     fn resolver() -> RepositoryResolver {
         RepositoryResolver::try_new(create_test_repositories())

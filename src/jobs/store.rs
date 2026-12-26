@@ -339,6 +339,31 @@ impl JobEnvelope {
         })
     }
 
+    /// [`Self::try_new`] for a job that never coalesces into another. Its id is its
+    /// lock key, so it needs no dedup index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] when the payload cannot be serialized.
+    pub fn try_new_standalone<P: Serialize>(
+        queue: Queue,
+        kind: &str,
+        payload: &P,
+    ) -> Result<Self, Error> {
+        let id = Uuid::new_v4().to_string();
+        Ok(Self {
+            id: id.clone(),
+            ..Self::try_new(queue, kind, &id, payload)?
+        })
+    }
+
+    /// Whether another job may carry the same lock key, which the dedup index
+    /// then tells of.
+    #[must_use]
+    pub fn is_indexed(&self) -> bool {
+        self.lock_key.as_str() != self.id
+    }
+
     /// The payload, for a handler accepting `kinds`. Neither a foreign kind nor
     /// a payload that does not decode can change on retry, so both are
     /// terminal.
@@ -585,6 +610,7 @@ struct QueueWakers {
     replication: Notify,
     scan: Notify,
     index: Notify,
+    gc: Notify,
 }
 
 impl JobStore {
@@ -635,6 +661,7 @@ impl JobStore {
             Queue::Replication => &self.wakers.replication,
             Queue::Scan => &self.wakers.scan,
             Queue::Index => &self.wakers.index,
+            Queue::Gc => &self.wakers.gc,
         }
     }
 
@@ -807,11 +834,13 @@ impl JobStore {
     /// files are claimed off the scan and not off the index.
     async fn cleanup_index_if_ours(
         &self,
-        queue: Queue,
-        lock_key: &LockKey,
+        envelope: &JobEnvelope,
         storage_key: &str,
     ) -> Result<(), Error> {
-        let index_path = job_lock_key_index_path(queue.as_str(), lock_key);
+        if !envelope.is_indexed() {
+            return Ok(());
+        }
+        let index_path = job_lock_key_index_path(envelope.queue.as_str(), &envelope.lock_key);
         let ours = match self.store.get(&index_path).await {
             Ok(body) => {
                 parse_lock_key_index(&body).map_or(true, |index| index.storage_key == storage_key)
@@ -993,15 +1022,27 @@ impl JobStore {
     /// first, then created atomically ahead of the pending file. When two
     /// replicas race and both see absence, only one create wins and the loser is
     /// a dedup hit.
-    pub async fn enqueue(&self, mut envelope: JobEnvelope) -> Result<(), Error> {
+    pub async fn enqueue(&self, envelope: JobEnvelope) -> Result<(), Error> {
+        self.enqueue_at(envelope, Utc::now()).await
+    }
+
+    /// [`Self::enqueue`] a job no worker claims before `not_before`. A job
+    /// already pending under the same `lock_key` keeps its own time. One that
+    /// never coalesces costs the create of its pending file and nothing else.
+    pub async fn enqueue_at(
+        &self,
+        mut envelope: JobEnvelope,
+        not_before: DateTime<Utc>,
+    ) -> Result<(), Error> {
         envelope.max_attempts.get_or_insert(self.max_attempts);
 
         // A lookup error (including a failed orphan self-heal) is propagated
         // rather than read as a miss, so a lingering orphan index cannot make
         // the slow path coalesce this distinct job away.
-        if self
-            .find_pending_with_lock_key(envelope.queue, &envelope.lock_key)
-            .await?
+        if envelope.is_indexed()
+            && self
+                .find_pending_with_lock_key(envelope.queue, &envelope.lock_key)
+                .await?
         {
             metrics_provider()
                 .job_queue_enqueued_total
@@ -1010,18 +1051,23 @@ impl JobStore {
             return Ok(());
         }
 
-        let storage_key = make_storage_key(Utc::now(), &envelope.id);
+        let storage_key = make_storage_key(not_before, &envelope.id);
         let pending_path = job_pending_path(envelope.queue.as_str(), &storage_key);
         let index_path = job_lock_key_index_path(envelope.queue.as_str(), &envelope.lock_key);
 
         let pending_body = envelope_body(&envelope)?;
         let index_body = serialize_lock_key_index(&storage_key)?;
 
-        let outcome = if self.store.create_if_absent(&index_path, index_body).await? {
+        let outcome = if !envelope.is_indexed()
+            || self.store.create_if_absent(&index_path, index_body).await?
+        {
             self.store
                 .create_if_absent(&pending_path, pending_body)
                 .await?;
-            self.waker(envelope.queue).notify_one();
+            // A loop would list the queue and find nothing to do.
+            if not_before <= Utc::now() {
+                self.waker(envelope.queue).notify_one();
+            }
             "miss"
         } else {
             "hit"
@@ -1054,9 +1100,9 @@ impl JobStore {
 
     /// A pending envelope to claim, `None` when it is gone or will not parse.
     /// An unparseable one is dropped: the scan walks keys in ascending time
-    /// order, so leaving it would strand every job queued after it. Both queues
-    /// converge without it, since a cache fill re-enqueues on the next
-    /// pull-through and a replication push on the next write or sweep.
+    /// order, so leaving it would strand every job queued after it. A later
+    /// request or `angos reconcile` queues the lost work again, but for a gc
+    /// step.
     async fn read_claimable(
         &self,
         queue: Queue,
@@ -1123,10 +1169,7 @@ impl JobStore {
                 // Claiming while the index still points here would coalesce every
                 // same-`lock_key` enqueue into this job for the whole execution
                 // and drop its write, so leave the job for the next scan.
-                if let Err(e) = self
-                    .cleanup_index_if_ours(queue, &envelope.lock_key, &storage_key)
-                    .await
-                {
+                if let Err(e) = self.cleanup_index_if_ours(&envelope, &storage_key).await {
                     warn!(
                         lock_key = %envelope.lock_key,
                         error = %e,
@@ -1154,11 +1197,14 @@ impl JobStore {
                     .await?;
                     continue;
                 }
-                debug!(
-                    lock_key = envelope.lock_key.as_str(),
-                    worker_id = self.worker_id.as_str(),
-                    "Claimed job"
-                );
+                // The collector tells of its many jobs itself, in a line each.
+                if queue != Queue::Gc {
+                    debug!(
+                        lock_key = envelope.lock_key.as_str(),
+                        worker_id = self.worker_id.as_str(),
+                        "Claimed job"
+                    );
+                }
                 if ready > 1 {
                     self.waker(queue).notify_one();
                 }
@@ -1197,8 +1243,7 @@ impl JobStore {
         let pending_path = job_pending_path(envelope.queue.as_str(), &storage_key);
         let cleanup = async {
             self.store.delete(&pending_path).await?;
-            self.cleanup_index_if_ours(envelope.queue, &envelope.lock_key, &storage_key)
-                .await
+            self.cleanup_index_if_ours(&envelope, &storage_key).await
         };
         match cleanup.await {
             Ok(()) => {
@@ -1285,7 +1330,9 @@ impl JobStore {
             // producer that indexed a fresh job meanwhile keeps its entry, since
             // a missed dedup costs a duplicate job while clobbering the entry
             // would strand that producer's pending file.
-            let _ = self.store.create_if_absent(&index_path, index_body).await?;
+            if updated.is_indexed() {
+                let _ = self.store.create_if_absent(&index_path, index_body).await?;
+            }
             Ok::<_, StorageError>(())
         };
         let result = rewrite.await;
@@ -1334,8 +1381,7 @@ impl JobStore {
         let bury = async {
             self.store.put(&failed_path, failed_body).await?;
             self.store.delete(&pending_path).await?;
-            self.cleanup_index_if_ours(envelope.queue, &envelope.lock_key, &storage_key)
-                .await
+            self.cleanup_index_if_ours(envelope, &storage_key).await
         };
         let result = bury.await;
         self.release_claim(claim).await;
@@ -1400,8 +1446,8 @@ impl JobStore {
         // Only the `lock_key` needs the body, so a record that will not parse is
         // still deletable: retiring it is the one recovery path, and its index
         // entry is reclaimed by the orphan-job sweep.
-        let lock_key = match self.read_pending(queue, storage_key).await {
-            Ok(envelope) => Some(envelope.lock_key),
+        let envelope = match self.read_pending(queue, storage_key).await {
+            Ok(envelope) => Some(envelope),
             Err(Error::Corrupt(e)) => {
                 warn!("job queue: deleting unreadable pending job '{storage_key}': {e}");
                 None
@@ -1411,9 +1457,8 @@ impl JobStore {
         // Surface a stale key as `NotFound` before the idempotent delete.
         self.store.head(&pending_path).await?;
         self.store.delete(&pending_path).await?;
-        if let Some(lock_key) = lock_key {
-            self.cleanup_index_if_ours(queue, &lock_key, storage_key)
-                .await?;
+        if let Some(envelope) = envelope {
+            self.cleanup_index_if_ours(&envelope, storage_key).await?;
         }
         Ok(())
     }
@@ -1508,10 +1553,21 @@ async fn refresh_claim_loop(
 /// often to read it, and how far ahead an envelope still counts as pending.
 /// A configuration reload replaces it wholesale, the way a reload replaces the
 /// listener's server context.
+#[derive(Clone)]
 pub struct QueueDepthRefresh {
     pub store: Arc<JobStore>,
     pub period: Duration,
     pub ready_horizon_secs: u64,
+}
+
+impl QueueDepthRefresh {
+    pub fn new(store: Arc<JobStore>, config: &JobQueueConfig) -> Self {
+        Self {
+            store,
+            period: Duration::from_secs(config.pending_refresh_interval_secs),
+            ready_horizon_secs: config.pending_ready_horizon_secs,
+        }
+    }
 }
 
 /// A ticker firing every `period`, its immediate first tick consumed so the

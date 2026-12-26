@@ -46,8 +46,8 @@ use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository::Config;
 use crate::registry::test_utils::{
-    FsTestStack, RegistryTestCase, for_each_backend, fs_test_stack, repository_with_replication,
-    seed_manifest, single_repo_resolver,
+    EVERY_LAYOUT, FsTestStack, RegistryTestCase, for_each_backend, fs_test_stack, fs_test_stack_in,
+    repository_with_replication, seed_manifest, single_repo_resolver, upload_blob,
 };
 use crate::registry::{Error as RegistryError, Registry, RegistryConfig, Repository};
 use crate::test_fixtures::client::test_client_config;
@@ -721,10 +721,17 @@ async fn a_storage_failure_while_indexing_is_retried() {
 /// file, follows a hard link, and refuses what is not a file.
 #[tokio::test]
 async fn the_endpoints_index_on_demand_and_serve_a_file() {
-    let stack = fs_test_stack();
+    for layout in EVERY_LAYOUT {
+        check_the_endpoints(fs_test_stack_in(*layout).await).await;
+    }
+}
+
+async fn check_the_endpoints(stack: FsTestStack) {
     let namespace = Namespace::try_new("apps/web").unwrap();
-    let digest = put_layer(&stack, gzip(&layer_tar(16))).await;
+    let layer = gzip(&layer_tar(16));
     let (registry, job_store) = apps_registry(&stack);
+    let elsewhere = Namespace::try_new("apps/other").unwrap();
+    let digest = upload_blob(&registry, &elsewhere, &layer).await;
     let entries = |namespace: &Namespace| {
         registry.handle_list_layer_entries(LayerEntriesRequest {
             namespace: namespace.clone(),
@@ -736,11 +743,7 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
 
     // Not owned: as unknown as the blob would be.
     assert!(entries(&namespace).await.is_err());
-    stack
-        .metadata_store
-        .grant(&namespace, &digest)
-        .await
-        .unwrap();
+    upload_blob(&registry, &namespace, &layer).await;
 
     let response = entries(&namespace)
         .await

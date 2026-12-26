@@ -29,12 +29,13 @@ use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
 use crate::registry::keys::{DigestExt, NamespaceExt, REF_ROOT, TagEntryKind, atime_entry_name};
 use crate::registry::metadata_store::access_time::ATIME_CHUNK_CAP;
+use crate::registry::metadata_store::record::RevisionRecord;
 use crate::registry::metadata_store::{
     AccessEntry, LinkKind, MetadataStore, PullHistoryConfig, Settings,
 };
 use crate::registry::test_utils::{
-    RegistryTestCase, create_test_registry_with, drop_inline_body, for_each_backend, fs_test_stack,
-    media_type, put_blob_direct, put_manifest_direct, upload_blob,
+    RegistryTestCase, create_test_registry_with, for_each_former_backend as for_each_backend,
+    fs_test_stack, media_type, put_blob_direct, put_manifest_direct, upload_blob,
 };
 use crate::test_fixtures::logging::LogCapture;
 
@@ -904,7 +905,10 @@ async fn an_unreadable_manifest_is_reported_as_corrupt_and_kept() {
         let (blob_store, metadata_store) = (test_case.blob_store(), test_case.metadata_store());
         let record = namespace.revision_record_path(&manifest);
         // As 1.14 stored it, the record does not hold the body.
-        drop_inline_body(&metadata_store, &namespace, &manifest).await;
+        metadata_store
+            .overwrite_revision(&namespace, &manifest, &RevisionRecord::default())
+            .await
+            .unwrap();
         for (store, key) in [
             (blob_store.object_store(), manifest.blob_path()),
             (metadata_store.object_store(), record.clone()),

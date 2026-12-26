@@ -1,0 +1,266 @@
+//! Uploads that write their bytes once, where they stay.
+//!
+//! An upload writes to [`BlobId::data_path`], and its session is at
+//! [`BlobId::session_path`]: what a client may still ask of it, and the
+//! backend's own progress. It outlives the closing request, until the
+//! collector's sweeper of the sessions meets it.
+
+use std::pin::pin;
+
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, TryStreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncRead;
+use tracing::instrument;
+
+use angos_oci::{Algorithm, Digest, Namespace};
+use angos_storage::{Claim, Error as StorageError, Page, UploadProgress, UploadTarget, paginated};
+
+use crate::registry::Error;
+use crate::registry::blob_store::BlobStore;
+use crate::registry::blob_store::hashing::{Hasher, HashingReader, hashing_stream};
+use crate::registry::keys::{BlobId, UP_ROOT, UniqueId};
+
+/// The session of an upload, as its last chunk left it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct InPlaceSession {
+    pub namespace: Namespace,
+    /// Tells whether a request may still be at work on it.
+    pub last_activity: DateTime<Utc>,
+    /// Base64 of the hasher checkpoint at `progress`.
+    hash_state: String,
+    pub progress: UploadProgress,
+    /// Whether the last chunk was below [`BlobStore::min_chunk_size`].
+    #[serde(default)]
+    short_chunk: bool,
+    /// What the closing request found the bytes to be. From then on a grant may
+    /// name them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<Digest>,
+    /// Nothing can be asked of it any more. The sweeper deletes what keeps it
+    /// closed.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+impl InPlaceSession {
+    /// Of an upload with no byte yet, `algorithm` being the one the client said
+    /// it would close it with.
+    pub fn try_new(namespace: &Namespace, algorithm: Option<Algorithm>) -> Result<Self, Error> {
+        let hasher = algorithm.map_or_else(Hasher::new, Hasher::for_algorithm);
+        Ok(Self {
+            namespace: namespace.clone(),
+            last_activity: Utc::now(),
+            hash_state: BASE64_STANDARD.encode(hasher.checkpoint()?),
+            progress: UploadProgress::default(),
+            short_chunk: false,
+            digest: None,
+            cancelled: false,
+        })
+    }
+
+    /// Whether appending `len` bytes would make a backend that takes no part
+    /// below `min` write its staged tail again. Never right after a full chunk:
+    /// the next one may be the last, which may be of any size.
+    pub fn would_rewrite(&self, min: u64, len: Option<u64>) -> bool {
+        let stored: u64 = self.progress.parts.iter().map(|part| part.size).sum();
+        let pending = self.progress.size.saturating_sub(stored);
+        self.short_chunk
+            && pending > 0
+            && len.is_none_or(|len| len > 0 && pending.saturating_add(len) < min)
+    }
+
+    /// The hasher fed by all the bytes it has, under each algorithm that a
+    /// closing request may still name.
+    pub fn hasher(&self) -> Result<Hasher, Error> {
+        let state = BASE64_STANDARD
+            .decode(&self.hash_state)
+            .map_err(|e| Error::Corrupt(format!("upload session hash state: {e}")))?;
+        Hasher::resume(&state)
+    }
+}
+
+/// What an append leaves to its caller.
+pub struct Appended {
+    /// For the caller to store under `claim`.
+    pub session: InPlaceSession,
+    /// Fed by every byte of the upload.
+    pub hasher: Hasher,
+    /// `None` when the body was empty, which changed nothing.
+    pub claim: Option<Claim>,
+}
+
+impl BlobStore {
+    /// The session of upload `id`, `None` when there is none.
+    pub async fn in_place_session(&self, id: BlobId) -> Result<Option<InPlaceSession>, Error> {
+        match self.object.get(&id.session_path()).await {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map(Some)
+                .map_err(|e| Error::Corrupt(format!("upload session: {e}"))),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Every upload that a client has yet to close. Only a session tells its
+    /// namespace, so all are read, those closed lately included; one that does
+    /// not read is left out.
+    pub async fn open_in_place_uploads(&self) -> Result<Vec<(BlobId, InPlaceSession)>, Error> {
+        let root = format!("{UP_ROOT}/");
+        let ids = paginated(|token| async {
+            let page = self.object.list_children(&root, 1000, token, None).await?;
+            let ids: Vec<BlobId> = page
+                .sub_prefixes
+                .iter()
+                .filter_map(|name| name.parse::<UniqueId>().ok())
+                .map(BlobId::from)
+                .collect();
+            Ok::<_, Error>(Page {
+                items: ids,
+                next_token: page.next_token,
+            })
+        });
+        let mut sessions = pin!(
+            ids.map_ok(|id| async move { Ok((id, self.in_place_session(id).await)) })
+                .try_buffer_unordered(self.namespace_walk_concurrency.get())
+        );
+        let mut open = Vec::new();
+        while let Some((id, session)) = sessions.try_next().await? {
+            if let Ok(Some(session)) = session
+                && session.digest.is_none()
+                && !session.cancelled
+            {
+                open.push((id, session));
+            }
+        }
+        Ok(open)
+    }
+
+    pub async fn put_in_place_session(
+        &self,
+        id: BlobId,
+        session: &InPlaceSession,
+    ) -> Result<(), Error> {
+        let body = Bytes::from(serde_json::to_vec(session)?);
+        self.object.put(&id.session_path(), body).await?;
+        Ok(())
+    }
+
+    /// Whether the session of upload `id` still is at `progress`.
+    fn is_at<'a>(
+        &'a self,
+        id: BlobId,
+        progress: &'a UploadProgress,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        async move {
+            let raw = match self.object.get(&id.session_path()).await {
+                Err(StorageError::NotFound) => return Ok(false),
+                raw => raw?,
+            };
+            Ok(serde_json::from_slice::<InPlaceSession>(&raw)
+                .is_ok_and(|session| session.progress == *progress && !session.cancelled))
+        }
+        .boxed()
+    }
+
+    /// Append `stream` to upload `id`. The closing request gives the `algorithm`
+    /// of its digest, so that a body that comes at once is hashed under that one
+    /// alone.
+    #[instrument(skip(self, session, stream))]
+    pub async fn append_in_place(
+        &self,
+        id: BlobId,
+        session: InPlaceSession,
+        stream: Box<dyn AsyncRead + Unpin + Send + Sync>,
+        content_length: Option<u64>,
+        algorithm: Option<Algorithm>,
+    ) -> Result<Appended, Error> {
+        let hasher = match algorithm {
+            Some(algorithm) if session.progress.size == 0 => Hasher::for_algorithm(algorithm),
+            _ => session.hasher()?,
+        };
+        if content_length == Some(0) {
+            return Ok(Appended {
+                session,
+                hasher,
+                claim: None,
+            });
+        }
+        let (body, finish) = hashing_stream(HashingReader::new(stream, hasher), content_length);
+        let (key, scratch) = (id.data_path(), id.scratch_dir());
+        let target = UploadTarget {
+            key: &key,
+            scratch: &scratch,
+        };
+        let current = || self.is_at(id, &session.progress);
+        let appended = self
+            .object
+            .append_upload(target, &session.progress, body, content_length, &current)
+            .await;
+        // First, for its error is what the storage's comes from.
+        let (hasher, written) = finish.await.map_err(|e| Error::Internal(e.to_string()))??;
+        let Some((progress, claim)) = appended? else {
+            return Ok(Appended {
+                session,
+                hasher,
+                claim: None,
+            });
+        };
+        let session = InPlaceSession {
+            last_activity: Utc::now(),
+            hash_state: BASE64_STANDARD.encode(hasher.checkpoint()?),
+            progress,
+            short_chunk: self.min_chunk_size().is_some_and(|min| written < min),
+            ..session
+        };
+        Ok(Appended {
+            session,
+            hasher,
+            claim: Some(claim),
+        })
+    }
+
+    /// Make the bytes of upload `id` the blob they are to be.
+    #[instrument(skip(self, progress))]
+    pub async fn finish_in_place(
+        &self,
+        id: BlobId,
+        progress: &UploadProgress,
+    ) -> Result<(), Error> {
+        let (key, scratch) = (id.data_path(), id.scratch_dir());
+        let target = UploadTarget {
+            key: &key,
+            scratch: &scratch,
+        };
+        let current = || self.is_at(id, progress);
+        Ok(self
+            .object
+            .finish_upload(target, progress, &current)
+            .await?)
+    }
+
+    /// Delete the bytes of upload `id`, unless it went on or was finished
+    /// meanwhile: whatever this leaves is the sweeper's.
+    #[instrument(skip(self, session))]
+    pub async fn cancel_in_place(&self, id: BlobId, session: &InPlaceSession) -> Result<(), Error> {
+        let (key, scratch) = (id.data_path(), id.scratch_dir());
+        let target = UploadTarget {
+            key: &key,
+            scratch: &scratch,
+        };
+        match self.object.cancel_upload(target, &session.progress).await {
+            Ok(()) => {}
+            Err(StorageError::UploadConflict) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        let cancelled = InPlaceSession {
+            cancelled: true,
+            ..session.clone()
+        };
+        self.put_in_place_session(id, &cancelled).await
+    }
+}
