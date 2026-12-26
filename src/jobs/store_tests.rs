@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,25 +12,27 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::spawn;
 use tokio::sync::Semaphore;
-use tokio::time::sleep;
+use tokio::time::{advance, pause, resume, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use angos_storage::fs::Backend as StorageFsBackend;
-use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
+use angos_storage::test_util::{HookedStore, MemoryStore, StoreHook, StoreOp};
 use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::jobs::store::{
     CLAIM_SPREAD, ClaimCheck, ClaimMode, ClaimedJob, CompleteOutcome, DeadLetterRecord, Error,
-    FailOutcome, JOBS_ROOT, JobClaim, JobEnvelope, JobQueueConfig, JobStore, LockKey,
-    MAX_REPORTED_PENDING, QueueDepthRefresh, STORAGE_KEY_PREFIX_LEN, ensure_claim_support,
-    job_claim_path, job_failed_path, job_lock_key_index_path, job_pending_path, make_storage_key,
-    parse_lock_key_index, parse_not_before, queue_depth_refresh_loop, serialize_lock_key_index,
-    should_cancel_claim,
+    FailOutcome, GC_LISTING_LIFETIME, JOBS_ROOT, JobClaim, JobEnvelope, JobQueueConfig, JobStore,
+    LockKey, MAX_REPORTED_PENDING, QueueDepthRefresh, STORAGE_KEY_PREFIX_LEN, WORTH_A_LISTING,
+    ensure_claim_support, job_claim_path, job_failed_path, job_lock_key_index_path,
+    job_pending_path, make_storage_key, parse_lock_key_index, parse_not_before,
+    queue_depth_refresh_loop, serialize_lock_key_index, should_cancel_claim,
 };
 use crate::jobs::{JobState, Queue};
 use crate::metrics_provider;
 use crate::registry::Error as RegistryError;
-use crate::registry::test_utils::{RegistryTestCase, for_each_backend, metadata_store_over};
+use crate::registry::test_utils::{
+    RegistryTestCase, counting_metadata_store, for_each_backend, metadata_store_over,
+};
 
 /// A claimed job over a hand-built claim, so runner tests can drive the
 /// lost-claim branch without a backend.
@@ -1569,6 +1572,162 @@ async fn a_standalone_job_is_queued_with_one_write_and_never_indexed() {
     let calls = calls.0.lock().unwrap();
     let indexed = calls.iter().find(|call| call.contains("_jobs/index/"));
     assert_eq!(indexed, None);
+}
+
+fn gc_job() -> JobEnvelope {
+    JobEnvelope::try_new_standalone(Queue::Gc, "test.noop", &()).expect("envelope")
+}
+
+/// A server over `object`, and how often it lists.
+fn listing_server(object: Arc<dyn ObjectStore>) -> (JobStore, Arc<AtomicUsize>) {
+    metrics_provider::initialize_metrics();
+    let (store, listings) =
+        counting_metadata_store(object, |op| matches!(op, StoreOp::List { .. }));
+    let server = JobStore::new(&store, "test-worker", ClaimMode::Atomic);
+    (server, listings)
+}
+
+/// A listing on a filesystem reads the whole queue, and that holds a day of jobs
+/// due later.
+#[tokio::test]
+async fn one_listing_of_the_gc_queue_serves_every_job_due_in_it() {
+    for_each_backend(async |test_case| {
+        let object = test_case.metadata_store().object_store().clone();
+        let (server, listings) = listing_server(object.clone());
+        let claim = async || {
+            let outcome = server.claim_one(Queue::Gc).await.expect("claim");
+            (outcome.claimed, outcome.next_ready)
+        };
+        let now = Utc::now();
+        let mut due = Vec::new();
+        for n in 0..5 {
+            let job = gc_job();
+            due.push(job.id.clone());
+            let since = now - ChronoDuration::minutes(5 - n);
+            server.enqueue_at(job, since).await.expect("enqueue");
+        }
+        let later = now + ChronoDuration::hours(1);
+        server.enqueue_at(gc_job(), later).await.expect("enqueue");
+
+        for id in due {
+            let claimed = claim().await.0.expect("a job is due");
+            assert_eq!(claimed.envelope.id, id, "in the order they are due");
+            server.complete(claimed).await.expect("complete");
+        }
+        // What this server queues itself it finds at once, a retry when it is due.
+        server.enqueue(gc_job()).await.expect("enqueue");
+        let claimed = claim().await.0.expect("a job was queued");
+        let retry = server.fail(claimed, "once").await.expect("fail");
+        let FailOutcome::Retried { next_at } = retry else {
+            panic!("the first failure is retried");
+        };
+        sleep((next_at - Utc::now()).to_std().unwrap_or_default() + Duration::from_millis(1)).await;
+        let retried = claim().await.0.expect("the retry is due");
+        server.complete(retried).await.expect("complete");
+        let (claimed, next_ready) = claim().await;
+        assert!(claimed.is_none());
+        let next_ready = next_ready.map(|due| due.timestamp_millis());
+        assert_eq!(next_ready, Some(later.timestamp_millis()));
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
+
+        let other = JobStore::new(&metadata_store_over(object), "other", ClaimMode::Atomic);
+        other.enqueue(gc_job()).await.expect("enqueue");
+        pause();
+        advance(GC_LISTING_LIFETIME).await;
+        resume();
+        assert!(
+            claim().await.0.is_some(),
+            "another server left a job behind"
+        );
+        assert_eq!(listings.load(Ordering::SeqCst), 2);
+    })
+    .await;
+}
+
+/// Were the claim to list again for each of them, it would never end.
+#[tokio::test]
+async fn gc_jobs_that_another_server_runs_take_one_listing() {
+    let (object, _dir) = fs_store();
+    let other = job_store(object.clone(), ClaimMode::Atomic);
+    let mut running = Vec::new();
+    for _ in 0..WORTH_A_LISTING * 2 {
+        other.enqueue(gc_job()).await.expect("enqueue");
+        let claimed = other.claim_one(Queue::Gc).await.expect("claim").claimed;
+        running.push(claimed.expect("a job is due"));
+    }
+    let (server, listings) = listing_server(object);
+    let outcome = timeout(Duration::from_secs(10), server.claim_one(Queue::Gc)).await;
+    let outcome = outcome.expect("the claim ends").expect("claim");
+    assert!(outcome.claimed.is_none());
+    assert_eq!(listings.load(Ordering::SeqCst), 1);
+}
+
+/// Answers every call after a while, as a remote store does, and counts the
+/// listings and the reads.
+#[derive(Clone, Default)]
+struct Remote {
+    listings: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl StoreHook for Remote {
+    async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+        match op {
+            StoreOp::List { .. } => self.listings.fetch_add(1, Ordering::SeqCst),
+            StoreOp::Get { .. } => self.reads.fetch_add(1, Ordering::SeqCst),
+            _ => 0,
+        };
+        sleep(Duration::from_millis(20)).await;
+        Ok(())
+    }
+}
+
+/// They start at the same job, and would go on to lose every other one to each
+/// other.
+#[tokio::test(start_paused = true)]
+async fn servers_share_the_gc_queue_without_getting_in_each_others_way() {
+    const JOBS: usize = 600;
+    metrics_provider::initialize_metrics();
+    let memory: Arc<dyn ObjectStore> = Arc::new(MemoryStore::default());
+    let seeds = job_store(memory.clone(), ClaimMode::Atomic);
+    for _ in 0..JOBS {
+        seeds.enqueue(gc_job()).await.expect("enqueue");
+    }
+    let later = Utc::now() + ChronoDuration::hours(1);
+    seeds.enqueue_at(gc_job(), later).await.expect("enqueue");
+    let calls = Remote::default();
+    let remote: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(memory, calls.clone()));
+    let mut loops = Vec::new();
+    for _server in 0..3 {
+        let server = Arc::new(job_store(remote.clone(), ClaimMode::Atomic));
+        for _loop in 0..4 {
+            let server = server.clone();
+            loops.push(spawn(async move {
+                let mut ran = Vec::new();
+                while let Some(claimed) = server.claim_one(Queue::Gc).await.expect("claim").claimed
+                {
+                    sleep(Duration::from_millis(100)).await;
+                    ran.push(claimed.envelope.id.clone());
+                    server.complete(claimed).await.expect("complete");
+                }
+                ran
+            }));
+        }
+    }
+    let mut ran = Vec::new();
+    for running in loops {
+        ran.extend(running.await.expect("a loop"));
+    }
+    assert_eq!(ran.len(), JOBS);
+    assert_eq!(ran.into_iter().collect::<HashSet<_>>().len(), JOBS);
+    // A job alone takes three reads: the job twice, and the claim at its release.
+    let (listings, reads) = (
+        calls.listings.load(Ordering::SeqCst),
+        calls.reads.load(Ordering::SeqCst),
+    );
+    assert!(listings < JOBS / 6, "{listings} listings");
+    assert!(reads < JOBS * 4, "{reads} reads");
 }
 
 /// A release by an instance that no longer owns the claim key must leave the

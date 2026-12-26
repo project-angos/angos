@@ -6,7 +6,7 @@
 //! put-settle-verify claims where the backend cannot enforce it), and each
 //! crash window re-runs work instead of losing it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
@@ -23,7 +23,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
-use tokio::time::{Interval, MissedTickBehavior, interval, sleep};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep};
 use tokio::{select, spawn};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -464,6 +464,14 @@ const MAX_SCAN: u16 = 1000;
 /// the claim loops of several replicas so they rarely pick the same job.
 const CLAIM_SPREAD: usize = 64;
 
+/// How long the loops of a process work off one listing of the gc queue. A job
+/// that another server queued and left behind waits for the next one.
+const GC_LISTING_LIFETIME: Duration = Duration::from_secs(30);
+
+/// How many due jobs a listing must still have to be given up for a new one
+/// where another server works on them too. S3 charges a listing like twelve reads.
+const WORTH_A_LISTING: usize = 12;
+
 /// Cap on the pending/failed gauges. The gauge feeds autoscaling, which needs
 /// only ordinal granularity at high depth, and the cap bounds S3 `LIST` cost per
 /// refresh tick; read the cap value as "at least this many".
@@ -598,7 +606,27 @@ pub struct JobStore {
     /// of its reservation lives. Without it every loop walks the same queue
     /// head, paying a body read and a failed claim per job a sibling holds.
     in_flight: Mutex<HashMap<String, Weak<()>>>,
+    gc_listing: Mutex<GcListing>,
     wakers: QueueWakers,
+}
+
+/// What the claim loops of this process have yet to take of the last listing of
+/// the gc queue. They share it because the queue holds a day of jobs due later,
+/// which a listing on a filesystem reads all.
+#[derive(Default)]
+struct GcListing {
+    /// In the order they are due.
+    keys: VecDeque<String>,
+    listed_at: Option<Instant>,
+    /// Given up because another server works on the same jobs.
+    contended: bool,
+}
+
+impl GcListing {
+    fn due(&self, now: DateTime<Utc>) -> usize {
+        self.keys
+            .partition_point(|key| parse_not_before(key).is_some_and(|due| due <= now))
+    }
 }
 
 /// A wake signal per queue for this process's idle claim loops. `notify_one`
@@ -649,6 +677,7 @@ impl JobStore {
                 .unwrap_or(i64::MAX)
                 .clamp(1, 86_400),
             in_flight: Mutex::default(),
+            gc_listing: Mutex::default(),
             wakers: QueueWakers::default(),
         }
     }
@@ -1064,6 +1093,8 @@ impl JobStore {
             self.store
                 .create_if_absent(&pending_path, pending_body)
                 .await?;
+            self.add_to_listing(envelope.queue, storage_key, not_before)
+                .await;
             // A loop would list the queue and find nothing to do.
             if not_before <= Utc::now() {
                 self.waker(envelope.queue).notify_one();
@@ -1129,11 +1160,13 @@ impl JobStore {
 
     /// Walk the ready pending keys and claim the first one that is free, the
     /// oldest [`CLAIM_SPREAD`] from a random offset so concurrent claimants do
-    /// not all race for the queue head; a job won from a lapsed claim is
-    /// failed over instead of run. The first key scheduled in the future
+    /// not all race for the queue head. The first key scheduled in the future
     /// ends the walk and is reported as `next_ready`. A claim that leaves other
     /// ready keys wakes a sibling loop, so a burst found by polling ramps up.
     async fn try_claim_one(&self, queue: Queue) -> Result<ClaimOutcome, Error> {
+        if queue == Queue::Gc {
+            return self.try_claim_gc().await;
+        }
         let now = Utc::now();
         let mut keys = self.list_pending(queue, MAX_SCAN).await?;
         // The filename prefix is the readiness signal, so a backed-off entry
@@ -1148,72 +1181,12 @@ impl JobStore {
         let offset = usize::try_from(jitter_below(spread as u64)).unwrap_or(0);
         keys[..spread].rotate_left(offset);
         for storage_key in keys {
-            let Some(reservation) = self.reserve(&storage_key).await else {
-                continue;
-            };
-            let Some(envelope) = self.read_claimable(queue, &storage_key).await? else {
-                continue;
-            };
-            if let Some(claim) = self.try_claim(&envelope.lock_key, reservation).await? {
-                // Re-read under the claim: another worker may have completed this
-                // job between the first read and the claim, and re-running the
-                // stale envelope could dead-letter a finished job.
-                let envelope = match self.read_claimable(queue, &storage_key).await {
-                    Ok(Some(envelope)) => envelope,
-                    result => {
-                        self.release_claim(claim).await;
-                        result?;
-                        continue;
-                    }
-                };
-                // Claiming while the index still points here would coalesce every
-                // same-`lock_key` enqueue into this job for the whole execution
-                // and drop its write, so leave the job for the next scan.
-                if let Err(e) = self.cleanup_index_if_ours(&envelope, &storage_key).await {
-                    warn!(
-                        lock_key = %envelope.lock_key,
-                        error = %e,
-                        "Failed to retire dedup index at claim"
-                    );
-                    self.release_claim(claim).await;
-                    continue;
-                }
-                // The lapsed holder's run never finished: it spends an attempt,
-                // so a job that kills its worker dead-letters.
-                if claim.taken_over {
-                    warn!(
-                        lock_key = %envelope.lock_key,
-                        "job queue: took over a lapsed claim; counting its run as a failed attempt"
-                    );
-                    let claimed = ClaimedJob {
-                        envelope,
-                        storage_key,
-                        claim,
-                    };
-                    self.fail(
-                        claimed,
-                        "the worker running the job stopped before it finished",
-                    )
-                    .await?;
-                    continue;
-                }
-                // The collector tells of its many jobs itself, in a line each.
-                if queue != Queue::Gc {
-                    debug!(
-                        lock_key = envelope.lock_key.as_str(),
-                        worker_id = self.worker_id.as_str(),
-                        "Claimed job"
-                    );
-                }
+            if let Some(claimed) = self.try_claim_key(queue, storage_key).await? {
                 if ready > 1 {
                     self.waker(queue).notify_one();
                 }
                 return Ok(ClaimOutcome {
-                    claimed: Some(ClaimedJob {
-                        envelope,
-                        storage_key,
-                        claim,
-                    }),
+                    claimed: Some(claimed),
                     next_ready: None,
                 });
             }
@@ -1222,6 +1195,158 @@ impl JobStore {
             claimed: None,
             next_ready,
         })
+    }
+
+    /// [`Self::try_claim_one`] of the gc queue, whose loops take the due jobs of
+    /// the listing they share one after the other. Where another server was
+    /// faster with one, it is probably ahead on the next ones too: the loops then
+    /// list again and start at any due job, so that each server goes on alone
+    /// until it meets the work of another.
+    async fn try_claim_gc(&self) -> Result<ClaimOutcome, Error> {
+        // Once at most, or jobs that others hold would keep this going.
+        let mut listed = false;
+        loop {
+            let mut listing = self.gc_listing.lock().await;
+            let is_old = listing
+                .listed_at
+                .is_none_or(|listed_at| listed_at.elapsed() >= GC_LISTING_LIFETIME);
+            if !listed && (is_old || listing.keys.is_empty()) {
+                *listing = self.list_gc(listing.contended).await?;
+                listed = true;
+            }
+            let due = listing.due(Utc::now());
+            let Some(storage_key) = listing.keys.pop_front_if(|_| due > 0) else {
+                return Ok(ClaimOutcome {
+                    claimed: None,
+                    next_ready: listing.keys.front().and_then(|key| parse_not_before(key)),
+                });
+            };
+            drop(listing);
+
+            if let Some(claimed) = self.try_claim_key(Queue::Gc, storage_key).await? {
+                if due > 1 {
+                    self.waker(Queue::Gc).notify_one();
+                }
+                return Ok(ClaimOutcome {
+                    claimed: Some(claimed),
+                    next_ready: None,
+                });
+            }
+            let mut listing = self.gc_listing.lock().await;
+            if !listed && listing.due(Utc::now()) > WORTH_A_LISTING {
+                *listing = GcListing {
+                    contended: true,
+                    ..GcListing::default()
+                };
+            }
+        }
+    }
+
+    /// List the gc queue. Where it is `contended`, keep only the due jobs from a
+    /// random one on: the loops list again at their end.
+    async fn list_gc(&self, contended: bool) -> Result<GcListing, Error> {
+        let listed_at = Instant::now();
+        let mut keys = self.list_pending(Queue::Gc, MAX_SCAN).await?;
+        keys.retain(|key| parse_not_before(key).is_some());
+        let mut listing = GcListing {
+            keys: keys.into(),
+            listed_at: Some(listed_at),
+            contended: false,
+        };
+        if contended {
+            listing.keys.truncate(listing.due(Utc::now()));
+            let skipped = jitter_below(listing.keys.len() as u64);
+            listing.keys.drain(..usize::try_from(skipped).unwrap_or(0));
+        }
+        Ok(listing)
+    }
+
+    /// Show the loops of this process a gc job that it queued itself. The next
+    /// listing has those due later than that, or than all the listing holds.
+    async fn add_to_listing(&self, queue: Queue, storage_key: String, due: DateTime<Utc>) {
+        let wait = (due - Utc::now()).to_std().unwrap_or_default();
+        if queue != Queue::Gc || wait > GC_LISTING_LIFETIME {
+            return;
+        }
+        let keys = &mut self.gc_listing.lock().await.keys;
+        if let Err(at) = keys.binary_search(&storage_key)
+            && at < keys.len()
+        {
+            keys.insert(at, storage_key);
+        }
+    }
+
+    /// Claim the pending job `storage_key`, `None` when it is gone or another
+    /// worker has it. One won from a lapsed claim is failed over instead of run.
+    async fn try_claim_key(
+        &self,
+        queue: Queue,
+        storage_key: String,
+    ) -> Result<Option<ClaimedJob>, Error> {
+        let Some(reservation) = self.reserve(&storage_key).await else {
+            return Ok(None);
+        };
+        let Some(envelope) = self.read_claimable(queue, &storage_key).await? else {
+            return Ok(None);
+        };
+        if let Some(claim) = self.try_claim(&envelope.lock_key, reservation).await? {
+            // Re-read under the claim: another worker may have completed this
+            // job between the first read and the claim, and re-running the
+            // stale envelope could dead-letter a finished job.
+            let envelope = match self.read_claimable(queue, &storage_key).await {
+                Ok(Some(envelope)) => envelope,
+                result => {
+                    self.release_claim(claim).await;
+                    result?;
+                    return Ok(None);
+                }
+            };
+            // Claiming while the index still points here would coalesce every
+            // same-`lock_key` enqueue into this job for the whole execution
+            // and drop its write, so leave the job for the next scan.
+            if let Err(e) = self.cleanup_index_if_ours(&envelope, &storage_key).await {
+                warn!(
+                    lock_key = %envelope.lock_key,
+                    error = %e,
+                    "Failed to retire dedup index at claim"
+                );
+                self.release_claim(claim).await;
+                return Ok(None);
+            }
+            // The lapsed holder's run never finished: it spends an attempt,
+            // so a job that kills its worker dead-letters.
+            if claim.taken_over {
+                warn!(
+                    lock_key = %envelope.lock_key,
+                    "job queue: took over a lapsed claim; counting its run as a failed attempt"
+                );
+                let claimed = ClaimedJob {
+                    envelope,
+                    storage_key,
+                    claim,
+                };
+                self.fail(
+                    claimed,
+                    "the worker running the job stopped before it finished",
+                )
+                .await?;
+                return Ok(None);
+            }
+            // The collector tells of its many jobs itself, in a line each.
+            if queue != Queue::Gc {
+                debug!(
+                    lock_key = envelope.lock_key.as_str(),
+                    worker_id = self.worker_id.as_str(),
+                    "Claimed job"
+                );
+            }
+            return Ok(Some(ClaimedJob {
+                envelope,
+                storage_key,
+                claim,
+            }));
+        }
+        Ok(None)
     }
 
     /// Mark a claimed job complete: delete its pending file, retire the dedup
@@ -1338,6 +1463,8 @@ impl JobStore {
         let result = rewrite.await;
         self.release_claim(claim).await;
         result?;
+        self.add_to_listing(updated.queue, new_storage_key, next_at)
+            .await;
 
         Ok(next_at)
     }
