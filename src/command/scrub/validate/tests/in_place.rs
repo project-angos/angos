@@ -12,8 +12,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use tokio::time::sleep;
 
 use angos_oci::{Algorithm, Digest, Namespace};
-use angos_storage::Error as StorageError;
 use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
+use angos_storage::{Error as StorageError, ObjectStore};
 
 use super::{push_healthy_image, run_passes};
 use crate::command::maintenance::Error;
@@ -333,6 +333,45 @@ async fn an_audit_leaves_what_is_young() {
         };
         let object = site.store.object_store().clone();
         let store = Arc::new(MetadataStore::new(object, settings));
+        store.switched().await;
+        let site = Site { store, ..site };
+
+        assert_eq!(site.scrub().await, Vec::<String>::new());
+    })
+    .await;
+}
+
+/// Ends the close of a grant at the moment the audit looks at its marker.
+struct EndsCloses(Arc<dyn ObjectStore>);
+
+#[async_trait]
+impl StoreHook for EndsCloses {
+    async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+        match op {
+            StoreOp::Head { key } if key.ends_with(".closing") => self.0.delete(key).await,
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The servers go on deleting while the audit walks, and what they delete is no
+/// repair of its own.
+#[tokio::test]
+async fn an_audit_does_not_report_what_a_server_deletes_meanwhile() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let site = Site::new(case).await;
+        push_healthy_image(case, &site.namespace).await;
+        // The walk lists the marker with its grant, or after that went.
+        let since = Utc::now() - TimeDelta::hours(3);
+        let (closing, id) = site.hold(b"closing", since).await;
+        for digest in [closing, Digest::sha256_of_bytes(b"closed")] {
+            site.put_own(&digest, OwnEntry::Closing(GrantId::Unique(id)))
+                .await;
+        }
+
+        let object = site.store.object_store().clone();
+        let hooked = HookedStore::new(object.clone(), EndsCloses(object));
+        let store = Arc::new(MetadataStore::new(Arc::new(hooked), site.store.settings));
         store.switched().await;
         let site = Site { store, ..site };
 

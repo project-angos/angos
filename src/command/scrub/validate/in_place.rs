@@ -110,17 +110,33 @@ impl Validator {
         digest: &Digest,
         grant: GrantKey,
     ) -> Result<(), Error> {
-        self.emit(match grant {
-            GrantKey::Legacy => Action::RemoveBlobIndexLink {
-                namespace: namespace.clone(),
-                blob: digest.clone(),
-                link: LinkKind::Blob(digest.clone()),
-            },
-            GrantKey::Unique { .. } => Action::InPlace(InPlaceAction::DeleteLeftover {
-                key: grant.path(namespace, digest),
-                reason: "the bytes it grants are gone",
-            }),
-        })
+        match grant {
+            GrantKey::Legacy => {
+                self.emit(Action::RemoveBlobIndexLink {
+                    namespace: namespace.clone(),
+                    blob: digest.clone(),
+                    link: LinkKind::Blob(digest.clone()),
+                })
+                .await
+            }
+            GrantKey::Unique { .. } => {
+                let key = grant.path(namespace, digest);
+                self.delete_leftover(key, "the bytes it grants are gone")
+                    .await
+            }
+        }
+    }
+
+    /// Delete a key that nothing comes back to. One that a server deleted since
+    /// the walk listed it is no defect, and the run must not report it as one.
+    async fn delete_leftover(&self, key: String, reason: &'static str) -> Result<(), Error> {
+        if !self.metadata_exists(&key).await? {
+            return Ok(());
+        }
+        self.emit(Action::InPlace(InPlaceAction::DeleteLeftover {
+            key,
+            reason,
+        }))
         .await
     }
 
@@ -154,11 +170,7 @@ impl Validator {
                 _ => store.key_may_be_in_flight(&key, now).await?,
             };
             if !young {
-                self.emit(Action::InPlace(InPlaceAction::DeleteLeftover {
-                    key,
-                    reason,
-                }))
-                .await?;
+                self.delete_leftover(key, reason).await?;
             }
         }
         Ok(())
@@ -184,7 +196,10 @@ impl Validator {
                     let id = grant.key.id();
                     let marker = OwnEntry::Closing(id);
                     let marker = format!("{}/{marker}", digest.own_namespace_dir(namespace));
-                    if !store.key_may_be_in_flight(&marker, now).await? {
+                    // Gone, it says that the close ended meanwhile.
+                    if !store.key_may_be_in_flight(&marker, now).await?
+                        && self.metadata_exists(&marker).await?
+                    {
                         self.emit(Action::InPlace(InPlaceAction::Collect(GcJob::Close {
                             namespace: namespace.clone(),
                             digest: digest.clone(),
@@ -228,10 +243,7 @@ impl Validator {
         }
         if !store.revision_exists(namespace, &entry.manifest).await? {
             return self
-                .emit(Action::InPlace(InPlaceAction::DeleteLeftover {
-                    key: key.to_string(),
-                    reason: "the manifest it names is not stored",
-                }))
+                .delete_leftover(key.to_string(), "the manifest it names is not stored")
                 .await;
         }
         if !self.claim(&format!("uses:{namespace}:{digest}")).await {
@@ -326,11 +338,8 @@ impl Validator {
         {
             return Ok(());
         }
-        self.emit(Action::InPlace(InPlaceAction::DeleteLeftover {
-            key: key.to_string(),
-            reason: "its namespace holds nothing any more",
-        }))
-        .await
+        self.delete_leftover(key.to_string(), "its namespace holds nothing any more")
+            .await
     }
 
     /// The announcement of a deletion, which its run deletes unless it crashes.
@@ -339,11 +348,8 @@ impl Validator {
         if settings.may_be_in_flight(entry.nonce.created_at(), Utc::now()) {
             return Ok(());
         }
-        self.emit(Action::InPlace(InPlaceAction::DeleteLeftover {
-            key: key.to_string(),
-            reason: "the deletion it announces is over",
-        }))
-        .await
+        self.delete_leftover(key.to_string(), "the deletion it announces is over")
+            .await
     }
 
     /// Delete an undecodable session, which the sweeper cannot tell the age of.
