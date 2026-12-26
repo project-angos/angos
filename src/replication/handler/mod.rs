@@ -4,12 +4,12 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::debug;
 
 use angos_oci::{Digest, Namespace, Reference, Tag};
@@ -385,7 +385,7 @@ impl JobHandler for ReplicationJobHandler {
         let semaphore = self
             .running
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .await
             .entry(downstream.to_owned())
             .or_insert_with(|| Arc::new(Semaphore::new(self.jobs_per_downstream.get())))
             .clone();

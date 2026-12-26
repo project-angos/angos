@@ -628,10 +628,7 @@ async fn a_blob_the_reference_walk_saw_referenced_is_never_reclaimed() {
             .await
             .expect("blob validation");
 
-        let emitted = match sink.lock() {
-            Ok(actions) => actions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let emitted = sink.lock().unwrap();
         assert!(
             !emitted
                 .iter()

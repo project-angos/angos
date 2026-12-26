@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -20,10 +20,10 @@ use angos_storage::{Error as StorageError, ObjectStore};
 use crate::jobs::store::{
     CLAIM_SPREAD, ClaimCheck, ClaimMode, ClaimedJob, CompleteOutcome, DeadLetterRecord, Error,
     FailOutcome, JOBS_ROOT, JobClaim, JobEnvelope, JobQueueConfig, JobStore, LockKey,
-    MAX_REPORTED_PENDING, QueueDepthRefresh, Reservation, STORAGE_KEY_PREFIX_LEN,
-    ensure_claim_support, job_claim_path, job_failed_path, job_lock_key_index_path,
-    job_pending_path, make_storage_key, parse_lock_key_index, parse_not_before,
-    queue_depth_refresh_loop, serialize_lock_key_index, should_cancel_claim,
+    MAX_REPORTED_PENDING, QueueDepthRefresh, STORAGE_KEY_PREFIX_LEN, ensure_claim_support,
+    job_claim_path, job_failed_path, job_lock_key_index_path, job_pending_path, make_storage_key,
+    parse_lock_key_index, parse_not_before, queue_depth_refresh_loop, serialize_lock_key_index,
+    should_cancel_claim,
 };
 use crate::jobs::{JobState, Queue};
 use crate::metrics_provider;
@@ -42,10 +42,7 @@ pub fn claimed_job(
         instance: String::new(),
         lost,
         refresher: spawn(async {}),
-        _reservation: Reservation {
-            in_flight: Arc::default(),
-            storage_key: storage_key.clone(),
-        },
+        _reservation: Arc::default(),
         taken_over: false,
     };
     ClaimedJob {
@@ -716,10 +713,7 @@ struct RecordKeys {
 impl StoreHook for RecordKeys {
     async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
         if let StoreOp::Get { key } | StoreOp::Put { key, .. } = op {
-            self.keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(key.to_string());
+            self.keys.lock().unwrap().push(key.to_string());
         }
         Ok(())
     }
@@ -738,7 +732,7 @@ async fn a_sibling_loop_skips_a_locally_held_job_without_store_io() {
 
     let first = store.claim_one(Queue::Cache).await.expect("claim").claimed;
     let first = first.expect("a job is claimed");
-    let seen = keys.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let seen = keys.lock().unwrap().len();
 
     let second = store.claim_one(Queue::Cache).await.expect("claim").claimed;
     let second = second.expect("the other job is claimed");
@@ -747,13 +741,36 @@ async fn a_sibling_loop_skips_a_locally_held_job_without_store_io() {
         first.envelope.id.clone(),
         job_claim_path(&first.envelope.lock_key),
     ];
-    let touched = keys.lock().unwrap_or_else(PoisonError::into_inner)[seen..]
+    let touched = keys.lock().unwrap()[seen..]
         .iter()
         .any(|key| held.iter().any(|needle| key.contains(needle.as_str())));
     assert!(
         !touched,
         "the second claim must not touch the job a sibling loop holds"
     );
+}
+
+#[tokio::test]
+async fn a_loop_that_ends_or_panics_leaves_its_job_to_its_siblings() {
+    let h = harness();
+    h.store
+        .enqueue(dummy_envelope("cache.ns:sha256:left"))
+        .await
+        .expect("enqueue");
+    for panics in [false, true] {
+        let claimed = h.store.claim_one(Queue::Cache).await.expect("claim");
+        let claimed = claimed.claimed.expect("the job is free");
+        // The claim record would hold the job back until it lapses.
+        let record = job_claim_path(&claimed.envelope.lock_key);
+        h.raw.delete(&record).await.expect("delete the claim");
+        let holder = spawn(async move {
+            let _claimed = claimed;
+            assert!(!panics, "the holder panics");
+        });
+        assert_eq!(holder.await.is_err(), panics);
+    }
+    let last = h.store.claim_one(Queue::Cache).await.expect("claim");
+    assert!(last.claimed.is_some(), "the job is free after the panic");
 }
 
 #[tokio::test]

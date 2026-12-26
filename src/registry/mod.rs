@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{instrument, warn};
 
 pub mod admin;
@@ -101,7 +101,7 @@ impl RegistryConfig {
 }
 
 /// One lock per manifest a pull-through miss or refresh is fetching.
-type ManifestFetches = AsyncMutex<HashMap<(Namespace, Reference), Weak<AsyncMutex<()>>>>;
+type ManifestFetches = Mutex<HashMap<(Namespace, Reference), Weak<Mutex<()>>>>;
 
 pub struct Registry {
     blob_store: Arc<BlobStore>,
@@ -187,7 +187,7 @@ impl Registry {
             config,
             manifest_analyses: Mutex::new(HashMap::new()),
             decodes: Arc::new(Semaphore::new(layers::CONCURRENT_DECODES)),
-            manifest_fetches: AsyncMutex::default(),
+            manifest_fetches: Mutex::default(),
         })
     }
 

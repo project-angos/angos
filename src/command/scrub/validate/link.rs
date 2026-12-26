@@ -30,7 +30,7 @@ impl Validator {
         namespace: &Namespace,
         tag: &Tag,
     ) -> Result<(), Error> {
-        if !self.claim(&format!("tag-entries:{namespace}:{tag}")) {
+        if !self.claim(&format!("tag-entries:{namespace}:{tag}")).await {
             return Ok(());
         }
         self.demote_superseded_entries(namespace, tag).await?;
@@ -116,7 +116,7 @@ impl Validator {
         ) else {
             return Ok(());
         };
-        if !self.claim(&format!("atime-entries:{dir}")) {
+        if !self.claim(&format!("atime-entries:{dir}")).await {
             return Ok(());
         }
         let history = self.metadata_store.settings.pull_history;
@@ -451,7 +451,7 @@ impl Validator {
     /// Emit the namespace's catalog index key when it is missing, once per
     /// namespace per run.
     async fn ensure_catalog(&self, namespace: &Namespace) -> Result<(), Error> {
-        if !self.claim(&format!("catalog:{namespace}")) {
+        if !self.claim(&format!("catalog:{namespace}")).await {
             return Ok(());
         }
         if self

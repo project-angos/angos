@@ -8,11 +8,12 @@
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::pin::pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use argh::FromArgs;
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use tokio::sync::Mutex;
 use tracing::info;
 
 use angos_oci::{Digest, Namespace};
@@ -113,11 +114,8 @@ impl NamespaceChecker for IndexChecker {
                 continue;
             }
             for layer in filesystem_layers(&manifest) {
-                let first = self
-                    .seen
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(self.hasher.hash_one(&layer));
+                let hash = self.hasher.hash_one(&layer);
+                let first = self.seen.lock().await.insert(hash);
                 if !first || !self.enqueue {
                     continue;
                 }
@@ -155,18 +153,12 @@ async fn reclaim_listings(
             if let Some(digest) =
                 parse_layer_key(&key).filter(|digest| !kept.contains(&hasher.hash_one(digest)))
             {
-                found
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(digest);
+                found.lock().await.insert(digest);
             }
         },
     )
     .await?;
-    let unwanted = unwanted
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
-    stream::iter(unwanted.into_iter().map(Ok))
+    stream::iter(unwanted.into_inner().into_iter().map(Ok))
         .try_for_each_concurrent(concurrency, |digest| {
             sink.apply(Action::ReclaimListing(digest))
         })
@@ -184,10 +176,7 @@ async fn check_and_reclaim(
     // `try_for_each_concurrent` takes 0 for no limit.
     let concurrency = concurrency.max(1);
     check::check_namespaces(metadata_store, &checker, sink, concurrency).await?;
-    let kept = checker
-        .seen
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
+    let kept = checker.seen.into_inner();
     reclaim_listings(metadata_store, &kept, &checker.hasher, sink, concurrency).await
 }
 
@@ -250,7 +239,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use serde_json::json;
-    use tokio::sync::Barrier;
+    use tokio::sync::{Barrier, Mutex as AsyncMutex};
     use tokio::time::timeout;
 
     use angos_oci::{Digest, Namespace};
@@ -316,7 +305,7 @@ mod tests {
                 force,
                 enqueue: true,
                 hasher: RandomState::new(),
-                seen: Mutex::new(HashSet::new()),
+                seen: AsyncMutex::default(),
             }
         };
 
@@ -478,7 +467,7 @@ mod tests {
             force: false,
             enqueue: true,
             hasher: RandomState::new(),
-            seen: Mutex::new(HashSet::new()),
+            seen: AsyncMutex::default(),
         };
 
         let sink = PairSink {
