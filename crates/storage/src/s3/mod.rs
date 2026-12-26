@@ -285,7 +285,7 @@ impl ObjectStore for Backend {
         match self.client.put_object_if_not_exists(key, data).await {
             Ok(()) => Ok(true),
             // A 412 means the key was already taken: the create lost, not an error.
-            Err(S3Error::PreconditionFailed) => Ok(false),
+            Err(S3Error::PreconditionFailed { .. }) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }

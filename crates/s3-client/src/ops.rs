@@ -785,7 +785,9 @@ fn classify_error(error: &S3Error) -> Error {
     if error.is_not_found() {
         Error::NotFound(error.to_string())
     } else if error.is_conditional_conflict() {
-        Error::PreconditionFailed
+        Error::PreconditionFailed {
+            replayed: error.replayed,
+        }
     } else if error.is_client_refusal() {
         Error::Rejected(error.to_string())
     } else {
@@ -1153,6 +1155,32 @@ mod tests {
         .await;
     }
 
+    /// A proxy may answer 503 for a write it let through, whose replay then
+    /// meets its own object: only the caller can tell that from another's.
+    #[tokio::test]
+    async fn a_failed_precondition_tells_whether_the_request_was_replayed() {
+        for replayed in [false, true] {
+            let server = MockServer::start().await;
+            if replayed {
+                Mock::given(method("PUT"))
+                    .respond_with(ResponseTemplate::new(503))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(412))
+                .mount(&server)
+                .await;
+
+            let error = fast_retry_backend(&server)
+                .put_object_if_not_exists("object", Bytes::from_static(b"body"))
+                .await
+                .unwrap_err();
+            assert_eq!(error, Error::PreconditionFailed { replayed });
+        }
+    }
+
     /// A 500, 502 or 504 can come from a proxy after the write landed, so a
     /// conditional PUT answered with one is not replayed into a false 412.
     #[tokio::test]
@@ -1480,7 +1508,7 @@ mod tests {
             .expect_err("a conflict that outlasts the retries must surface");
 
         assert!(
-            !matches!(error, Error::PreconditionFailed),
+            !matches!(error, Error::PreconditionFailed { .. }),
             "a 409 does not mean the object exists, got {error:?}"
         );
         assert_retried(&server, "S3 defines a conditional conflict as retry-worthy").await;

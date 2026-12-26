@@ -7,7 +7,12 @@ pub enum Error {
     Configuration(String),
     Io(String),
     NotFound(String),
-    PreconditionFailed,
+    /// `replayed` when the client had sent the request before and was told that it
+    /// did nothing. A proxy can say that of a request it let through, so this one
+    /// may have met its own effect.
+    PreconditionFailed {
+        replayed: bool,
+    },
     /// The backend answered with a refusal no retry can change: a denied
     /// action, a malformed request, a rejected checksum. Separate from
     /// [`Error::Io`] because the backend is healthy, so a run of these must
@@ -21,7 +26,7 @@ impl fmt::Display for Error {
             Error::Configuration(msg) => write!(f, "Configuration error: {msg}"),
             Error::Io(e) => write!(f, "IO error: {e}"),
             Error::NotFound(e) => write!(f, "Not found: {e}"),
-            Error::PreconditionFailed => write!(f, "Precondition failed"),
+            Error::PreconditionFailed { .. } => write!(f, "Precondition failed"),
             Error::Rejected(e) => write!(f, "Rejected: {e}"),
         }
     }

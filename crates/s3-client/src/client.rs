@@ -80,6 +80,8 @@ pub struct S3Error {
     pub status: Option<StatusCode>,
     pub code: Option<String>,
     pub message: String,
+    /// Whether it answers a request that was sent more than once.
+    pub replayed: bool,
 }
 
 impl S3Error {
@@ -88,6 +90,7 @@ impl S3Error {
             status: error.status(),
             code: None,
             message: error.to_string(),
+            replayed: false,
         }
     }
 
@@ -96,6 +99,7 @@ impl S3Error {
             status: None,
             code: Some("Timeout".to_string()),
             message: format!("S3 operation exceeded {}s timeout", duration.as_secs()),
+            replayed: false,
         }
     }
 
@@ -104,6 +108,7 @@ impl S3Error {
             status: None,
             code: Some("Configuration".to_string()),
             message,
+            replayed: false,
         }
     }
 
@@ -126,6 +131,7 @@ impl S3Error {
                 || format!("S3 returned HTTP status {status}"),
                 str::to_string,
             ),
+            replayed: false,
         })
     }
 
@@ -145,6 +151,7 @@ impl S3Error {
                     str::to_string,
                 )
             }),
+            replayed: false,
         })
     }
 
@@ -216,7 +223,8 @@ pub struct SendOpts {
     /// throttle or a conditional conflict. A transport error, or a 500, 502 or
     /// 504 a proxy can answer after the write landed, is returned instead, so
     /// a replay never observes a false `PreconditionFailed` or opens a second
-    /// multipart upload.
+    /// multipart upload. A proxy may answer 503 to one it let through as well,
+    /// so a failure tells whether the request was sent before.
     pub non_idempotent: bool,
 }
 
@@ -524,7 +532,12 @@ impl S3Client {
                         sleep(self.retry_backoff.delay(attempt - 1)).await;
                         attempt += 1;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return Err(S3Error {
+                            replayed: attempt > 1,
+                            ..error
+                        });
+                    }
                 }
             }
         };

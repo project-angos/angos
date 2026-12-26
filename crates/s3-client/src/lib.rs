@@ -90,7 +90,8 @@ impl Backend {
         self.circuit_breaker.check()?;
         let result = op.await;
         match &result {
-            Ok(_) | Err(Error::PreconditionFailed | Error::NotFound(_) | Error::Rejected(_)) => {
+            Ok(_)
+            | Err(Error::PreconditionFailed { .. } | Error::NotFound(_) | Error::Rejected(_)) => {
                 self.circuit_breaker.record_success();
             }
             Err(_) => self.circuit_breaker.record_failure(),
