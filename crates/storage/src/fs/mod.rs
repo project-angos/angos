@@ -17,6 +17,7 @@ use tokio::task::{spawn_blocking, yield_now};
 use tokio_util::io::StreamReader;
 
 use crate::object::verified_move;
+use crate::upload_session::check_length;
 use crate::{
     BoxedReader, ByteStream, Children, ChildrenPage, Error, KeyStream, ObjectMeta, ObjectStore,
     Page,
@@ -77,6 +78,18 @@ impl Backend {
             }
             current = parent.parent();
         }
+    }
+
+    async fn replace(&self, key: &str, data: Bytes, sync: bool) -> Result<(), Error> {
+        let target = self.full_path(key);
+        let final_path = target.clone();
+        write_beside(&target, "atomic_write", move |parent| {
+            staged_file(parent, sync, |file| file.write_all(&data))?
+                .persist(&final_path)
+                .map_err(|e| e.error)?;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -308,16 +321,11 @@ impl ObjectStore for Backend {
     }
 
     async fn put(&self, key: &str, data: Bytes) -> Result<(), Error> {
-        let target = self.full_path(key);
-        let final_path = target.clone();
-        let sync = self.sync_to_disk;
-        write_beside(&target, "atomic_write", move |parent| {
-            staged_file(parent, sync, |file| file.write_all(&data))?
-                .persist(&final_path)
-                .map_err(|e| e.error)?;
-            Ok(())
-        })
-        .await
+        self.replace(key, data, self.sync_to_disk).await
+    }
+
+    async fn put_volatile(&self, key: &str, data: Bytes) -> Result<(), Error> {
+        self.replace(key, data, /* sync= */ false).await
     }
 
     async fn create_if_absent(&self, key: &str, data: Bytes) -> Result<bool, Error> {
@@ -482,13 +490,7 @@ impl ObjectStore for Backend {
         }
         let mut reader = StreamReader::new(body.map_err(IoError::other));
         let written = async_copy(&mut reader, &mut file).await?;
-        if let Some(expected) = len
-            && written != expected
-        {
-            return Err(Error::Backend(format!(
-                "fs upload short body: expected {expected} bytes, got {written}",
-            )));
-        }
+        check_length(len, written)?;
         file.flush().await?;
         // The bytes are the object: a manifest committed over an upload the
         // page cache had not written back would name a truncated blob.

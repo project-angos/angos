@@ -526,7 +526,13 @@ put-settle-verify sequence (with a logged warning) when it is not. A blob upload
 hasher checkpoint) under `v2/repositories/<namespace>/_uploads/<uuid>/`. Each
 chunk first takes a `chunk/<offset>` claim with the same create-if-absent, so of
 two `PATCH` requests at one offset only the first writes and the other answers
-`416 Range Not Satisfiable`;
+`416 Range Not Satisfiable`. A request renews its claim every few seconds, and
+gives it back when it fails. When a connection breaks or a server dies in the
+middle of a chunk, the client goes on at the offset the upload status gives, on
+any server. Its request takes the claim `takeover/<offset>.<n>`: at once when the
+first one was given back, else after it saw for about 20 seconds that nobody
+renews it. What the first request still writes may land late, so `complete` reads
+such an upload back and refuses bytes that do not match the digest;
 `complete` publishes exactly the verified bytes at its content-addressed key as
 an idempotent effect, and a crash mid-promotion leaves a re-drivable state that the caller's
 retry or scrub reconciles. A session with no `session.json` cannot complete, so

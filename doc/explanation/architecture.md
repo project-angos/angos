@@ -152,8 +152,12 @@ v2/
 │   └── {namespace}/
 │       └── _uploads/
 │           └── {uuid}/
+│               ├── chunk/
+│               │   └── {offset}
 │               ├── data
-│               └── session.json
+│               ├── session.json
+│               └── takeover/
+│                   └── {offset}.{n}
 ├── blobs/
 │   └── {algorithm}/
 │       └── {hash_prefix}/

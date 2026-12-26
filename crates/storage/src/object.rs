@@ -30,6 +30,12 @@ pub trait ObjectStore: Send + Sync {
     /// Replaces any existing object atomically.
     async fn put(&self, key: &str, data: Bytes) -> Result<(), Error>;
 
+    /// Like [`Self::put`], for data that is worthless after a crash of the
+    /// machine: the backend need not wait until it is on disk.
+    async fn put_volatile(&self, key: &str, data: Bytes) -> Result<(), Error> {
+        self.put(key, data).await
+    }
+
     async fn delete(&self, key: &str) -> Result<(), Error>;
 
     /// Deletes everything under the directory `prefix`: `tags/v1` never touches

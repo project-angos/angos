@@ -16,6 +16,7 @@ use http_body_util::BodyExt;
 use reqwest::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, empty};
 use uuid::Uuid;
 
 use angos_cache::Config as CacheConfig;
@@ -23,12 +24,13 @@ use angos_oci::header::{DOCKER_CONTENT_DIGEST, DOCKER_UPLOAD_UUID};
 use angos_oci::http_range::RequestRange;
 use angos_oci::request::{
     CompleteUploadRequest, GetBlobRequest, GetManifestRequest, GetReferrersRequest,
+    GetUploadRequest, StartUploadRequest,
 };
 use angos_oci::{
     Descriptor, Digest, Manifest, MediaRange, MediaType, Namespace, Reference, Tag, UploadSessionId,
 };
 use angos_oci_client::RegistryClient;
-use angos_oci_service::{ManifestGet, ManifestWritten};
+use angos_oci_service::{BlobGet, ManifestGet, ManifestWritten, StartUpload};
 use angos_s3_client::Backend as S3HttpBackend;
 use angos_s3_client::test_util::{
     TEST_ACCESS_KEY, TEST_BUCKET, TEST_REGION, TEST_SECRET_KEY, test_endpoint,
@@ -308,6 +310,19 @@ pub fn referrers_request(namespace: &Namespace, subject: &Digest) -> GetReferrer
     }
 }
 
+/// Open an upload session as a client does.
+pub async fn start_upload(registry: &Registry, namespace: &Namespace) -> UploadSessionId {
+    let request = StartUploadRequest {
+        namespace: namespace.clone(),
+        digest_algorithm: None,
+        target: None,
+    };
+    match registry.handle_start_upload(None, request, empty()).await {
+        Ok(StartUpload::Session(session)) => session.session_id,
+        started => panic!("expected an upload session, got {started:?}"),
+    }
+}
+
 /// Upload `content` through the full registry upload state machine, returning
 /// its SHA-256 digest.
 pub async fn upload_blob(registry: &Registry, namespace: &Namespace, content: &[u8]) -> Digest {
@@ -350,6 +365,46 @@ pub async fn drop_inline_body(store: &MetadataStore, namespace: &Namespace, dige
         )
         .await
         .unwrap();
+}
+
+/// How much of an upload the registry says it has.
+pub async fn received(
+    registry: &Registry,
+    namespace: &Namespace,
+    session_id: &UploadSessionId,
+) -> Result<u64, Error> {
+    let request = GetUploadRequest {
+        namespace: namespace.clone(),
+        session_id: session_id.clone(),
+    };
+    Ok(registry.handle_upload_status(request).await?.received)
+}
+
+/// The blob as `namespace` reads it.
+pub async fn stored(
+    registry: &Registry,
+    namespace: &Namespace,
+    digest: &Digest,
+) -> Result<Vec<u8>, Error> {
+    let request = GetBlobRequest {
+        namespace: namespace.clone(),
+        digest: digest.clone(),
+        accepted_types: Vec::new(),
+        range: None,
+    };
+    let served = registry
+        .handle_get_blob(None, request, /* allow_redirect= */ false)
+        .await?;
+    let BlobGet::Content(content) = served else {
+        panic!("no redirect was allowed");
+    };
+    let mut body = Vec::new();
+    content
+        .reader
+        .take(content.total_length)
+        .read_to_end(&mut body)
+        .await?;
+    Ok(body)
 }
 
 /// Test seeding: make each `(link, target)` exist, through the same write the

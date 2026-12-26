@@ -1,11 +1,15 @@
-//! Fault-injection fixtures, exported to other crates by the `test-util`
-//! feature.
+//! Test fixtures, exported to other crates by the `test-util` feature: fault
+//! injection and an in-memory store.
+
+mod memory;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
+
+pub use memory::MemoryStore;
 
 use crate::{
     BoxedReader, ByteStream, ChildrenPage, Error, MultipartUploadPage, ObjectMeta, ObjectStore,
@@ -59,6 +63,42 @@ pub enum StoreOp<'a> {
         key: &'a str,
     },
     ListMultipartUploads,
+}
+
+impl StoreOp<'_> {
+    /// Whether the call may change the store.
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        !matches!(
+            self,
+            StoreOp::Get { .. }
+                | StoreOp::GetStream { .. }
+                | StoreOp::Head { .. }
+                | StoreOp::List { .. }
+                | StoreOp::ListChildren { .. }
+                | StoreOp::ListMultipartUploads
+        )
+    }
+
+    /// The key or prefix that all the call reads or changes is under; `None`
+    /// when no single one is.
+    #[must_use]
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            StoreOp::Get { key }
+            | StoreOp::GetStream { key }
+            | StoreOp::Put { key }
+            | StoreOp::Delete { key }
+            | StoreOp::Head { key }
+            | StoreOp::WriteUpload { key }
+            | StoreOp::CompleteUpload { key }
+            | StoreOp::AbortUpload { key } => Some(key),
+            StoreOp::DeletePrefix { prefix }
+            | StoreOp::List { prefix }
+            | StoreOp::ListChildren { prefix } => Some(prefix),
+            StoreOp::Copy { .. } | StoreOp::ListMultipartUploads => None,
+        }
+    }
 }
 
 /// Runs before every delegated call; an error short-circuits it.

@@ -15,6 +15,8 @@ pub mod content_discovery;
 mod error;
 #[cfg(test)]
 mod event_emission_tests;
+#[cfg(test)]
+mod interrupted_upload_tests;
 pub mod keys;
 pub mod layers;
 pub mod manifest;
