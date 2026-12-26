@@ -7,7 +7,6 @@ mod config;
 mod tool;
 
 pub use config::ScannerConfig;
-use tokio::spawn;
 pub use tool::Scanner;
 
 use std::convert::Infallible;
@@ -28,6 +27,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
+use tokio::spawn;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
