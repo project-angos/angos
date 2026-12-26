@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -36,7 +37,7 @@ use angos_secret::Secret;
 use angos_storage::fs::Backend as StorageFsBackend;
 use angos_storage::s3::Backend as StorageS3Backend;
 use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
-use angos_storage::{Error as StorageError, ObjectStore};
+use angos_storage::{Error as StorageError, ObjectStore, PresignedStore};
 use angos_transport::ResponseBody;
 
 use crate::configuration::RegexPattern;
@@ -95,6 +96,21 @@ pub fn fs_test_stack() -> FsTestStack {
         dir,
         metadata_store,
         blob_store,
+    }
+}
+
+/// Hands out a fixed URL so the redirect fast path runs over any store.
+pub struct FixedPresigner;
+
+#[async_trait]
+impl PresignedStore for FixedPresigner {
+    async fn presign_get(
+        &self,
+        key: &str,
+        _ttl: Duration,
+        _content_type: Option<&str>,
+    ) -> Result<String, StorageError> {
+        Ok(format!("https://presigned.test/{key}"))
     }
 }
 
@@ -321,6 +337,21 @@ pub async fn upload_blob(registry: &Registry, namespace: &Namespace, content: &[
     digest
 }
 
+/// Take the body out of the record of a stored manifest, as 1.14 wrote it.
+pub async fn drop_inline_body(store: &MetadataStore, namespace: &Namespace, digest: &Digest) {
+    let record = store.revision_record(namespace, digest).await.unwrap();
+    let mut record = record.unwrap();
+    record.body = None;
+    store
+        .object_store()
+        .put(
+            &namespace.revision_record_path(digest),
+            Bytes::from(serde_json::to_vec(&record).unwrap()),
+        )
+        .await
+        .unwrap();
+}
+
 /// Test seeding: make each `(link, target)` exist, through the same write the
 /// repair path uses. Batching is a fixture convenience; the store itself only
 /// ever writes one key at a time.
@@ -456,11 +487,22 @@ pub async fn get_manifest(
     match repository.filter(|repository| repository.is_pull_through()) {
         Some(upstream) => {
             registry
-                .get_cached_manifest(upstream, &request, is_tag_immutable, client)
+                .get_cached_manifest(
+                    upstream,
+                    &request,
+                    is_tag_immutable,
+                    /* may_redirect= */ false,
+                    client,
+                )
                 .await
         }
         None => registry
-            .get_local_manifest(namespace, &request.reference, client)
+            .get_local_manifest(
+                namespace,
+                &request.reference,
+                /* may_redirect= */ false,
+                client,
+            )
             .await
             .map_err(|error| hosted_manifest_error(namespace, &request.reference, error)),
     }
@@ -757,18 +799,19 @@ pub fn angos_report(subject: &Digest, created: &str) -> (Vec<u8>, Descriptor) {
     (body, descriptor)
 }
 
-/// Seed a config blob, a layer blob, a manifest referencing both, and a `v1`
-/// tag link under `namespace`, returning the (manifest, config, layer) digests.
+/// Push a config blob, a layer blob and a manifest naming both to `namespace`
+/// as `v1`, returning the (manifest, config, layer) digests.
 pub async fn seed_manifest(
-    blob_store: &BlobStore,
-    metadata_store: &MetadataStore,
+    blob_store: &Arc<BlobStore>,
+    metadata_store: &Arc<MetadataStore>,
     namespace: &Namespace,
 ) -> (Digest, Digest, Digest) {
+    let registry = create_test_registry(blob_store.clone(), metadata_store.clone());
     let config_bytes = br#"{"config":true}"#.to_vec();
     let layer_bytes = b"layer-bytes".to_vec();
 
-    let config_digest = put_blob_direct(blob_store, &config_bytes).await;
-    let layer_digest = put_blob_direct(blob_store, &layer_bytes).await;
+    let config_digest = upload_blob(&registry, namespace, &config_bytes).await;
+    let layer_digest = upload_blob(&registry, namespace, &layer_bytes).await;
 
     let manifest = json!({
         "schemaVersion": 2,
@@ -784,31 +827,10 @@ pub async fn seed_manifest(
             "size": layer_bytes.len(),
         }],
     });
-    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
-    let manifest_digest = put_blob_direct(blob_store, &manifest_bytes).await;
-
-    seed_links(
-        metadata_store,
-        namespace,
-        &[
-            (
-                LinkKind::Tag(Tag::try_new("v1").unwrap()),
-                manifest_digest.clone(),
-            ),
-            (
-                LinkKind::ReferencedBy(manifest_digest.clone()),
-                config_digest.clone(),
-            ),
-            (
-                LinkKind::ReferencedBy(manifest_digest.clone()),
-                layer_digest.clone(),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
-
-    (manifest_digest, config_digest, layer_digest)
+    let tag = Reference::Tag(Tag::try_new("v1").unwrap());
+    let body = manifest.to_string();
+    let pushed = put_manifest_direct(&registry, namespace, &tag, None, body.as_bytes()).await;
+    (pushed.unwrap().digest, config_digest, layer_digest)
 }
 
 /// The value of `name` on a served response, panicking when absent: a test

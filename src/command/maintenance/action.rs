@@ -54,6 +54,12 @@ pub enum Action {
         blob: Digest,
         link: LinkKind,
     },
+    /// Write the body of a manifest, which its record holds, back to where
+    /// versions before 1.15 read it.
+    RestoreManifestBody {
+        namespace: Namespace,
+        digest: Digest,
+    },
     /// Re-add a blob-index grant missing for a manifest that still references
     /// the blob; re-inserting a present link is a no-op.
     GrantBlobIndexLink {
@@ -199,6 +205,10 @@ impl fmt::Display for Action {
             } => write!(
                 f,
                 "remove invalid link from blob index '{namespace}/{blob}': '{link}'"
+            ),
+            Action::RestoreManifestBody { namespace, digest } => write!(
+                f,
+                "write the body of manifest '{namespace}@{digest}' back to the blob store"
             ),
             Action::GrantBlobIndexLink {
                 namespace,

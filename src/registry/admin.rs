@@ -33,6 +33,7 @@ use crate::configuration::global::NamespaceCounts;
 use crate::jobs::store::{Error as JobStoreError, parse_not_before};
 use crate::jobs::{JobState, Queue};
 use crate::registry::content_discovery::DEFAULT_PAGE_SIZE;
+use crate::registry::manifest::read_manifest_body;
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry};
 use crate::scan::SCAN_ANNOTATION_PREFIX;
@@ -537,7 +538,7 @@ impl Registry {
             self.build_digest_to_tags_map(namespace),
             self.metadata_store.collect_referrers(namespace),
         )?;
-        let analyses = self.analyze_revisions(&revisions).await;
+        let analyses = self.analyze_revisions(namespace, &revisions).await;
         let inputs = ListingInputs {
             revisions,
             digest_to_tags,
@@ -816,6 +817,7 @@ impl Registry {
     /// left out and uncached, so the next listing retries it.
     async fn analyze_revisions(
         &self,
+        namespace: &Namespace,
         revisions: &[Digest],
     ) -> HashMap<Digest, Arc<ManifestAnalysis>> {
         let mut analyses = HashMap::with_capacity(revisions.len());
@@ -834,7 +836,9 @@ impl Registry {
 
         let read: Vec<(Digest, Arc<ManifestAnalysis>)> = stream::iter(unread)
             .map(|digest| async move {
-                let body = self.blob_store.read(&digest).await.ok()?;
+                let (metadata_store, blob_store) = (&self.metadata_store, &self.blob_store);
+                let body = read_manifest_body(metadata_store, blob_store, namespace, &digest);
+                let body = body.await.ok()?;
                 let manifest = Manifest::from_slice(&body).ok()?;
                 Some((digest, Arc::new(analyze_manifest(&manifest, body.len()))))
             })

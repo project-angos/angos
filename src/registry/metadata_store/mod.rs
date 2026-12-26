@@ -23,7 +23,7 @@ mod blob_index;
 mod catalog;
 mod gc;
 mod listing;
-mod record;
+pub mod record;
 pub mod tag;
 
 pub use access_time::AccessEntry;
@@ -244,7 +244,8 @@ impl MetadataStore {
                 self.put_tag_entry(namespace, tag, target, None).await?;
             }
             LinkKind::Digest(digest) => {
-                self.put_revision(namespace, digest, None, None).await?;
+                self.put_revision(namespace, digest, None, None, None)
+                    .await?;
             }
             LinkKind::Referrer { subject, referrer } => {
                 self.put_referrer(namespace, subject, referrer, None)
@@ -350,7 +351,7 @@ mod tests {
             let recorded =
                 MediaType::try_new("application/vnd.docker.distribution.manifest.v2+json").unwrap();
 
-            m.put_revision(&namespace, &digest, Some(recorded.clone()), None)
+            m.put_revision(&namespace, &digest, Some(recorded.clone()), None, None)
                 .await
                 .unwrap();
             let revision = m

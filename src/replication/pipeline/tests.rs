@@ -21,14 +21,15 @@ use crate::registry::blob_store::BlobStore;
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::test_utils::{
-    FsTestStack, downstream_client, fs_test_stack, media_type, put_blob_direct, test_downstream,
+    FsTestStack, downstream_client, fs_test_stack, media_type, put_blob_direct, seed_manifest,
+    test_downstream,
 };
 use crate::replication::pipeline::{
     MAX_INDEX_DEPTH, PushContext, PushOutcome, delete_manifest, push_blobs, push_manifest,
     push_one_blob, upload_into_session,
 };
 use crate::replication::{Error, ReplicationDownstream};
-use crate::test_fixtures::mocks::mount_blob_upload_accepted;
+use crate::test_fixtures::mocks::{mount_blob_upload_accepted, mount_blobs_present};
 
 const NAMESPACE: &str = "nginx";
 
@@ -1378,6 +1379,7 @@ async fn push_index_recovers_typeless_child_content_type_from_link() {
             &child_digest.clone(),
             Some(media_type(OCI_MANIFEST_MEDIA_TYPE)),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1416,6 +1418,40 @@ async fn push_index_recovers_typeless_child_content_type_from_link() {
     .expect("a typeless child must recover its Content-Type and the index must land");
 
     drop(mock_server);
+}
+
+/// The copy at the digest path is for 1.14 alone.
+#[tokio::test]
+async fn an_index_child_is_read_from_its_record() {
+    metrics_provider::initialize_metrics();
+    let mock_server = MockServer::start().await;
+    let stack = fs_test_stack();
+    let (blob_store, metadata_store) = (&stack.blob_store, &stack.metadata_store);
+    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let (image, config, layer) = seed_manifest(blob_store, metadata_store, &namespace).await;
+    blob_store.delete_blob(&image).await.unwrap();
+    let index = json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX_MEDIA_TYPE,
+        "manifests": [{
+            "mediaType": OCI_MANIFEST_MEDIA_TYPE,
+            "digest": image,
+            "size": 1,
+        }],
+    });
+    let index = index.to_string().into_bytes();
+    let digest = Digest::sha256_of_bytes(&index);
+
+    let tag = Tag::try_new("v2").unwrap();
+    mount_blobs_present(&mock_server, NAMESPACE, &[&config, &layer]).await;
+    mount_manifest_put(&mock_server, NAMESPACE, &image.to_string(), &image).await;
+    mount_manifest_put(&mock_server, NAMESPACE, tag.as_ref(), &digest).await;
+
+    let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
+    let ctx = push_context(&downstream, blob_store, metadata_store, &namespace);
+    push_manifest(&ctx, &digest, Some(&tag), index)
+        .await
+        .unwrap();
 }
 
 /// A body that can never parse is terminal: reporting it as `Internal` would

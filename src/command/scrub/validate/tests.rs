@@ -893,6 +893,48 @@ async fn delete_unknown_removes_aliens_without_quarantining() {
     .await;
 }
 
+/// 1.14 takes a manifest without a body for lost, and deletes it.
+#[tokio::test]
+async fn a_missing_manifest_body_comes_back_from_the_record() {
+    for_each_backend(async |test_case| {
+        let namespace = Namespace::try_new("test-repo/no-body").unwrap();
+        let (manifest, ..) = push_healthy_image(test_case, &namespace).await;
+        let blob_store = test_case.blob_store();
+        let body = blob_store.read(&manifest).await.unwrap();
+        blob_store.delete_blob(&manifest).await.unwrap();
+
+        scrub_apply(test_case).await;
+
+        assert_eq!(blob_store.read(&manifest).await.unwrap(), body);
+        let tag = LinkKind::Tag(Tag::try_new("v1").unwrap());
+        let tagged = test_case.metadata_store().read_link(&namespace, &tag).await;
+        assert_eq!(tagged.unwrap().target, manifest);
+        let actions = scrub_capture(test_case).await;
+        assert!(actions.is_empty(), "{actions:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_recreated_record_holds_its_manifest() {
+    for_each_backend(async |test_case| {
+        let namespace = Namespace::try_new("test-repo/no-record").unwrap();
+        let (manifest, ..) = push_healthy_image(test_case, &namespace).await;
+        let store = test_case.metadata_store();
+        store.delete_revision(&namespace, &manifest).await.unwrap();
+
+        scrub_apply(test_case).await;
+
+        let body = test_case.blob_store().read(&manifest).await.unwrap();
+        let record = store.revision_record(&namespace, &manifest).await;
+        let inline = record.unwrap().unwrap().body.unwrap();
+        assert_eq!(inline.as_bytes(), body);
+        let actions = scrub_capture(test_case).await;
+        assert!(actions.is_empty(), "{actions:?}");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn corrupt_job_record_is_deleted_and_valid_one_kept() {
     for_each_backend(async |test_case| {

@@ -204,6 +204,19 @@ impl BlobStore {
         Ok(body)
     }
 
+    /// The bytes of the manifest `digest`: those its record holds `inline`, or
+    /// at the digest path, where 1.14 stored them.
+    pub async fn manifest_body(
+        &self,
+        digest: &Digest,
+        inline: Option<String>,
+    ) -> Result<Vec<u8>, Error> {
+        match inline {
+            Some(body) => Ok(body.into_bytes()),
+            None => self.read(digest).await,
+        }
+    }
+
     #[instrument(skip(self))]
     pub async fn size(&self, digest: &Digest) -> Result<u64, Error> {
         let size = self

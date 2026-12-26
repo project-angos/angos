@@ -52,6 +52,8 @@ async fn a_scan_job_attaches_one_report_and_reruns_as_a_no_op() {
     let namespace = Namespace::try_new("apps/web").unwrap();
     let (image, _config, _layer) =
         seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
+    // Only 1.14 needs this copy of the manifest: its record holds the body.
+    stack.blob_store.delete_blob(&image).await.unwrap();
 
     let scanner = MockServer::start().await;
     Mock::given(method("POST"))
@@ -79,7 +81,8 @@ async fn a_scan_job_attaches_one_report_and_reruns_as_a_no_op() {
         1,
         "one SARIF referrer must hang off the image"
     );
-    let report = read_manifest(&stack.blob_store, &reports[0].digest)
+    let (metadata_store, blob_store) = (&stack.metadata_store, &stack.blob_store);
+    let report = read_manifest(metadata_store, blob_store, &namespace, &reports[0].digest)
         .await
         .unwrap()
         .unwrap();

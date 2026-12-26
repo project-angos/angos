@@ -104,7 +104,9 @@ impl NamespaceChecker for IndexChecker {
         let mut revisions = pin!(self.metadata_store.stream_revisions(namespace));
         while let Some(digest) = revisions.next().await {
             let digest = digest?;
-            let Some(manifest) = read_manifest(&self.blob_store, &digest).await? else {
+            let Some(manifest) =
+                read_manifest(&self.metadata_store, &self.blob_store, namespace, &digest).await?
+            else {
                 continue;
             };
             if !rankings
@@ -281,15 +283,8 @@ mod tests {
         let namespace = Namespace::try_new("apps/web").unwrap();
         let (image, _, layer) =
             seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
-        // The walk is over revision records, which the seed helper leaves to
-        // the push path.
-        seed_links(
-            &stack.metadata_store,
-            &namespace,
-            &[(LinkKind::Digest(image.clone()), image.clone())],
-        )
-        .await
-        .unwrap();
+        // Only 1.14 needs this copy of the manifest: its record holds the body.
+        stack.blob_store.delete_blob(&image).await.unwrap();
         let checker = |force: bool, indexes: bool| {
             let mut repository = repository_with_replication("apps", Vec::new());
             repository.index = indexes.then(|| {

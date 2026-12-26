@@ -9,7 +9,6 @@ use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::join;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 use tracing::{debug, error, instrument, warn};
@@ -26,7 +25,8 @@ use crate::jobs::Queue;
 use crate::layer;
 use crate::policy::ImagePolicy;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::metadata_store::{LinkKind, LinkMetadata};
+use crate::registry::metadata_store::record::RevisionRecord;
+use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::{Error, Registry, Repository, record_pull_through, repository_name};
 use crate::replication::{
     ReplicationDownstream, ReplicationJob, ReplicationTarget, build_envelope,
@@ -133,15 +133,36 @@ where
     Ok(request_body)
 }
 
-/// The manifest stored at `digest`. `Ok(None)` when the blob is absent, too
-/// large to be a manifest, or does not parse; a backend fault propagates
-/// instead, so a caller cascading a delete cannot mistake an outage for a
-/// manifest with no children.
-pub async fn read_manifest(
+/// The bytes of `namespace`'s manifest `digest`: those in its record, or at the
+/// digest path for a manifest that 1.14 stored.
+pub async fn read_manifest_body(
+    metadata_store: &MetadataStore,
     blob_store: &BlobStore,
+    namespace: &Namespace,
+    digest: &Digest,
+) -> Result<Vec<u8>, Error> {
+    let record = metadata_store.revision_record(namespace, digest).await?;
+    let inline = record.and_then(|record| record.body);
+    blob_store.manifest_body(digest, inline).await
+}
+
+/// `namespace`'s manifest `digest`, parsed. `Ok(None)` in the cases that
+/// [`parse_stored`] names.
+pub async fn read_manifest(
+    metadata_store: &MetadataStore,
+    blob_store: &BlobStore,
+    namespace: &Namespace,
     digest: &Digest,
 ) -> Result<Option<Manifest>, Error> {
-    match blob_store.read(digest).await {
+    parse_stored(read_manifest_body(metadata_store, blob_store, namespace, digest).await)
+}
+
+/// The manifest that reading a stored body gave. `Ok(None)` when the body is
+/// absent, too large to be a manifest, or does not parse; a backend fault
+/// propagates instead, so a caller cascading a delete cannot mistake an outage
+/// for a manifest with no children.
+pub fn parse_stored(body: Result<Vec<u8>, Error>) -> Result<Option<Manifest>, Error> {
+    match body {
         Ok(body) => Ok(Manifest::from_slice(&body).ok()),
         Err(Error::BlobUnknown | Error::ManifestBodyTooLarge { .. }) => Ok(None),
         Err(e) => Err(e),
@@ -438,52 +459,76 @@ impl Registry {
             .await
     }
 
+    /// The digest `reference` stands for in `namespace`, whose manifest may be
+    /// gone.
+    async fn resolve_reference(
+        &self,
+        namespace: &Namespace,
+        reference: &Reference,
+    ) -> Result<Digest, Error> {
+        match reference {
+            Reference::Digest(digest) => Ok(digest.clone()),
+            Reference::Tag(tag) => Ok(self
+                .metadata_store
+                .resolve_tag(namespace, tag)
+                .await?
+                .target),
+        }
+    }
+
+    /// The record of a manifest `namespace` stores. Without one the manifest is
+    /// gone, even if a tag still points at it or its bytes wait for the
+    /// collector.
+    async fn stored_manifest(
+        &self,
+        namespace: &Namespace,
+        digest: &Digest,
+    ) -> Result<RevisionRecord, Error> {
+        self.metadata_store
+            .revision_record(namespace, digest)
+            .await?
+            .ok_or(Error::ManifestUnknown)
+    }
+
     async fn head_local_manifest(
         &self,
         namespace: &Namespace,
         reference: &Reference,
     ) -> Result<ManifestDescriptor, Error> {
-        let blob_link = LinkKind::from(reference);
-        // Stamped by the caller once the metadata is actually served: a HEAD
-        // that falls through to an upstream refresh is stamped by that path.
-        let link = self.metadata_store.read_link(namespace, &blob_link).await?;
-        let revision = self
-            .probe_revision_for_tag(namespace, reference, &link.target)
-            .await?;
-
-        // A missing body is a genuine 404; a backend fault is not, and must not
-        // reach the client as a deleted manifest.
-        let size = self
-            .blob_store
-            .size(&link.target)
-            .await
-            .map_err(|error| match error {
-                Error::NotFound | Error::BlobUnknown => Error::ManifestUnknown,
-                other => {
-                    error!(
-                        "Failed to read manifest body size for {namespace}:{reference}: {other}"
-                    );
-                    other
-                }
-            })?;
-
+        let digest = self.resolve_reference(namespace, reference).await?;
+        let record = self.stored_manifest(namespace, &digest).await?;
+        let length = match &record.body {
+            Some(body) => body.len() as u64,
+            // A missing body is a genuine 404; a backend fault is not, and must
+            // not reach the client as a deleted manifest.
+            None => self
+                .blob_store
+                .size(&digest)
+                .await
+                .map_err(|error| match error {
+                    Error::NotFound | Error::BlobUnknown => Error::ManifestUnknown,
+                    other => other,
+                })?,
+        };
         Ok(ManifestDescriptor {
-            digest: link.target,
-            media_type: revision.map_or(link.media_type, |r| r.media_type),
-            length: size,
+            digest,
+            media_type: record.media_type,
+            length,
         })
     }
 
     /// GET on a pull-through namespace: the cached manifest while it is
     /// current, else the upstream's, stored on the way out. A mutable tag is
     /// checked against the upstream first, and served as cached when no
-    /// upstream is available to check or refetch it.
+    /// upstream is available to check or refetch it. `may_redirect` is
+    /// [`Self::read_local_manifest`]'s.
     #[instrument(skip(upstream))]
     pub async fn get_cached_manifest(
         &self,
         upstream: &Repository,
         request: &GetManifestRequest,
         is_tag_immutable: bool,
+        may_redirect: bool,
         client: &EventActor,
     ) -> Result<ManifestGet, Error> {
         let GetManifestRequest {
@@ -491,7 +536,9 @@ impl Registry {
             reference,
             ..
         } = request;
-        let local = self.read_local_manifest(namespace, reference).await;
+        let local = self
+            .read_local_manifest(namespace, reference, may_redirect)
+            .await;
         let serveable = serveable_cached(local, async |body| {
             needs_upstream_pull(
                 upstream,
@@ -542,7 +589,10 @@ impl Registry {
             }
         };
         let _turn = timeout(SHARED_FETCH_WAIT, fetch_lock.lock()).await;
-        if let Ok(local) = self.read_local_manifest(namespace, reference).await
+        let local = self
+            .read_local_manifest(namespace, reference, /* may_redirect= */ false)
+            .await;
+        if let Ok(local) = local
             && Some(local.digest()) != replaced
         {
             return Ok(local);
@@ -600,64 +650,57 @@ impl Registry {
         })
     }
 
+    /// GET on a hosted namespace.
     pub async fn get_local_manifest(
         &self,
         namespace: &Namespace,
         reference: &Reference,
+        may_redirect: bool,
         client: &EventActor,
     ) -> Result<ManifestGet, Error> {
-        let manifest = self.read_local_manifest(namespace, reference).await?;
+        let manifest = self
+            .read_local_manifest(namespace, reference, may_redirect)
+            .await?;
         self.record_manifest_pull(namespace, &LinkKind::from(reference), client)
             .await?;
         Ok(manifest)
     }
 
-    /// The stored manifest `reference` names, read without recording a pull.
+    /// The stored manifest `reference` names, read from its record without
+    /// recording a pull. Only the body of one that 1.14 stored is read from the
+    /// blob store, or by the client itself where `may_redirect` lets it and the
+    /// record has the media type to serve it by: sending it there for a body
+    /// already read would cost it a round trip.
     async fn read_local_manifest(
         &self,
         namespace: &Namespace,
         reference: &Reference,
+        may_redirect: bool,
     ) -> Result<ManifestGet, Error> {
-        let link = self
-            .metadata_store
-            .read_link(namespace, &LinkKind::from(reference))
-            .await?;
-
-        // A tag entry can outlive its manifest, whose bytes wait for the
-        // collector, so a tag resolving to a deleted revision must read as
-        // gone; the probe runs alongside the body read.
-        let (revision, content) = join!(
-            self.probe_revision_for_tag(namespace, reference, &link.target),
-            self.blob_store.read(&link.target),
-        );
-        Ok(ManifestGet::Content {
-            digest: link.target,
-            media_type: revision?.map_or(link.media_type, |r| r.media_type),
-            bytes: content?,
-        })
-    }
-
-    /// The revision's metadata when `reference` is a tag, which also supplies
-    /// the served media type (tag resolution carries none). `None` for a digest
-    /// reference, `Err(ManifestUnknown)` when the tag's revision is gone.
-    async fn probe_revision_for_tag(
-        &self,
-        namespace: &Namespace,
-        reference: &Reference,
-        target: &Digest,
-    ) -> Result<Option<LinkMetadata>, Error> {
-        if !matches!(reference, Reference::Tag(_)) {
-            return Ok(None);
-        }
-        match self
-            .metadata_store
-            .read_link(namespace, &LinkKind::Digest(target.clone()))
-            .await
+        let digest = self.resolve_reference(namespace, reference).await?;
+        let RevisionRecord {
+            media_type, body, ..
+        } = self.stored_manifest(namespace, &digest).await?;
+        if body.is_none()
+            && may_redirect
+            && let Some(media_type) = &media_type
+            && let Ok(Some(location)) = self
+                .blob_store
+                .presigned_url(&digest, Some(media_type.as_ref()))
+                .await
         {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(Error::NotFound) => Err(Error::ManifestUnknown),
-            Err(e) => Err(e),
+            return Ok(ManifestGet::Redirect {
+                digest,
+                media_type: Some(media_type.clone()),
+                location,
+            });
         }
+        let bytes = self.blob_store.manifest_body(&digest, body).await?;
+        Ok(ManifestGet::Content {
+            digest,
+            media_type,
+            bytes,
+        })
     }
 
     pub async fn store_manifest(
@@ -823,8 +866,11 @@ impl Registry {
             })
             .await?;
 
+        // JSON has to be UTF-8, but no parser insists on it: a manifest that is
+        // not stays in the blob store alone.
+        let inline = str::from_utf8(keys.body).ok().map(str::to_owned);
         let digest_moved = store
-            .put_revision(namespace, digest, keys.media_type, keys.authored_at)
+            .put_revision(namespace, digest, keys.media_type, keys.authored_at, inline)
             .await?;
 
         if let Some(subject) = keys.subject {
@@ -890,10 +936,21 @@ impl Registry {
         // referrer record nor the delete job can name its subject. A faulted
         // read aborts the delete before anything is written.
         let subject = match reference {
-            Reference::Digest(digest) => read_manifest(&self.blob_store, digest)
-                .await?
-                .and_then(|manifest| manifest.subject)
-                .map(|subject| subject.digest),
+            Reference::Digest(digest) => {
+                let inline = match self.metadata_store.revision_record(namespace, digest).await {
+                    Ok(record) => record.and_then(|record| record.body),
+                    // It goes all the same, and what the digest path has of it
+                    // may still tell what it named.
+                    Err(Error::Corrupt(e)) => {
+                        warn!("Deleting the manifest {digest} of '{namespace}' unread: {e}");
+                        None
+                    }
+                    Err(e) => return Err(e),
+                };
+                parse_stored(self.blob_store.manifest_body(digest, inline).await)?
+                    .and_then(|manifest| manifest.subject)
+                    .map(|subject| subject.digest)
+            }
             Reference::Tag(_) => None,
         };
 
@@ -1021,45 +1078,6 @@ impl Registry {
         Ok(existed_before)
     }
 
-    /// Short-circuits a GET by digest into a presigned redirect from the
-    /// revision record alone, without reading the manifest blob. Only a digest
-    /// can: a tag resolves from entry names, which record no media type.
-    /// `Ok(None)` when the record holds no `media_type` or the blob store
-    /// produces no URL, so the caller falls through to the body-loading path;
-    /// an unrecordable pull is an error, since by then the redirect is the
-    /// served response.
-    async fn try_redirect_via_link(
-        &self,
-        namespace: &Namespace,
-        digest: &Digest,
-        client: &EventActor,
-    ) -> Result<Option<ManifestGet>, Error> {
-        let blob_link = LinkKind::Digest(digest.clone());
-        // Read without stamping: this probe abandons the redirect on a backend
-        // that presigns nothing, and an abandoned probe is not a pull.
-        let Ok(link) = self.metadata_store.read_link(namespace, &blob_link).await else {
-            return Ok(None);
-        };
-        let Some(media_type) = link.media_type else {
-            return Ok(None);
-        };
-        let Ok(Some(presigned_url)) = self
-            .blob_store
-            .presigned_url(&link.target, Some(media_type.as_ref()))
-            .await
-        else {
-            return Ok(None);
-        };
-        self.record_manifest_pull(namespace, &blob_link, client)
-            .await?;
-
-        Ok(Some(ManifestGet::Redirect {
-            digest: link.target,
-            media_type: Some(media_type),
-            location: presigned_url,
-        }))
-    }
-
     /// `GET /v2/<name>/manifests/<reference>`: the manifest or a presigned
     /// redirect to it, then a `manifest.pull` event for the served digest. The
     /// redirect needs the caller's consent (a client opts out with
@@ -1081,23 +1099,18 @@ impl Registry {
             reference,
             ..
         } = &request;
-        // A digest cannot move, upstream or not, so its record alone can answer.
-        let redirect = match reference {
-            Reference::Digest(digest) if allow_redirect && self.config.redirect.manifest => {
-                self.try_redirect_via_link(namespace, digest, client)
-                    .await?
-            }
-            _ => None,
-        };
-        let response = match (redirect, repository.filter(|r| r.is_pull_through())) {
-            (Some(response), _) => response,
-            (None, Some(upstream)) => {
+        // Only what a digest names is sure to be what the client gets there.
+        let may_redirect = allow_redirect
+            && self.config.redirect.manifest
+            && matches!(reference, Reference::Digest(_));
+        let response = match repository.filter(|r| r.is_pull_through()) {
+            Some(upstream) => {
                 let is_tag_immutable = self.is_reference_immutable(repository, reference);
-                self.get_cached_manifest(upstream, &request, is_tag_immutable, client)
+                self.get_cached_manifest(upstream, &request, is_tag_immutable, may_redirect, client)
                     .await?
             }
-            (None, None) => self
-                .get_local_manifest(namespace, reference, client)
+            None => self
+                .get_local_manifest(namespace, reference, may_redirect, client)
                 .await
                 .map_err(|error| hosted_manifest_error(namespace, reference, error))?,
         };
@@ -1463,6 +1476,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use angos_cache::Config as CacheConfig;
+    use angos_extension_service::RevisionSelection;
     use angos_oci::header::{DOCKER_CONTENT_DIGEST, OCI_TAG};
     use angos_oci::request::{DeleteBlobRequest, PutManifestRequest};
     use angos_oci::response::REPLICATION_SUPERSEDED_CODE;
@@ -1476,10 +1490,11 @@ mod tests {
     use crate::registry::metadata_store::LinkKind;
     use crate::registry::repository::Config as RepositoryConfig;
     use crate::registry::test_utils::{
-        FSRegistryTestCase, RegistryTestCase, create_test_registry,
-        create_test_registry_recording_pulls, create_test_registry_with, drop_links,
-        for_each_backend, get_blob, get_manifest, metadata_store_over, put_manifest_direct,
-        response_body, response_digest, response_header, upload_blob,
+        FSRegistryTestCase, FixedPresigner, RegistryTestCase, create_test_registry,
+        create_test_registry_recording_pulls, create_test_registry_with, drop_inline_body,
+        drop_links, for_each_backend, get_blob, get_manifest, metadata_store_over,
+        put_manifest_direct, referrers_request, response_body, response_digest, response_header,
+        upload_blob,
     };
     use crate::registry::{Error, Registry};
     use crate::test_fixtures::client::test_client_config;
@@ -1620,6 +1635,185 @@ mod tests {
             &layer_digest,
             layer_content.len(),
         )
+    }
+
+    async fn pull(
+        registry: &Registry,
+        namespace: &Namespace,
+        reference: &Reference,
+    ) -> ManifestGet {
+        let request = GetManifestRequest {
+            namespace: namespace.clone(),
+            reference: reference.clone(),
+            accepted_types: Vec::new(),
+        };
+        registry
+            .handle_get_manifest(None, request, /* allow_redirect= */ true)
+            .await
+            .unwrap()
+    }
+
+    /// The size a `HEAD` tells, after a `GET` that gives `manifest` itself.
+    async fn check_pull(
+        registry: &Registry,
+        namespace: &Namespace,
+        reference: &Reference,
+        manifest: &[u8],
+    ) {
+        let ManifestGet::Content { bytes, .. } = pull(registry, namespace, reference).await else {
+            panic!("{reference} is a redirect");
+        };
+        assert_eq!(bytes, manifest, "{reference}");
+        let request = HeadManifestRequest {
+            namespace: namespace.clone(),
+            reference: reference.clone(),
+            accepted_types: Vec::new(),
+        };
+        let told = registry.handle_head_manifest(None, request).await.unwrap();
+        assert_eq!(told.length, manifest.len() as u64, "{reference}");
+    }
+
+    /// The copy at the digest path is for 1.14 alone.
+    #[tokio::test]
+    async fn a_manifest_is_read_from_its_record() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("test-repo/inline").unwrap();
+            let push = async |tag: &str, (body, media_type): &(Vec<u8>, MediaType)| {
+                let tag = Reference::Tag(Tag::try_new(tag).unwrap());
+                let pushed = put_manifest_direct(registry, namespace, &tag, Some(media_type), body);
+                pushed.await.unwrap().digest
+            };
+            let image = create_test_manifest(registry, namespace).await;
+            let digest = &push("latest", &image).await;
+            // The fallback tag by which older clients list what refers to `subject`.
+            let subject = &Digest::sha256_of_bytes(b"an image");
+            let fallback = subject.referrers_fallback_tag();
+            let index = index_manifest_with_child(digest);
+            let parent = push(fallback.as_ref(), &index).await;
+            let signed = with_subject(image.clone());
+            let signature = push("signature", &signed).await;
+            for (digest, (body, _)) in [(digest, &image), (&parent, &index), (&signature, &signed)]
+            {
+                assert_eq!(registry.blob_store.read(digest).await.unwrap(), *body);
+                registry.blob_store.delete_blob(digest).await.unwrap();
+            }
+
+            for reference in [
+                Reference::Tag(Tag::try_new("latest").unwrap()),
+                Reference::Digest(digest.clone()),
+            ] {
+                check_pull(registry, namespace, &reference, &image.0).await;
+            }
+            let referrers = async |subject: &Digest| -> Vec<Digest> {
+                let request = referrers_request(namespace, subject);
+                let listed = registry.list_referrers(None, &request).await.unwrap();
+                listed.items.into_iter().map(|one| one.digest).collect()
+            };
+            assert_eq!(referrers(subject).await, slice::from_ref(digest));
+            // No referrer record tells of it, so its body has to.
+            let size = registry
+                .resolve_referrer_descriptor(namespace, &parent, digest.clone(), None)
+                .await
+                .map(|described| described.size);
+            assert_eq!(size, Some(image.0.len() as u64));
+            let selection = RevisionSelection::Digest(digest.clone());
+            let listed = registry
+                .handle_list_revisions(namespace, selection)
+                .await
+                .unwrap();
+            let [entry] = listed.manifests.as_slice() else {
+                panic!("{listed:?}");
+            };
+            let parents = entry.parents.iter().map(|parent| &parent.digest);
+            assert_eq!(parents.collect::<Vec<_>>(), [&parent.to_string()]);
+
+            let missing = &MISSING_SUBJECT_DIGEST.parse().unwrap();
+            assert_eq!(referrers(missing).await, slice::from_ref(&signature));
+            registry
+                .remove_manifest(None, None, namespace, &Reference::Digest(signature))
+                .await
+                .unwrap();
+            assert_eq!(referrers(missing).await, []);
+        })
+        .await;
+    }
+
+    /// A redirect only spares the server a body it has yet to read.
+    #[tokio::test]
+    async fn only_a_manifest_stored_before_1_15_is_redirected_to() {
+        let case = FSRegistryTestCase::new();
+        let metadata_store = case.metadata_store();
+        let blob_store = Arc::new(BlobStore::new(
+            case.blob_store().object_store().clone(),
+            Some((Arc::new(FixedPresigner), StdDuration::from_secs(60))),
+        ));
+        let registry = &*create_test_registry(blob_store, metadata_store.clone());
+        let namespace = &Namespace::try_new("test-repo/redirect").unwrap();
+        let (manifest, media_type) = create_test_manifest(registry, namespace).await;
+        let tag = Reference::Tag(Tag::try_new("latest").unwrap());
+        let pushed = put_manifest_direct(registry, namespace, &tag, Some(&media_type), &manifest);
+        let digest = pushed.await.unwrap().digest;
+        let by_digest = Reference::Digest(digest.clone());
+        check_pull(registry, namespace, &by_digest, &manifest).await;
+
+        drop_inline_body(&metadata_store, namespace, &digest).await;
+        let served = pull(registry, namespace, &by_digest).await;
+        assert!(
+            matches!(&served, ManifestGet::Redirect { location, .. } if location.contains(&digest.blob_path())),
+            "{served:?}"
+        );
+        check_pull(registry, namespace, &tag, &manifest).await;
+    }
+
+    /// JSON has to be UTF-8, but no parser insists on it where it does not look, and
+    /// 1.14 stored such a manifest. No record can hold it.
+    #[tokio::test]
+    async fn a_manifest_that_is_not_utf_8_is_served_as_it_was_pushed() {
+        let case = FSRegistryTestCase::new();
+        let registry = case.registry();
+        let namespace = &Namespace::try_new("test-repo/not-utf-8").unwrap();
+        let (manifest, media_type) = with_subject(create_test_manifest(registry, namespace).await);
+        let mut body: Value = serde_json::from_slice(&manifest).unwrap();
+        body["subject"]["comment"] = json!("?");
+        let mut manifest = body.to_string().into_bytes();
+        let ignored = manifest.iter().position(|byte| *byte == b'?').unwrap();
+        manifest[ignored] = 0xff;
+
+        let tag = Reference::Tag(Tag::try_new("latest").unwrap());
+        put_manifest_direct(registry, namespace, &tag, Some(&media_type), &manifest)
+            .await
+            .unwrap();
+        check_pull(registry, namespace, &tag, &manifest).await;
+    }
+
+    /// The record can no longer name the subject, but the copy for 1.14 can.
+    #[tokio::test]
+    async fn a_manifest_goes_even_when_its_record_does_not_parse() {
+        let case = FSRegistryTestCase::new();
+        let (registry, store) = (case.registry(), case.metadata_store());
+        let namespace = &Namespace::try_new("test-repo/corrupt").unwrap();
+        let (manifest, media_type) = with_subject(create_test_manifest(registry, namespace).await);
+        let tag = Reference::Tag(Tag::try_new("latest").unwrap());
+        let pushed = put_manifest_direct(registry, namespace, &tag, Some(&media_type), &manifest);
+        let digest = pushed.await.unwrap().digest;
+        let objects = store.object_store();
+        let record = namespace.revision_record_path(&digest);
+        objects
+            .put(&record, Bytes::from_static(b"{"))
+            .await
+            .unwrap();
+
+        registry
+            .remove_manifest(None, None, namespace, &Reference::Digest(digest.clone()))
+            .await
+            .unwrap();
+
+        let subject = MISSING_SUBJECT_DIGEST.parse().unwrap();
+        let back_link = namespace.referrer_record_path(&subject, &digest);
+        for key in [record, back_link] {
+            assert!(!objects.exists(&key).await.unwrap(), "{key}");
+        }
     }
 
     /// `[repository]` entries configure namespaces rather than admitting them, so a
@@ -2618,10 +2812,9 @@ mod tests {
         assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     }
 
-    /// A delete cascades the manifest's config, layer and child links, which it can
-    /// only name by reading the body. A fault that read as "no children" would drop
-    /// the revision while those links survive, pinning blobs with no body left to
-    /// replan the cascade from.
+    /// A delete has to know the subject of the manifest, which for one stored before
+    /// 1.15 only the body at its digest tells. A fault that read as "none" would drop
+    /// the revision and leave its subject's record of it behind.
     #[tokio::test]
     async fn a_blob_fault_aborts_a_digest_delete_instead_of_half_committing() {
         let case = FSRegistryTestCase::new();
@@ -2638,6 +2831,7 @@ mod tests {
         )
         .await
         .unwrap();
+        drop_inline_body(&case.metadata_store(), namespace, &response.digest).await;
 
         let hooked: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
             case.blob_store().object_store().clone(),
@@ -4012,7 +4206,7 @@ mod tests {
             .await?;
         registry
             .metadata_store
-            .put_revision(namespace, manifest_digest, None, None)
+            .put_revision(namespace, manifest_digest, None, None, None)
             .await?;
         Ok(())
     }

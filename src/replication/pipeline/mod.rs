@@ -26,6 +26,7 @@ use angos_oci_client::{RegistryClient, UploadSession};
 
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::manifest::read_manifest_body;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::replication::{Error, ReplicationDownstream};
 
@@ -279,7 +280,9 @@ async fn push_child_once(
     cell.get_or_try_init(|| async {
         // A manifest PUT only checks that a child's bytes exist, never that
         // they parse, so a child may name a layer of any size.
-        let child_body = ctx.blob_store.read(child).await.map_err(|e| match e {
+        let (metadata_store, blob_store) = (ctx.metadata_store, ctx.blob_store);
+        let body = read_manifest_body(metadata_store, blob_store, ctx.namespace, child).await;
+        let child_body = body.map_err(|e| match e {
             RegistryError::ManifestBodyTooLarge { limit } => Error::InvalidManifest(format!(
                 "index child '{child}' is over the {limit}-byte manifest limit"
             )),

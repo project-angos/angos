@@ -13,6 +13,7 @@ use angos_oci::{Content, Descriptor, Digest, Manifest, MediaType, Namespace, cli
 use angos_oci_service::{Referrers, Tags};
 use angos_storage::Page;
 
+use crate::registry::manifest::{read_manifest, read_manifest_body};
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry, Repository};
 use crate::scan::SCAN_ANNOTATION_PREFIX;
@@ -311,12 +312,12 @@ impl Registry {
         else {
             return Vec::new();
         };
-        let Ok(body) = self.blob_store.read(&link.target).await else {
-            return Vec::new();
-        };
-
-        match Manifest::from_slice(&body).map(|index| index.content) {
-            Ok(Content::Index { manifests }) => manifests,
+        let (metadata_store, blob_store) = (&self.metadata_store, &self.blob_store);
+        match read_manifest(metadata_store, blob_store, namespace, &link.target).await {
+            Ok(Some(Manifest {
+                content: Content::Index { manifests },
+                ..
+            })) => manifests,
             _ => Vec::new(),
         }
     }
@@ -345,8 +346,7 @@ impl Registry {
     }
 
     /// One referrer entry as an OCI [`Descriptor`]: the cached link descriptor
-    /// when that answers the `artifact_type` filter, else the manifest read
-    /// through the blob store, where manifest bodies live.
+    /// when that answers the `artifact_type` filter, else the manifest's.
     pub async fn resolve_referrer_descriptor(
         &self,
         namespace: &Namespace,
@@ -376,7 +376,9 @@ impl Registry {
             }
         }
 
-        let data = match self.blob_store.read(&manifest_digest).await {
+        let (metadata_store, blob_store) = (&self.metadata_store, &self.blob_store);
+        let body = read_manifest_body(metadata_store, blob_store, namespace, &manifest_digest);
+        let data = match body.await {
             Ok(data) => data,
             Err(e) => {
                 warn!("Failed to read referrer manifest {manifest_digest}: {e}");

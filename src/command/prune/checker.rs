@@ -382,7 +382,9 @@ impl RetentionChecker {
 
         // Read before the delete reclaims the body naming them: an index's
         // children and a subject lose the pin it held.
-        let mut unpinned: Vec<Digest> = match read_manifest(&self.blob_store, digest).await? {
+        let manifest =
+            read_manifest(&self.metadata_store, &self.blob_store, namespace, digest).await?;
+        let mut unpinned: Vec<Digest> = match manifest {
             Some(manifest) => {
                 let children = match &manifest.content {
                     Content::Index { manifests } => manifests.as_slice(),
@@ -420,7 +422,9 @@ impl RetentionChecker {
         let mut parents: HashMap<Digest, Vec<Digest>> = HashMap::new();
         let mut revisions = pin!(self.metadata_store.stream_revisions(namespace));
         while let Some(index) = revisions.try_next().await? {
-            let Some(manifest) = read_manifest(&self.blob_store, &index).await? else {
+            let Some(manifest) =
+                read_manifest(&self.metadata_store, &self.blob_store, namespace, &index).await?
+            else {
                 continue;
             };
             let Content::Index { manifests } = manifest.content else {
@@ -820,6 +824,11 @@ mod tests {
             push(Reference::Tag(Tag::try_new("latest").unwrap()), TEST_INDEX).await;
             let child_digest = Digest::sha256_of_bytes(TEST_MANIFEST);
             push(Reference::Digest(child_digest.clone()), TEST_MANIFEST).await;
+            // Only 1.14 needs these copies of the manifests: their records hold the
+            // bodies.
+            for digest in [Digest::sha256_of_bytes(TEST_INDEX), child_digest.clone()] {
+                test_case.blob_store().delete_blob(&digest).await.unwrap();
+            }
             let child = LinkKind::Digest(child_digest);
             let metadata_store = test_case.metadata_store();
 
@@ -1533,7 +1542,7 @@ mod tests {
             let grant = LinkKind::Blob(blob.clone());
             let manifest = Digest::sha256_of_bytes(b"live-manifest");
             metadata_store
-                .put_revision(&live, &manifest, None, None)
+                .put_revision(&live, &manifest, None, None, None)
                 .await
                 .unwrap();
             let pins = [

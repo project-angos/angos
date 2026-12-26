@@ -20,6 +20,7 @@ use crate::jobs::store::{Error, JobEnvelope, JobHandler};
 use crate::metrics_provider::metrics_provider;
 use crate::registry::Error as MetadataStoreError;
 use crate::registry::blob_store::BlobStore;
+use crate::registry::manifest::read_manifest_body;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::replication::pipeline::{self, PushContext, PushOutcome};
@@ -354,7 +355,9 @@ impl ReplicationJobHandler {
         // last-writer-wins compares against the digest actually sent; a tag-less
         // push has no local timestamp, so the payload value carries through.
         let source_ts = created_at.or(target.source_ts);
-        let body = self.blob_store.read(&digest).await.map_err(|e| {
+        let (metadata_store, blob_store) = (&self.metadata_store, &self.blob_store);
+        let body = read_manifest_body(metadata_store, blob_store, namespace, &digest);
+        let body = body.await.map_err(|e| {
             Error::Execution(format!("failed to read local manifest '{digest}': {e}"))
         })?;
         let ctx = PushContext {

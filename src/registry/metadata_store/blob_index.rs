@@ -23,7 +23,7 @@ use angos_oci::{Digest, Namespace, namespace_belongs_to};
 use angos_storage::Error as StorageError;
 
 use crate::registry::Error;
-use crate::registry::keys::DigestExt;
+use crate::registry::keys::{DigestExt, NamespaceExt};
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 
 /// The reference keys a bounded namespace lookup lists per page: a namespace
@@ -329,18 +329,20 @@ impl MetadataStore {
         link: &LinkKind,
         blob: &Digest,
     ) -> Result<bool, Error> {
-        let backing = match link {
-            LinkKind::Tag(_) | LinkKind::Digest(_) | LinkKind::Referrer { .. } => link.clone(),
-            LinkKind::ReferencedBy(referrer) => LinkKind::Digest(referrer.clone()),
+        match link {
             // Ownership is answered before this, so an `own` key never
             // reaches here.
             LinkKind::Blob(_) => return Ok(false),
-        };
-        match self.read_link(namespace, &backing).await {
-            // The referring revision resolving is all a per-referrer entry needs.
-            Ok(metadata) => {
-                Ok(matches!(link, LinkKind::ReferencedBy(_)) || &metadata.target == blob)
+            // Asked of every manifest that ever named the blob, whose record
+            // holds its body.
+            LinkKind::ReferencedBy(referrer) => {
+                let record = namespace.revision_record_path(referrer);
+                return Ok(self.object_store().exists(&record).await?);
             }
+            LinkKind::Tag(_) | LinkKind::Digest(_) | LinkKind::Referrer { .. } => {}
+        }
+        match self.read_link(namespace, link).await {
+            Ok(metadata) => Ok(&metadata.target == blob),
             Err(Error::NotFound) => Ok(false),
             Err(e) => Err(e),
         }
@@ -679,7 +681,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                m.put_revision(namespace, manifest, None, None)
+                m.put_revision(namespace, manifest, None, None, None)
                     .await
                     .unwrap();
             }

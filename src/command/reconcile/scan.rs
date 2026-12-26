@@ -78,7 +78,9 @@ impl NamespaceChecker for ScanChecker {
         let mut revisions = pin!(self.metadata_store.stream_revisions(namespace));
         while let Some(digest) = revisions.next().await {
             let digest = digest?;
-            let Some(manifest) = read_manifest(&self.blob_store, &digest).await? else {
+            let Some(manifest) =
+                read_manifest(&self.metadata_store, &self.blob_store, namespace, &digest).await?
+            else {
                 continue;
             };
             if !manifest.is_plain_image() {
@@ -166,10 +168,9 @@ mod tests {
     use crate::jobs::store::{ClaimMode, JobStore};
     use crate::policy::{CelRule, ImagePolicy, PolicyConfig};
     use crate::registry::Repository;
-    use crate::registry::metadata_store::LinkKind;
     use crate::registry::test_utils::{
-        FsTestStack, angos_report, fs_test_stack, repository_with_replication, seed_links,
-        seed_manifest, single_repo_resolver,
+        FsTestStack, angos_report, fs_test_stack, repository_with_replication, seed_manifest,
+        single_repo_resolver,
     };
     use crate::scan::{ScanAction, ScanImagePayload};
 
@@ -200,17 +201,11 @@ mod tests {
         descriptor.digest
     }
 
-    /// An image with a revision record, which the walk is over.
+    /// An image without the copy of its manifest that only 1.14 needs.
     async fn seed_image(stack: &FsTestStack, namespace: &Namespace) -> Digest {
         let (image, _, _) =
             seed_manifest(&stack.blob_store, &stack.metadata_store, namespace).await;
-        seed_links(
-            &stack.metadata_store,
-            namespace,
-            &[(LinkKind::Digest(image.clone()), image.clone())],
-        )
-        .await
-        .unwrap();
+        stack.blob_store.delete_blob(&image).await.unwrap();
         image
     }
 

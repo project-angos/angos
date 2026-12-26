@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use futures_util::stream::{self, TryStreamExt};
 use tracing::{debug, info};
@@ -303,6 +304,53 @@ impl Executor {
             .insert_reference(&namespace, &blob, &link)
             .await?;
         Ok(())
+    }
+
+    /// Recreate the record of a manifest whose body is still there.
+    async fn recreate_revision(&self, namespace: Namespace, digest: Digest) -> Result<(), Error> {
+        let body = match self.blob_store.read(&digest).await {
+            Ok(body) => body,
+            Err(RegistryError::BlobUnknown) => {
+                info!("skipping record repair: the body of '{namespace}@{digest}' is gone");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let store = &self.metadata_store;
+        store
+            .pin_references(
+                &namespace,
+                &[(digest.clone(), LinkKind::Digest(digest.clone()))],
+            )
+            .await?;
+        let body = String::from_utf8(body).ok();
+        store
+            .put_revision(&namespace, &digest, None, None, body)
+            .await?;
+        Ok(())
+    }
+
+    /// Write a manifest's body back from its record, if the record is there
+    /// still and holds what the digest names.
+    async fn restore_manifest_body(
+        &self,
+        namespace: Namespace,
+        digest: Digest,
+    ) -> Result<(), Error> {
+        let record = self
+            .metadata_store
+            .revision_record(&namespace, &digest)
+            .await?;
+        let Some(body) = record.and_then(|record| record.body) else {
+            return Ok(());
+        };
+        if Digest::from_bytes(digest.algorithm(), &body) != digest {
+            return Err(RegistryError::Corrupt(format!(
+                "the record of '{namespace}@{digest}' holds another manifest"
+            ))
+            .into());
+        }
+        Ok(self.blob_store.put_blob(&digest, Bytes::from(body)).await?)
     }
 
     async fn remove_orphan_blob_grant(
@@ -667,6 +715,14 @@ impl ActionSink for Executor {
             Action::RemoveOrphanBlobGrant { namespace, blob } => {
                 self.remove_orphan_blob_grant(namespace, blob).await
             }
+            Action::RestoreManifestBody { namespace, digest } => {
+                self.restore_manifest_body(namespace, digest).await
+            }
+            Action::RecreateLink {
+                namespace,
+                link: LinkKind::Digest(digest),
+                ..
+            } => self.recreate_revision(namespace, digest).await,
             Action::RecreateLink {
                 namespace,
                 link,
@@ -1515,6 +1571,32 @@ mod tests {
                 blob_store.read(&digest).await.is_ok(),
                 "blob with a reference must not be deleted"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn executor_restores_no_body_the_digest_does_not_name() {
+        for_each_backend(async |test_case| {
+            let blob_store = test_case.blob_store();
+            let metadata_store = test_case.metadata_store();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
+            let digest = Digest::sha256_of_bytes(b"a manifest");
+            let other = Some("another manifest".to_string());
+            metadata_store
+                .put_revision(&namespace, &digest, None, None, other)
+                .await
+                .unwrap();
+
+            let restored = test_executor(blob_store.clone(), metadata_store)
+                .apply(Action::RestoreManifestBody {
+                    namespace,
+                    digest: digest.clone(),
+                })
+                .await;
+
+            assert!(restored.is_err());
+            assert!(blob_store.read(&digest).await.is_err());
         })
         .await;
     }

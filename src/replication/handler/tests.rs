@@ -275,6 +275,8 @@ async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
     let mapped = "mirror/app";
     let (manifest_digest, config_digest, layer_digest) =
         seed_manifest(&blob_store, &metadata_store, &local_namespace).await;
+    // Only 1.14 needs this copy of the manifest: its record holds the body.
+    blob_store.delete_blob(&manifest_digest).await.unwrap();
 
     // Downstream is missing both blobs (404 on HEAD) -> upload sequence runs.
     mount_blob_upload_accepted(&mock_server, mapped, &[&config_digest, &layer_digest]).await;

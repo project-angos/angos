@@ -378,16 +378,17 @@ mod tests {
     use angos_oci::{Namespace, Tag};
     use angos_storage::fs::Backend as StorageFsBackend;
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
-    use angos_storage::{Error as StorageError, ObjectStore, PresignedStore};
+    use angos_storage::{Error as StorageError, ObjectStore};
 
     use crate::metrics_provider::metrics_provider;
     use crate::registry::keys::{DigestExt, NamespaceExt};
     use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
     use crate::registry::repository::Config;
     use crate::registry::test_utils::{
-        RegistryTestCase, create_test_blob, create_test_registry, drop_links, for_each_backend,
-        get_blob, metadata_store_over, put_blob_direct, response_body, response_digest,
-        response_header, seed_links, single_repo_resolver, test_job_store, upload_blob,
+        FixedPresigner, RegistryTestCase, create_test_blob, create_test_registry, drop_links,
+        for_each_backend, get_blob, metadata_store_over, put_blob_direct, response_body,
+        response_digest, response_header, seed_links, single_repo_resolver, test_job_store,
+        upload_blob,
     };
     use crate::registry::{Registry, RegistryConfig};
     use crate::test_fixtures::client::test_client_config;
@@ -900,21 +901,6 @@ mod tests {
         );
     }
 
-    /// Hands out a fixed URL so the redirect fast path runs over the fs store.
-    struct FixedPresigner;
-
-    #[async_trait]
-    impl PresignedStore for FixedPresigner {
-        async fn presign_get(
-            &self,
-            key: &str,
-            _ttl: Duration,
-            _content_type: Option<&str>,
-        ) -> Result<String, StorageError> {
-            Ok(format!("https://presigned.test/{key}"))
-        }
-    }
-
     #[tokio::test]
     async fn redirected_get_of_a_cached_blob_counts_a_pull_through_hit() {
         let mock_server = MockServer::start().await;
@@ -1020,7 +1006,7 @@ mod tests {
                 .await
                 .unwrap();
             metadata_store
-                .put_revision(&namespace, &manifest, None, None)
+                .put_revision(&namespace, &manifest, None, None, None)
                 .await
                 .unwrap();
             put_blob_direct(&test_case.blob_store(), content).await;

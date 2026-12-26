@@ -52,7 +52,7 @@ Angos separates storage into two logical stores:
 | Store              | Contents                                | Size       | Access Pattern          |
 |--------------------|-----------------------------------------|------------|-------------------------|
 | **Blob Store**     | Layers, configs, manifest bodies        | Large (GB) | Sequential read/write   |
-| **Metadata Store** | Manifest links, tags, blob-index reference keys | Small (KB) | Random access, frequent |
+| **Metadata Store** | Manifest bodies and links, tags, blob-index reference keys | Small (KB) | Random access, frequent |
 
 By default, both use the same backend. You can configure them independently:
 

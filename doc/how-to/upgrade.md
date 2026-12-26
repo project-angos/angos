@@ -1088,6 +1088,14 @@ configuration; it names the first unknown key it meets. Correct or remove each
 one. `[metadata_store]` keeps accepting its retired keys, and the registry skips
 a `[scanner]` section.
 
+### Manifests Are Served Inline
+
+Angos now also stores the body of each manifest it receives in the metadata
+store, and answers a download by digest from there, in one request fewer for the
+client. `enable_manifest_redirect` has no effect on these manifests: it only
+allows a redirect to the ones that older versions stored. The metadata store
+grows by the size of each manifest, a few kilobytes. No action is required.
+
 ### Scanner Tokens Are Required (Breaking Change)
 
 The scanner service refuses to start without `[scanner] token`, and the

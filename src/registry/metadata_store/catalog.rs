@@ -698,7 +698,13 @@ mod tests {
         for name in names {
             let digest = Digest::sha256_of_bytes(name.as_bytes());
             store
-                .put_revision(&Namespace::try_new(name).unwrap(), &digest, None, None)
+                .put_revision(
+                    &Namespace::try_new(name).unwrap(),
+                    &digest,
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
         }
