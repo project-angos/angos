@@ -356,6 +356,15 @@ mod tests {
         let sink = Mutex::new(Vec::new());
         checker(false, true).check(&namespace, &sink).await.unwrap();
         assert!(enqueued(&sink).is_empty(), "nothing is missing");
+
+        let refusal = Bytes::from_static(br#"{"reason":"not a tar stream"}"#);
+        store
+            .put(&layer.layer_listing_path(), refusal)
+            .await
+            .unwrap();
+        let sink = Mutex::new(Vec::new());
+        checker(false, true).check(&namespace, &sink).await.unwrap();
+        assert!(enqueued(&sink).is_empty(), "refused until forced");
     }
 
     /// A listed layer no indexing repository uses is reclaimed, one they use
