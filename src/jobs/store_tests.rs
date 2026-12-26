@@ -1418,6 +1418,53 @@ async fn a_job_whose_worker_keeps_dying_dead_letters() {
     }
 }
 
+/// Has `worker` complete `job` right before a claim is read.
+struct CompletedMeanwhile {
+    worker: JobStore,
+    job: Mutex<Option<ClaimedJob>>,
+}
+
+#[async_trait]
+impl StoreHook for CompletedMeanwhile {
+    async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+        if matches!(op, StoreOp::Get { key } if key.contains("/claims/")) {
+            let job = self.job.lock().unwrap().take();
+            if let Some(job) = job {
+                self.worker.complete(job).await.expect("complete");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The holder of a claim that is gone when it is read ended normally, which
+/// says nothing against the next job of the key.
+#[tokio::test]
+async fn a_claim_released_while_another_job_waits_for_it_costs_that_job_nothing() {
+    for mode in [ClaimMode::Atomic, ClaimMode::Advisory] {
+        let (inner, _dir) = fs_store();
+        let worker = job_store(inner.clone(), mode);
+        let job =
+            |queue| JobEnvelope::try_new(queue, "test.noop", "shared", &()).expect("envelope");
+        // In two queues, so that the second claimant meets only the second job.
+        worker.enqueue(job(Queue::Index)).await.expect("enqueue");
+        worker.enqueue(job(Queue::Cache)).await.expect("enqueue");
+        let first = worker.claim_one(Queue::Index).await.expect("claim").claimed;
+        assert!(first.is_some());
+        let hook = CompletedMeanwhile {
+            worker,
+            job: Mutex::new(first),
+        };
+        let other = job_store(Arc::new(HookedStore::new(inner, hook)), mode);
+
+        let second = other.claim_one(Queue::Cache).await.expect("claim").claimed;
+        let second = second.unwrap_or_else(|| panic!("the second job runs at once: {mode:?}"));
+        assert_eq!(second.envelope.attempts, 0, "{mode:?}");
+        other.complete(second).await.expect("complete");
+        assert_eq!(other.count_failed(Queue::Cache).await.expect("failed"), 0);
+    }
+}
+
 /// A release by an instance that no longer owns the claim key must leave the
 /// new owner's record in place.
 #[tokio::test]

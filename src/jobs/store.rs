@@ -825,7 +825,8 @@ impl JobStore {
     }
 
     /// Try to claim `lock_key`: a held unexpired claim yields `None`, a lapsed
-    /// one is deleted, re-created and marked taken over. The takeover is
+    /// one is deleted, re-created and marked taken over, and one its holder
+    /// released meanwhile leaves the key free. The takeover is
     /// deliberately unfenced, so racing claimants may both execute until each
     /// loser's refresher notices, costing a duplicate run of an idempotent
     /// handler and never a lost job.
@@ -836,13 +837,17 @@ impl JobStore {
     ) -> Result<Option<JobClaim>, Error> {
         let key = job_claim_path(lock_key);
         let instance = Uuid::new_v4().to_string();
+        let mut taken_over = false;
         let mut stamped_until = self.acquire_claim(&key, &instance).await?;
-        let taken_over = stamped_until.is_none();
-        if taken_over {
-            if !self.claim_is_stale(&key).await? {
-                return Ok(None);
+        if stamped_until.is_none() {
+            match self.held_claim(&key).await? {
+                HeldClaim::Live => return Ok(None),
+                HeldClaim::Released => {}
+                HeldClaim::Lapsed => {
+                    self.store.delete(&key).await?;
+                    taken_over = true;
+                }
             }
-            self.store.delete(&key).await?;
             stamped_until = self.acquire_claim(&key, &instance).await?;
         }
         let Some(stamped_until) = stamped_until else {
@@ -929,30 +934,34 @@ impl JobStore {
         }
     }
 
-    /// Whether the claim at `key` is safe to take over: its lease lapsed, or
-    /// it is unreadable and old enough that no live refresher can own it.
-    async fn claim_is_stale(&self, key: &str) -> Result<bool, Error> {
-        match self.store.get(key).await {
-            Ok(raw) => {
-                if let Ok(record) = serde_json::from_slice::<ClaimRecord>(&raw) {
-                    return Ok(record.expires_at < Utc::now());
-                }
-            }
-            Err(StorageError::NotFound) => return Ok(true),
-            Err(e) => return Err(Error::from(e)),
-        }
-        // Unreadable: age it on its mtime, with double the lease as the margin,
-        // so a corrupt claim cannot wedge the lock key forever.
-        let meta = match self.store.head(key).await {
-            Ok(meta) => meta,
-            Err(StorageError::NotFound) => return Ok(true),
+    /// What became of the claim at `key`, which another claimant held.
+    async fn held_claim(&self, key: &str) -> Result<HeldClaim, Error> {
+        let record = match self.store.get(key).await {
+            Ok(raw) => serde_json::from_slice::<ClaimRecord>(&raw),
+            Err(StorageError::NotFound) => return Ok(HeldClaim::Released),
             Err(e) => return Err(Error::from(e)),
         };
-        // With no timestamp there is nothing to age against, so read it as
-        // stale: duplicate execution is tolerated, a wedged lock key is not.
-        Ok(meta.last_modified.is_none_or(|modified| {
-            Utc::now().signed_duration_since(modified).num_seconds() > self.claim_ttl_secs * 2
-        }))
+        let lapsed = if let Ok(record) = record {
+            record.expires_at < Utc::now()
+        } else {
+            // Unreadable: age it on its mtime, with double the lease as the
+            // margin, so a corrupt claim cannot wedge the lock key forever.
+            let meta = match self.store.head(key).await {
+                Ok(meta) => meta,
+                Err(StorageError::NotFound) => return Ok(HeldClaim::Released),
+                Err(e) => return Err(Error::from(e)),
+            };
+            // With no timestamp there is nothing to age against, so read it as
+            // lapsed: duplicate execution is tolerated, a wedged lock key is not.
+            meta.last_modified.is_none_or(|modified| {
+                Utc::now().signed_duration_since(modified).num_seconds() > self.claim_ttl_secs * 2
+            })
+        };
+        Ok(if lapsed {
+            HeldClaim::Lapsed
+        } else {
+            HeldClaim::Live
+        })
     }
 
     /// Release a claim the holder still owns; a lost or taken-over claim is
@@ -1407,6 +1416,16 @@ impl JobStore {
         }
         Ok(())
     }
+}
+
+/// What reading a claim that another claimant held concluded.
+enum HeldClaim {
+    Live,
+    /// Gone: its holder ended normally.
+    Released,
+    /// Its lease ran out, or it is unreadable and old enough that no live
+    /// refresher can own it.
+    Lapsed,
 }
 
 /// What one refresh-tick read of the claim key concluded.
