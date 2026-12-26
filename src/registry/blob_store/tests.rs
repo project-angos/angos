@@ -8,6 +8,7 @@ use angos_oci::{Algorithm, Digest, Namespace, UploadSessionId};
 use angos_storage::test_util::frame;
 
 use super::*;
+use crate::command::maintenance::action::LOST_AND_FOUND_PREFIX;
 use crate::registry::Error;
 use crate::registry::keys::{DigestExt, NamespaceExt};
 use crate::registry::test_utils::{FSRegistryTestCase, RegistryTestCase, for_each_backend};
@@ -314,6 +315,44 @@ async fn session_state_is_one_json_record() {
         leftover.is_empty(),
         "completion must leave no session keys: {leftover:?}"
     );
+}
+
+/// A scrub of 1.14 does not know the claims of the chunks and moves them away
+/// while the upload is open.
+#[tokio::test]
+async fn an_upload_finishes_without_the_claims_of_its_chunks() {
+    for_each_backend(async |tc| {
+        let store = tc.blob_store();
+        let namespace = &Namespace::try_new("test/claims").unwrap();
+        let session_id = &UploadSessionId::generate();
+        let created = store.create_upload(namespace, session_id, None).await;
+        let mut record = created.unwrap();
+        let claims = format!("{}/chunk", namespace.upload_container_path(session_id));
+        let mut content = Vec::new();
+        for chunk in [&b"one"[..], b"two", b"three"] {
+            let body = Box::new(Cursor::new(chunk.to_vec()));
+            store
+                .append_upload(namespace, session_id, record, body, None)
+                .await
+                .unwrap();
+            let claim = format!("{claims}/{}", content.len());
+            store
+                .object
+                .move_object(&claim, &format!("{LOST_AND_FOUND_PREFIX}/{claim}"))
+                .await
+                .unwrap();
+            content.extend_from_slice(chunk);
+            record = store.read_session(namespace, session_id).await.unwrap();
+        }
+
+        let digest = Digest::sha256_of_bytes(&content);
+        store
+            .complete_upload(namespace, session_id, &digest, content.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(store.read(&digest).await.unwrap(), content);
+    })
+    .await;
 }
 
 #[tokio::test]

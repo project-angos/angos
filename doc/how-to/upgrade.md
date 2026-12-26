@@ -1199,3 +1199,21 @@ stores.
 
 Raise the client's chunk size to `multipart_part_size`, or lower
 `multipart_part_size` to the client's chunk size, 5 MiB at the least.
+
+### Going Back to 1.14
+
+Angos 1.15 writes the storage layout of 1.14, so you can put 1.14 back at any
+moment, and run both versions on one store. An `angos scrub` of 1.14 moves two
+kinds of keys it does not know to `_lost_and_found/`:
+
+- `v2/layers/<digest>/listing.json.gz`, the listing of an image layer. Back on
+  1.15, Angos indexes the layer again when someone opens it, or when you run
+  `angos reconcile index`.
+- `_uploads/<uuid>/chunk/<offset>` and `_uploads/<uuid>/takeover/<offset>.<n>`,
+  which keep two requests from writing one chunk of an upload. The upload still
+  finishes, on either version.
+
+1.14 ignores `signing_secret` and signs event webhooks with `token` again, so
+let your receivers accept the old signature for as long as you may go back. It
+also refuses `angos reconcile index --concurrency`: remove the option from your
+scheduled runs.

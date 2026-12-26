@@ -317,6 +317,7 @@ curl http://localhost:8000/v2/_angos/namespaces/list?repository=<repository> | j
 
 ### Unexpected Keys in `_lost_and_found/`
 
+- A 1.14 scrub that runs after 1.15 moves the bodies of layer listings (`v2/layers/.../listing.json.gz`) and the chunk claims of open uploads (`_uploads/<uuid>/chunk/<offset>` and `_uploads/<uuid>/takeover/<offset>.<n>`) there. Both are harmless: 1.15 indexes the layer again when someone opens it, and the upload still finishes on either version. Delete them.
 - A newer angos version may have written key shapes this scrub does not know; restore them by moving them back and re-run scrub from the matching version
 - Anything else under the prefix is junk that never belonged to angos; delete it once inspected
 
