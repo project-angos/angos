@@ -182,7 +182,6 @@ async fn sweep_one_ref(
         return Ok(());
     }
 
-    warn!("prune: purging index entries for byteless blob '{blob}' in '{namespace}'");
     let links = ctx
         .metadata_store
         .read_blob_index_namespace(&namespace, blob)
@@ -199,6 +198,7 @@ async fn sweep_one_ref(
         {
             continue;
         }
+        warn!("prune: purging the entry '{link}' of byteless blob '{blob}' in '{namespace}'");
         ctx.sink
             .apply(Action::RemoveBlobIndexLink {
                 namespace: namespace.clone(),
