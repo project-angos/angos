@@ -29,6 +29,16 @@ update_pull_time = false
 # larger upload is rejected with BLOB_UPLOAD_INVALID (HTTP 413).
 #max_blob_size = "100GiB"
 
+# Write each layer once, at its final place, and let the servers free unused
+# layers while they serve (default false). PERMANENT for the store: 1.14 cannot
+# use it any more. Read "Switching to Blobs in Place" in doc/how-to/upgrade.md first.
+#in_place_blobs = false
+
+# With in_place_blobs, how many seconds the servers keep a layer no manifest uses
+# (default 86400, one day). Keep it above your longest push, and give every
+# process on the store the same value.
+#gc_window_secs = 86400
+
 # Accept a manifest push even when a referenced blob or child manifest is not yet
 # present/owned in the namespace (default true, pre-1.2.0 behavior). Set to false to
 # reject such pushes with MANIFEST_BLOB_UNKNOWN (stricter; can reject some valid

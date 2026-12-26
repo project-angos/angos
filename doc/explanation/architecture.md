@@ -205,6 +205,45 @@ A stored manifest revision is one immutable record under `{namespace}!rev/`: its
 
 `v2/repositories/` now holds upload sessions only. The shapes earlier versions kept there, and the other retired layouts, are listed under [Retired Layouts](storage-backends.md#retired-layouts).
 
+### Blobs in Place
+
+A store switched with [`in_place_blobs`](../reference/configuration.md#in_place_blobs) keeps everything above and adds these keys, the first two in the blob store and the others in the metadata store. The key `v2/layout` marks the store as switched, and every process reads it once a minute.
+
+```
+v2/
+├── data/
+│   └── {shard}/
+│       └── {id}
+├── up/
+│   └── {id}/
+│       ├── session
+│       └── scratch/
+├── own/
+│   └── {algorithm}/{hash_prefix}/{hash}/
+│       ├── !/
+│       │   └── {id}.reclaim.{placement}
+│       └── {namespace}!/
+│           ├── {id}.grant.{placement}.{size}
+│           ├── {id}.pending.{placement}.{size}
+│           ├── {id}.condemned.{id}
+│           └── {id}.closing
+├── use/
+│   └── {algorithm}/{hash_prefix}/{hash}/
+│       └── {namespace}!/
+│           └── {m-algorithm}.{m-hash}.{id}
+├── ns/
+│   └── {namespace}!uses
+└── layout
+```
+
+An upload writes the blob once and leaves it under `v2/data/`, at the id of its session, instead of copying it to its digest when it ends. Until then `scratch/` holds what the storage backend needs, such as the numbered claims `chunk.<n>` its requests take in turn, so that only one of them writes. A request renews its claim every few seconds, and one that finds a claim nobody renewed for about 20 seconds takes the next number: that is how an upload goes on after a server dies. A `grant` key then says that the namespace holds the blob and where its bytes are: under `v2/data/`, or at the digest path for what an earlier version stored. A `use` key says that a manifest of the namespace names the blob. Every `{id}` is a UUIDv7 nobody else can draw, so that deleting a key deletes exactly what its writer meant, and its time is the key's age.
+
+Every server runs the collector: a queue of small jobs, `gc`, that no `angos worker` drains. When a manifest goes, or an upload ends without one, a job looks for uses of each blob. It marks an unused grant `condemned`, and one `gc_window_secs` later `closing`, then looks again before it deletes the grant and, after the last grant, the bytes. Each side writes its key before it looks for the other's: a push records its uses and then checks the grants, the collector marks the grant and then checks the uses. So one of the two always sees the other, without a lock and in any order, and any job may stop anywhere or run twice. A client that asks whether a condemned blob is there takes the mark away.
+
+An earlier version did not always record which blobs a manifest names. Before the collector releases anything of a namespace, one job reads the manifests that such a version stored, writes the `use` keys they lack, and then the key `{namespace}!uses`. While it cannot read one of them, it tries again about every hour with the default `query_timeout`, and the collector releases nothing of that namespace; the log and `angos scrub` name the manifest.
+
+A push of a manifest that is already stored rewrites its revision record on such a store, since the record names the uses of the push that wrote it.
+
 ### Content Addressing
 
 All content is addressed by digest (SHA-256 or SHA-512):
@@ -245,8 +284,9 @@ Built on Tokio with configurable parallelism:
 ### Write Coordination
 
 Lock-free across any number of replicas: registry metadata is write-once and
-ordered, blob reclamation is fenced by the `v2/gc/` run-marker protocol, and
-the durable job queue serialises workers with atomically created claim keys.
+ordered, blob reclamation is fenced by the `v2/gc/` run-marker protocol, or by
+the marks of [blobs in place](#blobs-in-place), and the durable job queue
+serialises workers with atomically created claim keys.
 
 Tag order is timestamp order, so **replicas sharing a backend need
 synchronized clocks** (NTP or equivalent). A locally authored entry is floored

@@ -84,7 +84,7 @@ pub async fn maintenance_context(
     let layout = if dry_run {
         LayoutAccess::Read
     } else {
-        LayoutAccess::Keep
+        config.global.in_place_blobs
     };
     build_context(config, &config.cache.to_backend()?, layout).await
 }

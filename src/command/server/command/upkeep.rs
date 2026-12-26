@@ -37,7 +37,8 @@ pub struct Upkeep {
 
 impl Upkeep {
     /// Once the store has switched, drain the gc queue and publish its depth, end
-    /// idle uploads and put back what an older scrub took away.
+    /// idle uploads and put back what an older scrub took away. The first check
+    /// switches the store itself where `in_place_blobs` is set.
     pub async fn run(self, shutdown: CancellationToken) {
         while !self.collector.metadata_store.switched().await {
             select! {

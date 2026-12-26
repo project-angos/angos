@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `SECURITY.md` names the supported versions and takes vulnerability reports through GitHub's private advisory form.
 - `angos reconcile index --concurrency`, 25 by default, sets how many namespaces it checks and listings it reclaims at once.
 - Upload-session responses on an S3 blob store carry `OCI-Chunk-Min-Length`, set to `multipart_part_size`.
+- `[global] in_place_blobs`, off by default, switches the store to a layout where an upload writes a layer once, at its final place, and where the servers reclaim unused layers and idle uploads while they serve, without a scheduled `angos scrub`. The switch is permanent for the store, which 1.14 cannot use any more; with the default, Angos writes the layout of 1.14.
+- `[global] gc_window_secs`, 86400 by default, sets how long a store that keeps blobs in place holds a layer no manifest uses.
+- The metrics `angos_storage_layout_switched`, `angos_gc_reclaimed_blobs_total`, `angos_gc_reclaimed_bytes_total` and `angos_gc_swept_sessions_total` tell which layout the store uses and what the servers reclaim. `angos_job_queue_pending{queue="gc"}` counts what they still have to do on a store that keeps blobs in place, with or without `[global.job_queue]`.
 
 ### Changed
 

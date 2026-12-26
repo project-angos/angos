@@ -799,8 +799,9 @@ fn of_the_new_layout(call: &str) -> bool {
     roots.iter().any(|root| call.contains(root))
 }
 
-/// Such a store must stay as 1.14 knows it: nothing new is written, and nothing
-/// new is asked for but where the former layout has no answer.
+/// The option is off by default, and then a store must stay as 1.14 knows it:
+/// nothing new is written, and nothing new is asked for but where the former
+/// layout has no answer.
 #[tokio::test]
 async fn a_store_that_did_not_switch_never_sees_the_new_layout() {
     for_each_backend_in(&[BlobLayout::Former], async |case| {

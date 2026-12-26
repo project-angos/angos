@@ -10,6 +10,7 @@ use angos_oci::{Digest, Namespace};
 use angos_storage::{UploadTarget, is_finished};
 
 use super::{CONCURRENCY, Collector, GcJob, Holders};
+use crate::metrics_provider::metrics_provider;
 use crate::registry::Error;
 use crate::registry::keys::{BlobId, Placement, UP_ROOT, UniqueId};
 
@@ -44,7 +45,10 @@ impl Collector {
             let mut sweeps = stream::iter(old).buffer_unordered(CONCURRENCY);
             while let Some(result) = sweeps.next().await {
                 match result {
-                    Ok(true) => swept += 1,
+                    Ok(true) => {
+                        swept += 1;
+                        metrics_provider().gc_swept_sessions_total.inc();
+                    }
                     Ok(false) => {}
                     // The others may be fine, and this one comes again.
                     Err(e) => warn!("Failed to sweep an upload session: {e}"),

@@ -19,7 +19,8 @@ use crate::jobs::store::{ClaimMode, JobEnvelope, JobStore, job_pending_path};
 use crate::metrics_provider::initialize_metrics;
 use crate::registry::blob_store::in_place_upload::InPlaceSession;
 use crate::registry::collector::GcJob;
-use crate::registry::keys::{BlobId, LOST_AND_FOUND_PREFIX, Placement, UniqueId};
+use crate::registry::keys::{BlobId, LAYOUT_KEY, LOST_AND_FOUND_PREFIX, Placement, UniqueId};
+use crate::registry::metadata_store::layout::LayoutAccess;
 use crate::registry::test_utils::{put_blob_direct, switch_to_in_place_blobs};
 use crate::test_fixtures::configuration::parse_config;
 use crate::test_fixtures::events::create_test_event;
@@ -213,7 +214,8 @@ async fn test_notify_config_change_tls_to_insecure_does_not_fail() {
 }
 
 /// Refuses `refused` after its registry is built, then checks that the running
-/// loops stay installed and that none started on the refused queue.
+/// loops stay installed, that none started on the refused queue, and that the
+/// refused store did not switch.
 async fn assert_refused_without_new_loops(command: &Command, refused: &Configuration) {
     let StoreContext { metadata_store, .. } =
         bootstrap::maintenance_context(refused, /* dry_run= */ false)
@@ -239,6 +241,8 @@ async fn assert_refused_without_new_loops(command: &Command, refused: &Configura
         1,
         "no loop may drain the queue of a refused configuration"
     );
+    let store = metadata_store.object_store();
+    assert!(!store.exists(LAYOUT_KEY).await.unwrap());
 }
 
 #[tokio::test]
@@ -248,6 +252,8 @@ async fn a_reload_refused_by_the_server_context_starts_no_loops() {
 
     let (colliding, _colliding_blobs, _colliding_meta) = tempdir_config(
         r#"
+        in_place_blobs = true
+
         [auth.identity.ci]
         username = "github-actions"
         password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ"
@@ -267,6 +273,8 @@ async fn a_reload_refused_by_its_certificate_starts_no_loops() {
 
     let (missing_cert, _missing_blobs, _missing_meta) = tempdir_config(
         r#"
+        in_place_blobs = true
+
         [server.tls]
         server_certificate_bundle = "/nonexistent/cert.pem"
         server_private_key = "/nonexistent/key.pem"
@@ -345,19 +353,31 @@ async fn every_server_keeps_a_switched_store_clean() {
     }
 }
 
-/// The layout of 1.14 knows nothing of what a switched store needs done.
+/// The default stays on the layout of 1.14, which knows nothing of what a
+/// switched store needs done.
 #[tokio::test]
-async fn a_store_that_did_not_switch_has_no_gc_queue_drained() {
-    let (config, _blobs, _meta) = tempdir_config("");
+async fn a_store_switches_with_the_server_that_is_told_to() {
+    let (mut config, _blobs, _meta) = tempdir_config("");
     let StoreContext { metadata_store, .. } =
         bootstrap::maintenance_context(&config, /* dry_run= */ false)
             .await
             .unwrap();
-    let _command = Command::try_new(&config).await.unwrap();
+    let store = metadata_store.object_store();
+    let command = Command::try_new(&config).await.unwrap();
 
     let queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
     let job = JobEnvelope::try_new(Queue::Gc, "test.foreign", "lock", &()).unwrap();
     queue.enqueue(job).await.unwrap();
     sleep(Duration::from_millis(500)).await;
     assert_eq!(queue.count_pending(Queue::Gc, 0).await.unwrap(), 1);
+    assert!(!store.exists(LAYOUT_KEY).await.unwrap());
+
+    config.global.in_place_blobs = LayoutAccess::Switch;
+    command.notify_config_change(&config).await.unwrap();
+    wait_for("switched", async || store.exists(LAYOUT_KEY).await.unwrap()).await;
+    // The loops that began then dead-letter the foreign job.
+    wait_for("drained", async || {
+        queue.count_pending(Queue::Gc, 0).await.unwrap() == 0
+    })
+    .await;
 }

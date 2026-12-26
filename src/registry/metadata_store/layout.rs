@@ -17,6 +17,7 @@ use tracing::{info, warn};
 
 use angos_storage::Error as StorageError;
 
+use crate::metrics_provider::metrics_provider;
 use crate::registry::Error;
 use crate::registry::keys::{LAYOUT_KEY, LOST_AND_FOUND_PREFIX, OWN_ROOT};
 use crate::registry::metadata_store::MetadataStore;
@@ -30,13 +31,27 @@ const REREAD_AFTER: Duration = Duration::from_mins(1);
 const STALE_AFTER: Duration = Duration::from_mins(5);
 
 /// What this process may do to the key that says which layout the store uses.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Read from the `in_place_blobs` bool of `[global]`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(from = "bool")]
 pub enum LayoutAccess {
     /// Nothing but read it: a `--dry-run`.
     Read,
     /// Put it back in a store that has switched and lost it.
     #[default]
     Keep,
+    /// Also switch a store that has not.
+    Switch,
+}
+
+impl From<bool> for LayoutAccess {
+    fn from(in_place_blobs: bool) -> Self {
+        if in_place_blobs {
+            Self::Switch
+        } else {
+            Self::Keep
+        }
+    }
 }
 
 /// The body of [`LAYOUT_KEY`].
@@ -107,13 +122,14 @@ impl MetadataStore {
                 asked,
             }
         };
-        Ok(self.switch.learn(known))
+        Ok(self.switch.learn(known, self.settings.layout))
     }
 
     /// Something only the in-place layout has was found in the store, so it has
     /// switched, whatever it said last.
     pub fn met_in_place_layout(&self) {
-        self.switch.learn(Known::Switched(Instant::now()));
+        self.switch
+            .learn(Known::Switched(Instant::now()), self.settings.layout);
     }
 
     /// Whether the collector may run: no request that began under the former
@@ -130,7 +146,7 @@ impl MetadataStore {
     }
 
     /// When the store switched, or `None` if it has not, read from the store.
-    /// Puts a lost key back where [`LayoutAccess`] says to.
+    /// Writes the key where [`LayoutAccess`] says to.
     async fn settle_switch(&self) -> Result<Option<DateTime<Utc>>, Error> {
         let known = self.switch.known();
         let unreadable = match self.object.get(LAYOUT_KEY).await {
@@ -156,14 +172,20 @@ impl MetadataStore {
                         .await?
             }
         };
-        if !has_switched || self.settings.layout == LayoutAccess::Read {
-            return Ok(has_switched.then_some(now));
+        match self.settings.layout {
+            LayoutAccess::Read => return Ok(has_switched.then_some(now)),
+            LayoutAccess::Keep if !has_switched => return Ok(None),
+            LayoutAccess::Keep | LayoutAccess::Switch => {}
         }
 
-        warn!(
-            "Putting back the key '{LAYOUT_KEY}', which this store lost: no `angos scrub` \
-             before 1.15 may run against it"
-        );
+        if has_switched {
+            warn!(
+                "Putting back the key '{LAYOUT_KEY}', which this store lost: no `angos scrub` \
+                 before 1.15 may run against it"
+            );
+        }
+        // For an empty store too: a process that has yet to hear of the switch
+        // may be about to write the first keys of the former layout.
         let body = Bytes::from(serde_json::to_vec(&Layout { switched_at: now })?);
         if unreadable {
             self.object.put(LAYOUT_KEY, body).await?;
@@ -223,7 +245,7 @@ impl Switch {
 
     /// Take in what the store said, and tell whether it has switched. A slow
     /// read that says it has not may end after another that says it has.
-    fn learn(&self, learned: Known) -> bool {
+    fn learn(&self, learned: Known, access: LayoutAccess) -> bool {
         let switched = matches!(learned, Known::Switched(_));
         let mut already = false;
         let is_news = self.0.send_if_modified(|known| {
@@ -234,7 +256,14 @@ impl Switch {
             switched && !already
         });
         if is_news {
-            info!("The store keeps blobs in place, which nothing undoes");
+            metrics_provider().storage_layout_switched.set(1);
+            match access {
+                LayoutAccess::Switch => info!("The store keeps blobs in place"),
+                LayoutAccess::Read | LayoutAccess::Keep => info!(
+                    "The store keeps blobs in place, which nothing undoes: \
+                     `[global] in_place_blobs = false` has no effect on it"
+                ),
+            }
         }
         switched || already
     }
@@ -305,9 +334,9 @@ mod tests {
         resume();
     }
 
-    /// A rollback to 1.14 stays possible.
+    /// A rollback to 1.14 stays possible until somebody asks for the switch.
     #[tokio::test]
-    async fn no_process_switches_a_store() {
+    async fn only_a_process_told_to_switches_a_store() {
         for_each_backend_in(&[BlobLayout::Former], async |case| {
             for layout in [LayoutAccess::Read, LayoutAccess::Keep] {
                 let store = process(case, layout);
@@ -315,6 +344,13 @@ mod tests {
                 assert!(!store.collects().await.unwrap(), "{layout:?}");
                 assert_eq!(stored(case).await, None, "{layout:?}");
             }
+            // The store is empty, but another process may be about to write to
+            // it what the collector must wait for.
+            let before = Utc::now();
+            let store = process(case, LayoutAccess::Switch);
+            assert!(store.switched().await);
+            assert!(stored(case).await.unwrap() >= before);
+            assert!(!store.collects().await.unwrap());
         })
         .await;
     }
@@ -372,7 +408,7 @@ mod tests {
             assert!(!running.switched().await);
             put_layout(case, Utc::now()).await;
 
-            for layout in [LayoutAccess::Read, LayoutAccess::Keep] {
+            for layout in [LayoutAccess::Read, LayoutAccess::Keep, LayoutAccess::Switch] {
                 assert!(process(case, layout).switched().await, "{layout:?}");
             }
             assert!(!running.switched().await, "asked again too soon");

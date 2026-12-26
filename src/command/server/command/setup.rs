@@ -25,7 +25,6 @@ use crate::layer::handler::IndexLayerJobHandler;
 use crate::registry::blob_store::{BlobStore, BlobStoreConfig};
 use crate::registry::collector::Collector;
 use crate::registry::metadata_store::MetadataStore;
-use crate::registry::metadata_store::layout::LayoutAccess;
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::registry::{Registry, RegistryConfig};
 use crate::replication::ReplicationJobHandler;
@@ -176,7 +175,7 @@ pub async fn build_registry(
         blob_store: blob_backend,
         metadata_store,
         repositories,
-    } = bootstrap::build_context(config, auth_cache, LayoutAccess::Keep).await?;
+    } = bootstrap::build_context(config, auth_cache, config.global.in_place_blobs).await?;
 
     let event_dispatcher = EventDispatcher::from_config(config)?;
 

@@ -13,6 +13,7 @@ use crate::configuration::source::Source;
 use crate::configuration::{Error, ServerConfig};
 use crate::policy::AccessMode;
 use crate::registry::blob_store::{BlobStoreConfig, FsBackendConfig};
+use crate::registry::metadata_store::layout::LayoutAccess;
 use crate::replication::ReplicationMode;
 use crate::test_fixtures::configuration::parse_config;
 
@@ -435,9 +436,12 @@ fn required_client_auth_without_a_ca_bundle_is_rejected() {
 #[test]
 fn the_collector_waits_out_the_longest_request() {
     const FS: &str = "[blob_store.fs]\nroot_dir = \"/var/lib/registry\"";
-    let windows = |server: &str, stores: &str| {
+    let windows = |global: &str, server: &str, stores: &str| {
         let config = format!(
             r#"
+            [global]
+            {global}
+
             [server]
             bind_address = "0.0.0.0"
             {server}
@@ -445,11 +449,12 @@ fn the_collector_waits_out_the_longest_request() {
             {stores}
             "#
         );
-        let config = parse_config(&config).unwrap();
-        (
-            config.request_window_secs().get(),
-            config.gc_window_secs().get(),
-        )
+        parse_config(&config).map(|config| {
+            (
+                config.request_window_secs().get(),
+                config.gc_window_secs().get(),
+            )
+        })
     };
     let short = "query_timeout = 10\nquery_timeout_grace_period = 5";
     let tls = "[server.tls]\nserver_certificate_bundle = \"server.pem\"\n\
@@ -470,23 +475,59 @@ fn the_collector_waits_out_the_longest_request() {
     let blobs = |timeouts: &str| s3("blob_store", timeouts);
 
     let day = 86_400;
-    assert_eq!(windows("", FS), (3660, day), "3600 s, and 60 s of grace");
-    assert_eq!(windows(tls, FS), (3660, day));
-    assert_eq!(windows(short, FS), (15, day));
+    assert_eq!(
+        windows("", "", FS).unwrap(),
+        (3660, day),
+        "3600 s, and 60 s of grace"
+    );
+    assert_eq!(windows("", tls, FS).unwrap(), (3660, day));
+    assert_eq!(windows("", short, FS).unwrap(), (15, day));
     let presigned = "operation_timeout_secs = 5\npresign_ttl_secs = 600";
-    assert_eq!(windows(short, &blobs(presigned)), (600, day));
+    assert_eq!(windows("", short, &blobs(presigned)).unwrap(), (600, day));
     let quick = "operation_timeout_secs = 5\npresign_ttl_secs = 5";
-    assert_eq!(windows(short, &blobs(quick)), (15, day));
+    assert_eq!(windows("", short, &blobs(quick)).unwrap(), (15, day));
     // One call that S3 answers late may still delete what it names.
     let slow = "operation_timeout_secs = 700\npresign_ttl_secs = 5";
-    assert_eq!(windows(short, &blobs(slow)), (700, day));
+    assert_eq!(windows("", short, &blobs(slow)).unwrap(), (700, day));
     let apart = "[metadata_store.fs]\nroot_dir = \"/var/lib/metadata\"";
     let slow_blobs = format!("{}\n{apart}", blobs(slow));
-    assert_eq!(windows(short, &slow_blobs), (700, day));
+    assert_eq!(windows("", short, &slow_blobs).unwrap(), (700, day));
     let default = blobs("presign_ttl_secs = 5");
-    assert_eq!(windows(short, &default), (900, day));
+    assert_eq!(windows("", short, &default).unwrap(), (900, day));
     let metadata = format!("{FS}\n{}", s3("metadata_store", slow));
-    assert_eq!(windows(short, &metadata), (700, day));
-    let long = "query_timeout = 90000";
-    assert_eq!(windows(long, FS), (90_060, 90_060));
+    assert_eq!(windows("", short, &metadata).unwrap(), (700, day));
+    assert_eq!(
+        windows("gc_window_secs = 7200", "", FS).unwrap(),
+        (3660, 7200)
+    );
+    assert_eq!(windows("gc_window_secs = 1", "", FS).unwrap(), (3660, 3660));
+    assert!(windows("gc_window_secs = 0", "", FS).is_err());
+}
+
+#[test]
+fn a_store_switches_to_in_place_blobs_only_on_request() {
+    let in_place = |global: &str| {
+        let config = format!(
+            r#"
+            [global]
+            {global}
+
+            [server]
+            bind_address = "0.0.0.0"
+
+            [blob_store.fs]
+            root_dir = "/var/lib/registry"
+            "#
+        );
+        parse_config(&config).map(|config| config.global.in_place_blobs)
+    };
+    assert_eq!(in_place("").unwrap(), LayoutAccess::Keep);
+    assert_eq!(
+        in_place("in_place_blobs = false").unwrap(),
+        LayoutAccess::Keep
+    );
+    assert_eq!(
+        in_place("in_place_blobs = true").unwrap(),
+        LayoutAccess::Switch
+    );
 }

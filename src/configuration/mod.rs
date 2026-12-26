@@ -43,7 +43,6 @@ use crate::configuration::listeners::TlsListenerConfig;
 use crate::event_webhook::config::EventWebhookConfig;
 use crate::policy::{CelRule, rules_use_pull_time};
 use crate::registry::blob_store::BlobStoreConfig;
-use crate::registry::metadata_store::DEFAULT_GC_WINDOW_SECS;
 use crate::registry::repository;
 
 /// Cross-section validation runs in [`Configuration::from_table`], the one
@@ -112,10 +111,10 @@ impl Configuration {
         .fold(served, NonZeroU64::max)
     }
 
-    /// How long the collector keeps an unused blob: a day, or how long a request
-    /// may run when that is longer.
+    /// How long the collector keeps an unused blob: the configured time, or how
+    /// long a request may run when that is longer.
     pub fn gc_window_secs(&self) -> NonZeroU64 {
-        self.request_window_secs().max(DEFAULT_GC_WINDOW_SECS)
+        self.request_window_secs().max(self.global.gc_window_secs)
     }
 
     /// Deserialize an already parsed TOML tree. `raw` is the document the tree

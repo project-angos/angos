@@ -15,7 +15,7 @@ Repair storage inconsistencies with the `scrub` command and reclaim aged or poli
 
 ## Deletes and Scheduled Maintenance
 
-A delete removes records immediately and answers `202 Accepted`; the freed blob bytes wait for the next `angos scrub` sweep to be reclaimed. Schedule scrub periodically or storage only grows.
+A delete removes records immediately and answers `202 Accepted`; the freed blob bytes wait for the next `angos scrub` sweep to be reclaimed. Schedule scrub periodically or storage only grows. A store that keeps [blobs in place](../reference/configuration.md#in_place_blobs) is the exception: its servers reclaim the bytes, as [described below](#on-a-store-that-keeps-blobs-in-place).
 
 The `scrub` and `prune` commands run as **separate periodic processes** that operate alongside the live server (no shutdown required). The split is:
 
@@ -56,6 +56,14 @@ When the bytes are not worth keeping (a store polluted by a foreign writer, or a
 
 Because scrub quarantines (or with `--delete-unknown`, deletes) what it does not recognize, **run it from the same angos version as the server fleet**. After an upgrade, run `scrub -d` first and review the report.
 
+:::danger
+Never run `angos scrub` or `angos prune` of version 1.14 or older against a store that keeps [blobs in place](../reference/configuration.md#in_place_blobs). It does not know the new keys: it moves them to `_lost_and_found/` and can delete layers that images still use. Angos moves such keys back when it finds them, but it cannot bring back deleted layers.
+:::
+
+### After restoring a backup
+
+Restore the blob store and the metadata store from the same moment, before you start Angos, then run `angos scrub`. Between two backups of different moments, one store names what the other lacks: on a store that keeps [blobs in place](../reference/configuration.md#in_place_blobs), a namespace can then hold a layer whose bytes are gone, and Angos tells clients that they need not push it again. Scrub finds and removes such holds, so the next push uploads the layer.
+
 ### Convergence
 
 A repair can create new derivable state (a recreated revision record lets the next pass re-issue the grants it implies), so a heavily damaged store may need more than one run to fully converge. Run scrub until it reports zero changes; every run is safe to repeat.
@@ -79,6 +87,23 @@ These need an age threshold because a structural check cannot distinguish an in-
 | `--dry-run` | `-d` | Preview what would be deleted without changes |
 | `--uploads <dur>` | `-u` | Age window for upload-lifecycle reclamation (default `1h`) |
 | `--concurrency <N>` | | Namespaces, uploads, blobs, or index entries checked concurrently per sweep (default 25) |
+
+### On a store that keeps blobs in place
+
+On a store that keeps [blobs in place](../reference/configuration.md#in_place_blobs), the servers reclaim unused layers and end idle uploads while they serve, so storage no longer grows between two runs. The bytes of a layer go once no manifest has used it for `gc_window_secs` plus four times the longest request: about 28 hours with the defaults. Keep both commands scheduled. They keep the duties above, with these differences:
+
+- **Scrub audits what the servers rely on.** It removes what crashes and incomplete backups leave: holds whose bytes are gone, marks and announcements nobody came back to, records of manifests that no longer exist. It also records again what a stored manifest uses.
+- **Scrub hands to the servers what may go.** It queues a job for each layer that no manifest uses and for bytes that nothing holds, and a server checks them again before it deletes anything. `--dry-run` lists them as `have the collector release` and `have the collector delete the bytes`. The bytes go once a server has run the jobs, so a second scrub right after the first can list some of them again.
+- **Run scrub once after the switch.** It finds the layers of manifests that an earlier version deleted, which no server looks at by itself.
+- **Prune leaves unused layers alone.** [`gc_window_secs`](../reference/configuration.md#global-options-global) decides how long they stay, whatever `-u` and the retention policies say. Retention policies still delete tags and manifests, whose layers the servers then free.
+- **Prune leaves the uploads that began after the switch to the servers.** It still deletes those that began before, and aborts the S3 multipart uploads that no session names any more.
+- **Give both commands the timeouts of the servers.** They tell the traces of a crash from a running request by its age, which `query_timeout`, `query_timeout_grace_period`, `presign_ttl_secs` and `operation_timeout_secs` bound.
+
+To see that the servers keep up, watch these:
+
+- **The queue.** [`angos_job_queue_pending{queue="gc"}`](../reference/metrics.md#angos_job_queue_pending) counts the jobs of the collector that are due within ten minutes. If it keeps growing, look for errors in the logs of the servers. A job that fails comes back, however often it fails, so none ever dead-letters. The jobs API and the web UI leave this queue out.
+- **The result.** [`angos_gc_reclaimed_blobs_total` and `angos_gc_reclaimed_bytes_total`](../reference/metrics.md#angos_gc_reclaimed_blobs_total) count what the servers deleted, and each deleted blob gives one line in the log at level `info`.
+- **An unreadable manifest.** The servers read once each manifest that was in a namespace before the switch, to learn what it uses. If they cannot read one, they delete no layer of that namespace, name the manifest in an error log, and try again, about once an hour with the defaults. `angos scrub` reports the manifest as corrupt. Push it again, delete it by its digest, or raise `max_manifest_size` if the manifest is larger. Other namespaces do not wait for it.
 
 ---
 
@@ -111,7 +136,7 @@ Schedule maintenance with a systemd timer (host installs) or a Kubernetes CronJo
 
 The `_catalog` listing is derived directly from stored content: a namespace appears exactly when it holds at least one revision or tag, and disappears as soon as the last one is deleted. No scrub run or namespace registration step is involved.
 
-Blob ownership markers are kept until the client issues an explicit `DELETE /v2/<name>/blobs/<digest>` request or prune reclaims a grant whose manifest never landed. This reflects the OCI blob lifecycle and is not a leak.
+Blob ownership markers are kept until the client issues an explicit `DELETE /v2/<name>/blobs/<digest>` request or prune reclaims a grant whose manifest never landed; on a store that keeps [blobs in place](../reference/configuration.md#in_place_blobs), until no manifest has used the blob for `gc_window_secs`. This reflects the OCI blob lifecycle and is not a leak.
 
 ### Systemd Timer
 
@@ -251,6 +276,8 @@ See [Configure Retention Policies](configure-retention-policies.md) for detailed
 | Unrecognized key | `scrub`: quarantined to `_lost_and_found/` |
 | Whole namespace | `prune`: not owned by any configured `[repository]` (revisions, tags, in-flight uploads, plus the namespace's blob-ownership grants) |
 
+On a store that keeps [blobs in place](#on-a-store-that-keeps-blobs-in-place), the servers delete the blobs and the uploads.
+
 ### Clearing Orphan Namespaces
 
 Orphan-namespace clearing runs on **every prune** unless `prune_orphan_namespaces = false` is set in `[global]`. When a `[repository]` is removed from configuration (or data predates it), the namespaces it held resolve to no repository, yet their manifests, tags, and blobs would linger forever. Prune removes the revisions, tags, and in-flight uploads of every such namespace and reclaims their blob bytes by revoking those blobs' ownership grants when no still-configured namespace shares them, so the blast radius is **every namespace whose owning repository is not in your config**, not just empty ones.
@@ -258,7 +285,7 @@ Orphan-namespace clearing runs on **every prune** unless `prune_orphan_namespace
 Safeguards apply:
 
 - **Dry-run after config changes.** Run `angos prune --dry-run` after removing or renaming a `[repository]` and confirm the listed deletions only cover namespaces you intend to drop.
-- **Byte reclaim may take a follow-up scrub.** Prune clears the namespace's links and grants; a scrub reclaims blob bytes the cascade freed.
+- **Byte reclaim may take a follow-up scrub.** Prune clears the namespace's links and grants; a scrub reclaims blob bytes the cascade freed, or the servers do on a store that keeps [blobs in place](#on-a-store-that-keeps-blobs-in-place).
 - **Run with no writers on orphan namespaces.** A client can still push to a namespace that maps to no repository; a later prune mops up anything pushed during the clear.
 - **Opt out.** With `prune_orphan_namespaces = false`, prune leaves namespaces no repository owns alone; the global retention policy still applies to their content.
 - **Empty-config guard.** If no `[repository]` is configured, every namespace would be an orphan, so the clearing is skipped with a warning and nothing is deleted; an emptied config can never wipe the registry.
@@ -312,7 +339,7 @@ curl http://localhost:8000/v2/_angos/namespaces/list?repository=<repository> | j
 ### Storage Not Reduced
 
 - Blobs may be shared across manifests
-- Run scrub after prune or a manifest deletion; it reclaims the blobs they leave unreferenced
+- Run scrub after prune or a manifest deletion; it reclaims the blobs they leave unreferenced. On a store that keeps blobs in place, the servers do, [about a day later](#on-a-store-that-keeps-blobs-in-place)
 - Check for incomplete uploads (`prune -u`)
 
 ### Unexpected Keys in `_lost_and_found/`

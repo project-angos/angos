@@ -31,6 +31,7 @@ use angos_storage::ObjectStore;
 use crate::command::maintenance::categorize::{KeyCategory, categorize};
 use crate::jobs::Queue;
 use crate::jobs::store::{Error as JobError, JOBS_ROOT, JobEnvelope, JobHandler, JobStore};
+use crate::metrics_provider::metrics_provider;
 use crate::registry::Error;
 use crate::registry::blob_store::BlobStore;
 use crate::registry::keys::{
@@ -919,6 +920,8 @@ impl Collector {
         self.blob_store.delete_at(digest, placement).await?;
         if let Some(size) = size {
             info!("Deleted the {size} bytes of {digest} at '{placement}', which nothing held");
+            metrics_provider().gc_reclaimed_blobs_total.inc();
+            metrics_provider().gc_reclaimed_bytes_total.inc_by(size);
         }
         // The listing of a layer's files tells of the digest, wherever its
         // bytes are, and is made again when asked for.

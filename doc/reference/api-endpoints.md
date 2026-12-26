@@ -64,7 +64,8 @@ that namespace, Angos returns `DENIED` (HTTP 405, the status the spec lists for 
 delete) and leaves the blob unchanged; the message names the reason, which the client resolves by
 deleting the manifest first. After those references are removed, deleting the blob removes that
 namespace's ownership and answers `202 Accepted`; when no namespace references the digest, the
-blob's bytes are reclaimed by the next `angos scrub` sweep.
+blob's bytes are reclaimed by the next `angos scrub` sweep, or by the servers on a store that keeps
+[blobs in place](configuration.md#in_place_blobs).
 
 ### Blob Upload
 
@@ -79,6 +80,10 @@ session, or `201 Created` when the blob is already available or was uploaded by 
 On an S3 blob store every upload-session response carries `OCI-Chunk-Min-Length`, set to
 `multipart_part_size`: the smallest chunk Angos takes in a `PATCH` that is not the upload's last. A
 filesystem store has no minimum and sends no header.
+
+On a store that keeps [blobs in place](configuration.md#in_place_blobs), an upload that its client
+left idle for longer than the longest request is gone: every request to it returns
+`BLOB_UPLOAD_UNKNOWN`, and the client starts a new one.
 
 Query parameters:
 - `digest` - Return the existing blob (returns `201 Created`) when the requested namespace already
@@ -185,7 +190,8 @@ Delete a manifest by tag or digest, answering `202 Accepted`. Deleting by tag re
 tag. Deleting by digest also removes tags pointing at the digest; the manifest body's bytes are
 reclaimed by the next `angos scrub` sweep once no namespace references it. Config and layer blobs
 remain owned by the namespace until they are deleted through the blob endpoint or scrubbed as
-orphans.
+orphans. On a store that keeps [blobs in place](configuration.md#in_place_blobs), the servers reclaim
+all of them once no manifest has used them for `gc_window_secs`.
 
 #### Replication request header
 
@@ -662,7 +668,9 @@ admin API).
 Query parameters:
 - `n` - Maximum number of results (default 150)
 - `after` - Pagination cursor: the `next` value from the previous page
-- `queue` - Queue to administer: `cache` (default) or `replication`
+- `queue` - Queue to administer: `cache` (default) or `replication`. The `gc` queue of a store that
+  keeps [blobs in place](configuration.md#in_place_blobs) is not among them: its jobs repeat
+  themselves until they succeed
 
 An unknown `queue` value, or any malformed query value (for example a non-numeric or zero `n`), rejects the
 request rather than silently falling back to the default `cache` queue: the `GET` listings return
