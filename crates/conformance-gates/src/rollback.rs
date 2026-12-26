@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
+use futures_util::future::TryFutureExt;
 use futures_util::stream::{self, StreamExt};
 use reqwest::StatusCode;
 use serde_json::json;
@@ -45,9 +46,9 @@ const ROUNDS: usize = 100;
 pub async fn rollback(state_dir: &Path) -> GateResult<()> {
     let started = Instant::now();
     try_join!(
-        there_and_back(state_dir),
-        both_at_once(state_dir),
-        switched(state_dir)
+        there_and_back(state_dir).map_err(|error| error.of_scenario("turns")),
+        both_at_once(state_dir).map_err(|error| error.of_scenario("shared")),
+        switched(state_dir).map_err(|error| error.of_scenario("switched"))
     )?;
     println!(
         "GATE rollback: PASS (took turns, shared a store, served a switched one, in {}s)",
@@ -148,7 +149,7 @@ async fn there_and_back(state_dir: &Path) -> GateResult<()> {
     let pure = Site::try_new(state_dir, "pure", None).await?;
     let site = Site::try_new(state_dir, "turns", None).await?;
     let (pure, outbound) = try_join!(
-        outbound(&pure, Version::Former),
+        outbound(&pure, Version::Former).map_err(|error| error.of_scenario("pure")),
         outbound(&site, Version::Current)
     )?;
     let Outbound {
@@ -450,4 +451,29 @@ async fn bytes_of(site: &Site, layers: &BTreeSet<String>) -> GateResult<Vec<Stri
         found.extend(site.store.keys_under(&grants).await?);
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// The scenarios run at once, and the error of a request is only its URL.
+    #[tokio::test]
+    async fn a_failed_request_tells_its_scenario_and_its_cause() {
+        let nobody = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let registry = RegistryClient::new(format!("http://{nobody}"));
+
+        let error = registry.get("/v2/").await.err().unwrap();
+
+        let report = error.of_scenario("switched").report();
+        assert!(
+            report.contains("switched") && report.contains("Connection refused"),
+            "{report}"
+        );
+    }
 }

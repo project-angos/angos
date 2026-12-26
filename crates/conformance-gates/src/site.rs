@@ -36,6 +36,9 @@ pub struct Site {
     pub store: GateStore,
     /// What every configuration has in common.
     config: String,
+    /// What only this version is told of how long a request may take: 1.14 counts
+    /// it from the start of a connection, and cuts off the requests after it.
+    limits: String,
     former: String,
     current: String,
     /// The configuration and the log of every process, in the order they ran.
@@ -78,18 +81,16 @@ impl Site {
             "[repository.\"app\"]\n[global.access_policy]\ndefault = \"allow\"\n[global.index]\n\
              default = \"index\"\n[server]\nbind_address = \"127.0.0.1\"\n",
         );
-        if let Some(secs) = request_secs {
+        let limits = request_secs.map_or_default(|secs| {
             let served = secs - 1;
-            let _ = writeln!(
-                config,
-                "query_timeout = {served}\nquery_timeout_grace_period = 1"
-            );
-        }
+            format!("query_timeout = {served}\nquery_timeout_grace_period = 1\n")
+        });
         let dir = state_dir.join(name);
         create_dir_all(&dir)?;
         Ok(Self {
             store,
             config,
+            limits,
             former: require_env("GATE_FORMER_BIN")?,
             current: require_env("GATE_ANGOS_BIN")?,
             dir,
@@ -104,15 +105,15 @@ impl Site {
         port: u16,
         global: &str,
     ) -> GateResult<(AngosRunner, PathBuf)> {
-        let (label, binary) = match version {
-            Version::Former => ("former", &self.former),
-            Version::Current => ("current", &self.current),
+        let (label, binary, limits) = match version {
+            Version::Former => ("former", &self.former, ""),
+            Version::Current => ("current", &self.current, self.limits.as_str()),
         };
         let run = self.runs.fetch_add(1, Ordering::Relaxed);
         let config = self.dir.join(format!("{run:02}-{label}.toml"));
         write(
             &config,
-            format!("{}port = {port}\n[global]\n{global}\n", self.config),
+            format!("{}{limits}port = {port}\n[global]\n{global}\n", self.config),
         )?;
         let runner =
             AngosRunner::from_binary(binary.clone(), config.to_string_lossy().into_owned());

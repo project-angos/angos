@@ -44,8 +44,9 @@ const CHAOS_MAX_BACKLOG: usize = 32_000;
 const CHAOS_SEED_CONCURRENCY: usize = 32;
 const CHAOS_POLL: Duration = Duration::from_millis(5);
 /// How long the server may take to end the uploads of the gates and look at
-/// what they brought: a switched store first waits out its former requests.
-const SETTLE_DEADLINE: Duration = Duration::from_mins(10);
+/// what they brought. In a store that has just switched it waits six minutes
+/// for whoever may not know of that yet; the rest is for a slow machine.
+const SETTLE_DEADLINE: Duration = Duration::from_mins(20);
 const SETTLE_PAUSE: Duration = Duration::from_secs(3);
 /// Images the populate helper pushes; enough to clear every gate floor.
 pub const DEFAULT_POPULATE_IMAGES: usize = 60;
