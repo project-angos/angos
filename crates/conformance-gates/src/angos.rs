@@ -1,12 +1,12 @@
 use std::env;
 use std::fmt;
-use std::fs::write;
+use std::fs::{File, write};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::select;
 
 use crate::error::{GateError, GateResult, ensure};
@@ -55,6 +55,26 @@ impl AngosRunner {
             ));
         };
         Ok(Self { mode, config })
+    }
+
+    /// Run the binary at `path`, whatever the environment says.
+    pub fn from_binary(path: String, config: String) -> Self {
+        Self {
+            mode: RunnerMode::Binary(path),
+            config,
+        }
+    }
+
+    /// Start a server that logs to `log_path` and dies with the gate.
+    pub fn spawn_server(&self, log_path: &Path) -> GateResult<Child> {
+        let log = File::create(log_path)?;
+        Ok(self
+            .command_with(&self.config, &["server"])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()?)
     }
 
     pub fn config_path(&self) -> &str {
