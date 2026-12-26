@@ -273,6 +273,13 @@ async fn seed_leftovers(site: &Site<'_>, manifest: &Digest, since: DateTime<Utc>
         "remove invalid link from blob index '{namespace}/{lost}': '{link}'"
     ));
 
+    // What 1.14 left of a manifest whose keys are gone.
+    let unnamed = put_blob_direct(&site.case.blob_store(), b"unnamed").await;
+    let data = unnamed.blob_path();
+    found.push(format!(
+        "have the collector delete the bytes of '{unnamed}' at '{data}', which nothing holds"
+    ));
+
     let emptied = Namespace::try_new("test-repo/emptied").unwrap();
     site.store.set_uses_known(&emptied).await.unwrap();
     let key = emptied.uses_known_path();

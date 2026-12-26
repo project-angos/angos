@@ -7,12 +7,13 @@ use angos_oci::{Digest, Namespace};
 use angos_storage::Error as StorageError;
 
 use crate::command::maintenance::Error;
-use crate::command::maintenance::action::{Action, WalkedStore};
+use crate::command::maintenance::action::{Action, InPlaceAction, WalkedStore};
 use crate::command::maintenance::categorize::UploadArtifact;
 use crate::command::maintenance::executor::object_younger_than_grace;
 use crate::command::scrub::validate::Validator;
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::upload_session::SessionFile;
+use crate::registry::collector::GcJob;
 use crate::registry::keys::{DigestExt, Placement};
 
 impl Validator {
@@ -37,9 +38,9 @@ impl Validator {
         }
     }
 
-    /// Delete unreferenced bytes, unless the reference walk read references
-    /// the per-blob index read did not, in which case reclaim waits for the
-    /// next run.
+    /// Delete unreferenced bytes, or have the collector do it in a store that
+    /// keeps blobs in place. Reclaim waits for the next run when the reference
+    /// walk read references the per-blob index read did not.
     async fn reclaim_orphan_blob(&self, digest: &Digest) -> Result<(), Error> {
         // The index read pages one directory listing while the reference walk
         // scanned the whole store; disagreement means a listing dropped a key
@@ -64,7 +65,15 @@ impl Validator {
         if young.is_none_or(|fresh| fresh) {
             return Ok(());
         }
-        self.emit(Action::DeleteOrphanBlob(digest.clone())).await
+        let action = if self.metadata_store.switched().await {
+            Action::InPlace(InPlaceAction::Collect(GcJob::Bytes {
+                digest: digest.clone(),
+                placement: Placement::Digest,
+            }))
+        } else {
+            Action::DeleteOrphanBlob(digest.clone())
+        };
+        self.emit(action).await
     }
 
     /// One upload-session artifact: scrub validates the session record's

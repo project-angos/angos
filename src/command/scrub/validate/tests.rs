@@ -654,11 +654,8 @@ async fn a_blob_the_reference_walk_saw_referenced_is_never_reclaimed() {
 
         let emitted = sink.lock().unwrap();
         assert!(
-            !emitted
-                .iter()
-                .any(|action| matches!(action, Action::DeleteOrphanBlob(d) if d == &layer_digest)),
-            "the shard walk saw references, so the bytes must not be reclaimed, got: {:?}",
-            emitted.iter().map(ToString::to_string).collect::<Vec<_>>()
+            emitted.is_empty(),
+            "the shard walk saw references, so the bytes must not be reclaimed, got: {emitted:?}"
         );
     })
     .await;
