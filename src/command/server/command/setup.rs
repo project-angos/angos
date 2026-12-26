@@ -235,7 +235,7 @@ pub async fn build_registry(
     {
         claim_pools.push(ClaimPool {
             job_store,
-            handler: Arc::new(ScanJobHandler::new(
+            handler: Arc::new(ScanJobHandler::try_new(
                 registry.clone(),
                 blob_backend,
                 metadata_store,
@@ -341,7 +341,7 @@ mod tests {
         let mock_server = MockServer::start().await;
         let client: Arc<RegistryClient> = downstream_client(&mock_server.uri());
         let stack = build_stack(repository_with_downstream(REPO, client));
-        let namespace = Namespace::new(NAMESPACE).unwrap();
+        let namespace = Namespace::try_new(NAMESPACE).unwrap();
 
         let (manifest_digest, config_digest, layer_digest) =
             seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
@@ -358,7 +358,7 @@ mod tests {
             .await;
 
         let repository = stack.registry.repository_for_namespace(&namespace);
-        let tag = Tag::new("v1").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         stack
             .registry
             .dispatch_replication(
@@ -430,7 +430,7 @@ mod tests {
         stack
             .job_store
             .enqueue(
-                JobEnvelope::new(
+                JobEnvelope::try_new(
                     Queue::Replication,
                     REPLICATION_PUSH_MANIFEST_KIND,
                     &format!("{}.eu:nginx:v1", Queue::Replication),

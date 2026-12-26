@@ -36,7 +36,7 @@ fn backend_with(uniform_parts: bool, part_size: u64) -> Backend {
         multipart_part_size: ByteSize(part_size),
         ..integration_config(format!("storage-s3-tests/{}", Uuid::new_v4()))
     };
-    let client = Arc::new(S3Backend::new(&config).expect("s3 client"));
+    let client = Arc::new(S3Backend::try_new(&config).expect("s3 client"));
     Backend::builder(client)
         .part_size(part_size)
         .uniform_parts(uniform_parts)
@@ -519,7 +519,7 @@ async fn abort_upload_tolerates_an_upload_a_peer_already_aborted() {
         .mount(&server)
         .await;
 
-    let client = Arc::new(S3Backend::new(&config).expect("s3 client"));
+    let client = Arc::new(S3Backend::try_new(&config).expect("s3 client"));
     let backend = Backend::builder(client).build();
 
     backend
@@ -574,8 +574,9 @@ fn splitting_a_huge_append_leaves_a_small_remainder() {
 
 #[test]
 fn part_size_below_the_s3_floor_is_raised_to_it() {
-    let client =
-        Arc::new(S3Backend::new(&mock_config("http://127.0.0.1:1".to_owned())).expect("s3 client"));
+    let client = Arc::new(
+        S3Backend::try_new(&mock_config("http://127.0.0.1:1".to_owned())).expect("s3 client"),
+    );
     let backend = Backend::builder(client).part_size(1024).build();
 
     let plan = plan_known_length_parts(true, backend.part_size, MIN_PART_SIZE * 3);
@@ -628,7 +629,7 @@ async fn list_children_bounds_on_the_bare_name_and_drops_the_named_child() {
         .mount(&server)
         .await;
 
-    let client = Arc::new(S3Backend::new(&config).expect("s3 client"));
+    let client = Arc::new(S3Backend::try_new(&config).expect("s3 client"));
     let page = Backend::builder(client)
         .build()
         .list_children("sa", 10, None, Some("v1".to_string()))

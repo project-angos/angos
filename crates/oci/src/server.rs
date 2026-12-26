@@ -41,7 +41,7 @@ pub fn accepted_content_types(headers: &HeaderMap) -> Vec<MediaRange> {
         .iter()
         .filter_map(|header| header.to_str().ok())
         .flat_map(|header| header.split(','))
-        .filter_map(|member| MediaRange::new(member.trim()).ok())
+        .filter_map(|member| MediaRange::try_new(member.trim()).ok())
         .collect();
     // Stable, so equal qualities keep the client's order.
     media_ranges.sort_by_key(|media_range| Reverse(quality(media_range.as_str())));
@@ -369,7 +369,7 @@ mod tests {
     }
 
     fn namespace() -> Namespace {
-        Namespace::new("test-repo").unwrap()
+        Namespace::try_new("test-repo").unwrap()
     }
 
     #[test]
@@ -397,7 +397,7 @@ mod tests {
         let namespace = namespace();
         let headers = upload_progress_headers(
             &namespace,
-            &UploadSessionId::new(SAMPLE_SESSION).unwrap(),
+            &UploadSessionId::try_new(SAMPLE_SESSION).unwrap(),
             0,
             None,
             None,
@@ -416,7 +416,7 @@ mod tests {
     fn upload_progress_headers_report_current_range() {
         let headers = upload_progress_headers(
             &namespace(),
-            &UploadSessionId::new(SAMPLE_SESSION).unwrap(),
+            &UploadSessionId::try_new(SAMPLE_SESSION).unwrap(),
             42,
             None,
             None,
@@ -428,7 +428,7 @@ mod tests {
 
         let headers = upload_progress_headers(
             &namespace(),
-            &UploadSessionId::new(SAMPLE_SESSION).unwrap(),
+            &UploadSessionId::try_new(SAMPLE_SESSION).unwrap(),
             42,
             Some(0),
             Some(5_242_880),
@@ -441,7 +441,7 @@ mod tests {
 
     #[test]
     fn manifest_headers_carry_digest_length_and_media_type() {
-        let media_type = MediaType::new(MANIFEST_MEDIA_TYPE).unwrap();
+        let media_type = MediaType::try_new(MANIFEST_MEDIA_TYPE).unwrap();
         let headers = manifest_headers(Some(&media_type), &digest(), 42).unwrap();
         assert_eq!(headers[&DOCKER_CONTENT_DIGEST], digest().to_string());
         assert_eq!(headers[&CONTENT_LENGTH], "42");
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn served_manifests_and_blobs_are_sandboxed() {
-        let html = MediaType::new("text/html").unwrap();
+        let html = MediaType::try_new("text/html").unwrap();
         for headers in [
             manifest_headers(Some(&html), &digest(), 1).unwrap(),
             blob_headers(&digest(), 1).unwrap(),
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn manifest_redirect_headers_carry_location_digest_and_media_type() {
-        let media_type = MediaType::new(MANIFEST_MEDIA_TYPE).unwrap();
+        let media_type = MediaType::try_new(MANIFEST_MEDIA_TYPE).unwrap();
         let headers =
             manifest_redirect_headers("https://cdn/manifest", &digest(), Some(&media_type))
                 .unwrap();
@@ -476,8 +476,8 @@ mod tests {
 
     #[test]
     fn put_manifest_headers_name_where_the_manifest_landed() {
-        let namespace = Namespace::new("test/repo").unwrap();
-        let reference = Reference::Tag(Tag::new("latest").unwrap());
+        let namespace = Namespace::try_new("test/repo").unwrap();
+        let reference = Reference::Tag(Tag::try_new("latest").unwrap());
         let headers = put_manifest_headers(&namespace, &reference, &digest(), None, &[]).unwrap();
         assert_eq!(headers[&LOCATION], "/v2/test/repo/manifests/latest");
         assert_eq!(headers[&DOCKER_CONTENT_DIGEST], digest().to_string());
@@ -487,9 +487,12 @@ mod tests {
 
     #[test]
     fn put_manifest_headers_echo_the_subject_and_the_tags_bound() {
-        let namespace = Namespace::new("test/repo").unwrap();
+        let namespace = Namespace::try_new("test/repo").unwrap();
         let reference = Reference::Digest(digest());
-        let tags = vec![Tag::new("1.2.3").unwrap(), Tag::new("latest").unwrap()];
+        let tags = vec![
+            Tag::try_new("1.2.3").unwrap(),
+            Tag::try_new("latest").unwrap(),
+        ];
         let headers =
             put_manifest_headers(&namespace, &reference, &digest(), Some(&digest()), &tags)
                 .unwrap();
@@ -499,8 +502,8 @@ mod tests {
 
     #[test]
     fn a_built_url_splits_back_into_its_pieces() {
-        let namespace = Namespace::new("test/repo").unwrap();
-        let reference = Reference::Tag(Tag::new("latest").unwrap());
+        let namespace = Namespace::try_new("test/repo").unwrap();
+        let reference = Reference::Tag(Tag::try_new("latest").unwrap());
         let digest = digest();
         let after_prefix = |url: String| url.strip_prefix(API_PREFIX).unwrap().to_string();
 

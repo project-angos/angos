@@ -168,7 +168,7 @@ async fn sweep_one_ref(
         Err(RegistryError::BlobUnknown | RegistryError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
-    let Ok(namespace) = Namespace::new(namespace_raw) else {
+    let Ok(namespace) = Namespace::try_new(namespace_raw) else {
         return Ok(());
     };
     // A key with no timestamp is kept rather than raced against an upload that
@@ -227,7 +227,7 @@ mod tests {
     use crate::registry::test_utils::{create_test_repositories, for_each_backend};
 
     fn resolver() -> RepositoryResolver {
-        RepositoryResolver::new(create_test_repositories())
+        RepositoryResolver::try_new(create_test_repositories())
             .expect("test repositories must not overlap")
     }
 
@@ -256,7 +256,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_reaps_obsolete_upload_and_keeps_recent() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let blob_store = test_case.blob_store();
 
             let old_uuid = UploadSessionId::generate();
@@ -319,8 +319,8 @@ mod tests {
     async fn sweep_clears_the_fresh_uploads_of_an_orphan_namespace() {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
-            let ghost = Namespace::new("ghost/app").unwrap();
-            let owned = Namespace::new("test-repo/app").unwrap();
+            let ghost = Namespace::try_new("ghost/app").unwrap();
+            let owned = Namespace::try_new("test-repo/app").unwrap();
             for namespace in [&ghost, &owned] {
                 blob_store
                     .create_upload(namespace, &UploadSessionId::generate(), None)
@@ -329,7 +329,7 @@ mod tests {
             }
 
             let unconfigured =
-                RepositoryResolver::new(Arc::new(HashMap::new())).expect("empty resolver");
+                RepositoryResolver::try_new(Arc::new(HashMap::new())).expect("empty resolver");
             for (resolver, orphans, cleared) in [
                 (resolver(), OrphanNamespaces::Cleared, vec![&ghost]),
                 (resolver(), OrphanNamespaces::Kept, vec![]),
@@ -359,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_ages_a_session_on_its_record() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/shapes").unwrap();
+            let namespace = Namespace::try_new("test-repo/shapes").unwrap();
             let blob_store = test_case.blob_store();
             let objects = blob_store.object_store();
             let old_ts = Utc::now() - Duration::hours(2);
@@ -410,7 +410,7 @@ mod tests {
     #[tokio::test]
     async fn byteless_purge_keeps_young_sibling_own_key() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/byteless-own").unwrap();
+            let namespace = Namespace::try_new("test-repo/byteless-own").unwrap();
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
 
@@ -465,7 +465,7 @@ mod tests {
     #[tokio::test]
     async fn byteless_reference_entries_are_purged_past_the_window() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/byteless").unwrap();
+            let namespace = Namespace::try_new("test-repo/byteless").unwrap();
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
 

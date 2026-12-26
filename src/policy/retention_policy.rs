@@ -189,7 +189,7 @@ mod tests {
         let policy = policy(&["image.namespace.startsWith('prod/')"]);
         let image = |namespace: &str| {
             ManifestImage::new(
-                &Namespace::new(namespace).unwrap(),
+                &Namespace::try_new(namespace).unwrap(),
                 None,
                 None,
                 None,
@@ -298,7 +298,7 @@ mod tests {
     /// documented as `0` if never pulled; pre-epoch dates saturate to `0`.
     #[test]
     fn new_resolves_absent_and_pre_epoch_timestamps() {
-        let app = Namespace::new("app").unwrap();
+        let app = Namespace::try_new("app").unwrap();
         let absent = ManifestImage::new(&app, None, None, None, fixed_now());
         assert_eq!(
             (absent.pushed_at, absent.last_pulled_at),

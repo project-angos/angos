@@ -285,7 +285,7 @@ struct RequestTarget {
 }
 
 impl S3Client {
-    pub fn new(config: &BackendConfig) -> Result<Self, S3Error> {
+    pub fn try_new(config: &BackendConfig) -> Result<Self, S3Error> {
         let endpoint_url = Url::parse(&config.endpoint)
             .map_err(|e| S3Error::configuration(format!("invalid S3 endpoint: {e}")))?;
         let host = endpoint_url
@@ -940,7 +940,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let client = S3Client::new(&mock_config(server.uri())).unwrap();
+        let client = S3Client::try_new(&mock_config(server.uri())).unwrap();
         let signed = Bytes::from(vec![0u8; MAX_SIGNED_PAYLOAD]);
         let unsigned = Bytes::from(vec![0u8; MAX_SIGNED_PAYLOAD + 1]);
 
@@ -1004,7 +1004,7 @@ mod tests {
     }
 
     fn test_client() -> S3Client {
-        S3Client::new(&BackendConfig {
+        S3Client::try_new(&BackendConfig {
             access_key_id: "AKIDEXAMPLE".to_string(),
             secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
             endpoint: "https://s3.amazonaws.com".to_string(),
@@ -1055,7 +1055,7 @@ mod tests {
 
     #[test]
     fn request_target_preserves_endpoint_base_path_once() {
-        let client = S3Client::new(&BackendConfig {
+        let client = S3Client::try_new(&BackendConfig {
             access_key_id: "key".to_string(),
             secret_key: "secret".to_string(),
             endpoint: "https://object.example.com/base/".to_string(),

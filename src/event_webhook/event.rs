@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn each_kind_keeps_its_published_payload_shape() {
         let digest: Digest = FIXTURE_DIGEST.parse().unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let by_tag = Reference::Tag(tag.clone());
         let by_digest = Reference::Digest(digest.clone());
 
@@ -492,7 +492,7 @@ mod tests {
         ];
 
         for (subject, mut expected) in cases {
-            let namespace = Namespace::new("library/nginx").unwrap();
+            let namespace = Namespace::try_new("library/nginx").unwrap();
             let event = Event::new(subject, &namespace, "hub", None);
             expected["namespace"] = json!("library/nginx");
             expected["repository"] = json!("hub");
@@ -510,9 +510,9 @@ mod tests {
     /// created. Only the by-digest forms name a digest.
     #[test]
     fn an_operation_reports_every_event_it_fans_out_to() {
-        let namespace = Namespace::new("library/nginx").unwrap();
+        let namespace = Namespace::try_new("library/nginx").unwrap();
         let digest: Digest = FIXTURE_DIGEST.parse().unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let by_tag = Reference::Tag(tag);
         let by_digest = Reference::Digest(digest.clone());
         let kinds = |events: &[Event]| -> Vec<&'static str> {
@@ -532,7 +532,7 @@ mod tests {
         assert_eq!(kinds(&deleted_by_digest), vec!["manifest.delete"]);
         assert_eq!(body(&deleted_by_digest[0])["digest"], json!(FIXTURE_DIGEST));
 
-        let created = [Tag::new("stable").unwrap()];
+        let created = [Tag::try_new("stable").unwrap()];
         let pushed_by_tag =
             Event::put_manifest(&namespace, "hub", &digest, &by_tag, &created, None);
         assert_eq!(

@@ -109,7 +109,7 @@ fn resolve_queues(requested: &[String], scan_configured: bool) -> Result<Vec<Que
 }
 
 impl Command {
-    pub async fn new(options: &Options, config: &Configuration) -> Result<Self, Error> {
+    pub async fn try_new(options: &Options, config: &Configuration) -> Result<Self, Error> {
         let context = WorkerContext::build(config).await?;
 
         let mut queues = Vec::new();
@@ -331,7 +331,7 @@ impl WorkerContext {
                         "[global.scan] is required to drain the scan queue".to_string(),
                     ))
                 })?;
-                Arc::new(ScanJobHandler::new(
+                Arc::new(ScanJobHandler::try_new(
                     self.registry.clone(),
                     self.blob_store.clone(),
                     self.metadata_store.clone(),
@@ -437,7 +437,7 @@ mod tests {
         let storage: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
         let metadata_store = Arc::new(MetadataStore::new(storage.clone(), Settings::default()));
         let blob_store = Arc::new(BlobStore::new(storage, None));
-        let repositories = Arc::new(RepositoryResolver::new(Arc::new(HashMap::new())).unwrap());
+        let repositories = Arc::new(RepositoryResolver::try_new(Arc::new(HashMap::new())).unwrap());
 
         let registry = Registry::new(
             blob_store.clone(),
@@ -480,7 +480,7 @@ mod tests {
             ),
         ] {
             let envelope =
-                JobEnvelope::new(foreign_queue, foreign_kind, "lock", &serde_json::json!({}))
+                JobEnvelope::try_new(foreign_queue, foreign_kind, "lock", &serde_json::json!({}))
                     .unwrap();
             let handler = context.components_for(queue).unwrap().handler;
             let err = handler
@@ -617,7 +617,7 @@ mod tests {
             token = "scan-secret"
         "#,
         );
-        let command = Command::new(&options, &with_scanner).await.unwrap();
+        let command = Command::try_new(&options, &with_scanner).await.unwrap();
         let running: Vec<Arc<Components>> = command
             .queues
             .iter()

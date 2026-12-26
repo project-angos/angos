@@ -70,21 +70,21 @@ pub struct Command {
 }
 
 impl Command {
-    pub async fn new(config: &Configuration) -> Result<Command, Error> {
+    pub async fn try_new(config: &Configuration) -> Result<Command, Error> {
         let auth_cache = config.cache.to_backend().map_err(bootstrap::Error::Cache)?;
         let BuiltRegistry {
             registry,
             depth_refresh,
             claim_pools,
         } = setup::build_registry(config, &auth_cache).await?;
-        let context = ServerContext::new(config, registry)?;
+        let context = ServerContext::try_new(config, registry)?;
 
         let listener = match &config.server {
             ServerConfig::Insecure(server_config) => {
                 ServiceListener::Insecure(InsecureListener::new(server_config, context))
             }
             ServerConfig::Tls(server_config) => {
-                ServiceListener::Secure(TlsListener::new(server_config, context)?)
+                ServiceListener::Secure(TlsListener::try_new(server_config, context)?)
             }
         };
 
@@ -122,7 +122,7 @@ impl Command {
             depth_refresh,
             claim_pools,
         } = setup::build_registry(config, &auth_cache).await?;
-        let context = ServerContext::new(config, registry)?;
+        let context = ServerContext::try_new(config, registry)?;
 
         // The TLS reload is the last step that can fail, and it fails before
         // swapping anything, so a refused configuration changes nothing.

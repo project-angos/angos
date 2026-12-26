@@ -37,7 +37,7 @@ pub struct ScanJobHandler {
 }
 
 impl ScanJobHandler {
-    pub fn new(
+    pub fn try_new(
         registry: Arc<Registry>,
         blob_store: Arc<BlobStore>,
         metadata_store: Arc<MetadataStore>,
@@ -138,7 +138,7 @@ impl ScanJobHandler {
         report: &[u8],
     ) -> Result<(), Error> {
         let sarif =
-            MediaType::new(SARIF_MEDIA_TYPE).map_err(|e| Error::Execution(e.to_string()))?;
+            MediaType::try_new(SARIF_MEDIA_TYPE).map_err(|e| Error::Execution(e.to_string()))?;
         let config = self
             .push_blob(namespace, MediaType::oci_empty(), EMPTY_CONFIG_BODY)
             .await?;

@@ -119,7 +119,7 @@ impl BasicAuthValidator {
     /// # Errors
     ///
     /// Returns [`Error::Initialization`] when two identities share a username.
-    pub fn new(identities: &HashMap<String, Config>) -> Result<Self, Error> {
+    pub fn try_new(identities: &HashMap<String, Config>) -> Result<Self, Error> {
         let mut key = [0; 64];
         for chunk in key.as_chunks_mut::<16>().0 {
             *chunk = Uuid::new_v4().into_bytes();

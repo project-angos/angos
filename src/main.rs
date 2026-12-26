@@ -396,7 +396,7 @@ async fn run_scrub(
     options: scrub::Options,
     config: Configuration,
 ) -> Result<(), maintenance::Error> {
-    let mut scrub = scrub::Command::new(&options, &config).await?;
+    let mut scrub = scrub::Command::try_new(&options, &config).await?;
     scrub.run().await
 }
 
@@ -406,7 +406,7 @@ async fn run_worker(
     loader: Loader,
     watches: Vec<Watch>,
 ) -> Result<(), bootstrap::Error> {
-    let worker = Arc::new(worker::Command::new(&worker_options, &config).await?);
+    let worker = Arc::new(worker::Command::try_new(&worker_options, &config).await?);
     spawn(reload_on_change(loader, watches, worker.clone()));
 
     tokio::select! {
@@ -427,7 +427,7 @@ async fn run_server(
     loader: Loader,
     watches: Vec<Watch>,
 ) -> Result<(), server::Error> {
-    let server = Arc::new(server::Command::new(&config).await?);
+    let server = Arc::new(server::Command::try_new(&config).await?);
     spawn(reload_on_change(loader, watches, server.clone()));
 
     tokio::select! {

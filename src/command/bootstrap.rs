@@ -149,7 +149,7 @@ pub async fn repositories(
         .map(|scan| &scan.policy);
     let mut map = HashMap::with_capacity(configs.len());
     for (name, config) in configs {
-        let mut repository = Repository::new(name, config, auth_cache, max_manifest_size_bytes)
+        let mut repository = Repository::try_new(name, config, auth_cache, max_manifest_size_bytes)
             .await
             .map_err(|source| Error::Repository {
                 name: name.clone(),
@@ -168,7 +168,7 @@ pub async fn repositories(
             prime_pull_through(repository.name.as_ref());
         }
     }
-    Ok(Arc::new(RepositoryResolver::new(Arc::new(map))?))
+    Ok(Arc::new(RepositoryResolver::try_new(Arc::new(map))?))
 }
 
 #[cfg(test)]
@@ -251,7 +251,9 @@ mod tests {
             resolver
                 .get(name)
                 .and_then(|r| r.index.as_ref())
-                .is_some_and(|policy| policy.applies_at_push(&Namespace::new(name).unwrap(), &[]))
+                .is_some_and(|policy| {
+                    policy.applies_at_push(&Namespace::try_new(name).unwrap(), &[])
+                })
         };
         let resolver = repositories(&configs, &cache, &global).await.unwrap();
         assert!(indexes(&resolver, "plain"), "the global policy applies");

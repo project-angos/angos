@@ -657,7 +657,7 @@ mod tests {
     async fn test_start_upload() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"test upload content";
 
             let response = registry
@@ -744,8 +744,8 @@ mod tests {
     async fn test_mount_blob_grants_and_returns_existing() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let source = &Namespace::new("test-repo/source").unwrap();
-            let target = &Namespace::new("test-repo/target").unwrap();
+            let source = &Namespace::try_new("test-repo/source").unwrap();
+            let target = &Namespace::try_new("test-repo/target").unwrap();
             let content = b"cross-repo mountable blob";
 
             let digest = put_blob_direct(&registry.blob_store, content).await;
@@ -796,8 +796,8 @@ mod tests {
     async fn test_mount_blob_falls_back_when_source_lacks_blob() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let source = &Namespace::new("test-repo/source").unwrap();
-            let target = &Namespace::new("test-repo/target").unwrap();
+            let source = &Namespace::try_new("test-repo/source").unwrap();
+            let target = &Namespace::try_new("test-repo/target").unwrap();
             let content = b"blob present but not owned by source";
 
             let digest = put_blob_direct(&registry.blob_store, content).await;
@@ -850,8 +850,8 @@ mod tests {
     async fn test_mount_blob_falls_back_when_blob_absent() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let source = &Namespace::new("test-repo/source").unwrap();
-            let target = &Namespace::new("test-repo/target").unwrap();
+            let source = &Namespace::try_new("test-repo/source").unwrap();
+            let target = &Namespace::try_new("test-repo/target").unwrap();
 
             let absent = Digest::from_str(
                 "sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -888,9 +888,9 @@ mod tests {
     async fn test_mount_blob_grants_only_from_the_authorized_source() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let owner = &Namespace::new("test-repo/owner").unwrap();
-            let authorized = &Namespace::new("test-repo/authorized").unwrap();
-            let target = &Namespace::new("test-repo/target").unwrap();
+            let owner = &Namespace::try_new("test-repo/owner").unwrap();
+            let authorized = &Namespace::try_new("test-repo/authorized").unwrap();
+            let target = &Namespace::try_new("test-repo/target").unwrap();
             let content = b"held by owner, not by the authorized source";
 
             // Guards the authorize-then-grant TOCTOU: the grant is conditioned
@@ -937,9 +937,9 @@ mod tests {
     async fn mount_source_candidates_resolves_from_and_discovery() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let source = &Namespace::new("test-repo/source").unwrap();
-            let other = &Namespace::new("test-repo/other").unwrap();
-            let target = &Namespace::new("test-repo/target").unwrap();
+            let source = &Namespace::try_new("test-repo/source").unwrap();
+            let other = &Namespace::try_new("test-repo/other").unwrap();
+            let target = &Namespace::try_new("test-repo/target").unwrap();
             let content = b"candidate resolution blob";
 
             let digest = put_blob_direct(&registry.blob_store, content).await;
@@ -995,7 +995,7 @@ mod tests {
     async fn test_patch_upload() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = vec![b'p'; FULL_CHUNK];
             let session_id = UploadSessionId::generate();
 
@@ -1069,7 +1069,7 @@ mod tests {
     async fn a_short_chunk_after_a_short_one_is_refused_where_the_store_has_a_minimum() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let has_minimum = test_case.name() == "s3";
 
             let response = registry
@@ -1149,7 +1149,7 @@ mod tests {
     async fn a_refused_chunk_is_read_before_it_is_answered() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let session_id = &UploadSessionId::generate();
             let content = b"sent past the committed offset";
             let content_length = Some(content.len() as u64);
@@ -1220,7 +1220,7 @@ mod tests {
     async fn patch_upload_without_content_length_streams_to_eof() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"chunked upload with no declared length";
             let session_id = UploadSessionId::generate();
 
@@ -1271,7 +1271,7 @@ mod tests {
     async fn test_complete_upload() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"test complete content";
             let session_id = UploadSessionId::generate();
 
@@ -1338,7 +1338,7 @@ mod tests {
             // hashes the target algorithm alone.
             for algorithm in [Algorithm::Sha256, Algorithm::Sha512] {
                 let registry = test_case.registry();
-                let namespace = &Namespace::new("test-repo").unwrap();
+                let namespace = &Namespace::try_new("test-repo").unwrap();
                 let content = b"monolithic upload body";
                 let session_id = UploadSessionId::generate();
 
@@ -1382,7 +1382,7 @@ mod tests {
     async fn completing_an_unknown_session_is_rejected() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let content = b"body for a session that was never opened";
         let digest = Digest::sha256_of_bytes(content);
 
@@ -1413,7 +1413,7 @@ mod tests {
     async fn completing_an_unknown_session_succeeds_once_the_blob_exists() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let content = b"body whose 201 never reached the client";
         let digest = put_blob_direct(&test_case.blob_store(), content).await;
 
@@ -1441,7 +1441,7 @@ mod tests {
     async fn test_sha512_patch_then_complete_upload_lifecycle() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let full_content = &vec![b'h'; FULL_CHUNK + 43];
             // Its length undeclared, S3 stages what the first chunk holds past
             // a part, which must not pass for a short chunk.
@@ -1523,7 +1523,7 @@ mod tests {
     async fn a_chunk_shorter_than_its_content_range_is_refused() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"ten bytes!";
             let session_id = UploadSessionId::generate();
 
@@ -1571,7 +1571,7 @@ mod tests {
     async fn a_known_length_contradicting_its_content_range_keeps_the_session() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let committed = b"first chunk";
             let session_id = UploadSessionId::generate();
 
@@ -1633,7 +1633,7 @@ mod tests {
     async fn a_patch_racing_another_at_its_offset_is_refused() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let session_id = UploadSessionId::generate();
             let winner = b"the winning body";
             let loser = b"the losing body!";
@@ -1693,7 +1693,7 @@ mod tests {
     async fn single_post_upload_stores_the_empty_blob() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let digest = Digest::sha256_of_bytes(b"");
 
             let response = registry
@@ -1727,7 +1727,7 @@ mod tests {
     async fn single_post_upload_completes_in_one_request() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"blob pushed in a single POST";
             let digest = Digest::sha256_of_bytes(content);
 
@@ -1765,7 +1765,7 @@ mod tests {
     async fn single_post_upload_rejects_a_mismatched_digest() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"body that will not match";
             let claimed = Digest::sha256_of_bytes(b"something else entirely");
 
@@ -1799,7 +1799,7 @@ mod tests {
     async fn hinted_algorithm_completes_a_chunked_upload() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"chunked upload hinted as sha512";
             let session_id = UploadSessionId::generate();
 
@@ -1850,7 +1850,7 @@ mod tests {
     async fn a_digest_outside_the_hinted_algorithm_is_refused() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"chunked upload hinted as sha512";
             let session_id = UploadSessionId::generate();
 
@@ -1904,7 +1904,7 @@ mod tests {
             ),
             test_case.metadata_store(),
         );
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let content = b"test complete content despite cleanup failure";
         let session_id = UploadSessionId::generate();
 
@@ -1962,8 +1962,8 @@ mod tests {
             ),
             test_case.metadata_store(),
         );
-        let first_namespace = &Namespace::new("test-repo/first").unwrap();
-        let second_namespace = &Namespace::new("test-repo/second").unwrap();
+        let first_namespace = &Namespace::try_new("test-repo/first").unwrap();
+        let second_namespace = &Namespace::try_new("test-repo/second").unwrap();
         let content = b"shared upload content";
         let digest = put_blob_direct(&registry.blob_store, content).await;
 
@@ -2036,8 +2036,8 @@ mod tests {
             ),
             test_case.metadata_store(),
         );
-        let first_namespace = &Namespace::new("test-repo/first").unwrap();
-        let second_namespace = &Namespace::new("test-repo/second").unwrap();
+        let first_namespace = &Namespace::try_new("test-repo/first").unwrap();
+        let second_namespace = &Namespace::try_new("test-repo/second").unwrap();
         let content = b"shared monolithic upload content";
         let digest = put_blob_direct(&registry.blob_store, content).await;
 
@@ -2091,7 +2091,7 @@ mod tests {
     async fn test_delete_upload() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let session_id = UploadSessionId::generate();
 
             registry
@@ -2123,7 +2123,7 @@ mod tests {
     async fn test_get_upload_status() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"test range content";
             let session_id = UploadSessionId::generate();
 
@@ -2179,7 +2179,7 @@ mod tests {
     async fn test_patch_upload_offset_validation_still_works() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let session_id = UploadSessionId::generate();
 
             registry
@@ -2227,7 +2227,7 @@ mod tests {
     async fn test_complete_upload_digest_mismatch_still_rejected() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let session_id = UploadSessionId::generate();
 
             registry
@@ -2289,7 +2289,7 @@ mod tests {
     async fn test_complete_upload_existing_blob_rejects_oversized_body() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = vec![b'x'; 100];
             let digest = put_blob_direct(&registry.blob_store, &content).await;
 
@@ -2324,7 +2324,7 @@ mod tests {
     async fn test_complete_upload_with_corrupted_hash_state_returns_error() {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let content = b"test content that should not be lost";
         let session_id = UploadSessionId::generate();
 
@@ -2403,7 +2403,7 @@ mod tests {
         max_blob_size_bytes: u64,
     ) -> Arc<Registry> {
         let resolver = Arc::new(
-            RepositoryResolver::new(create_test_repositories())
+            RepositoryResolver::try_new(create_test_repositories())
                 .expect("test repositories must not have overlapping prefixes"),
         );
         let config = RegistryConfig {
@@ -2422,7 +2422,7 @@ mod tests {
     async fn patch_upload_known_length_over_cap_is_rejected_and_aborts_session() {
         let test_case = FSRegistryTestCase::new();
         let registry = tiny_blob_cap_registry(&test_case, 8);
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let session_id = UploadSessionId::generate();
 
         registry
@@ -2462,7 +2462,7 @@ mod tests {
     async fn patch_upload_chunked_over_cap_is_rejected_and_aborts_session() {
         let test_case = FSRegistryTestCase::new();
         let registry = tiny_blob_cap_registry(&test_case, 8);
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let session_id = UploadSessionId::generate();
 
         registry
@@ -2504,7 +2504,7 @@ mod tests {
     async fn complete_upload_chunked_over_cap_is_rejected_and_aborts_session() {
         let test_case = FSRegistryTestCase::new();
         let registry = tiny_blob_cap_registry(&test_case, 8);
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let session_id = UploadSessionId::generate();
 
         registry
@@ -2552,7 +2552,7 @@ mod tests {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
         let store = test_case.metadata_store();
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let content = b"existing bytes under a collector run";
         let digest = put_blob_direct(&test_case.blob_store(), content).await;
 
@@ -2592,7 +2592,7 @@ mod tests {
     async fn patch_upload_at_cap_is_accepted() {
         let test_case = FSRegistryTestCase::new();
         let registry = tiny_blob_cap_registry(&test_case, 8);
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let session_id = UploadSessionId::generate();
 
         registry

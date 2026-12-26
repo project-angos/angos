@@ -334,7 +334,7 @@ mod immutable_tag_tests {
         let registry = Registry::new(
             Arc::new(BlobStore::new(object, None)),
             metadata_store.clone(),
-            Arc::new(RepositoryResolver::new(Arc::new(repositories)).expect("test resolver")),
+            Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).expect("test resolver")),
             RegistryConfig {
                 global_immutable_tags,
                 global_immutable_tags_exclusions: patterns(global_exclusions),
@@ -352,11 +352,11 @@ mod immutable_tag_tests {
     }
 
     fn repository_of(registry: &Registry) -> Option<&Repository> {
-        registry.repository_for_namespace(&Namespace::new("myrepo/app").unwrap())
+        registry.repository_for_namespace(&Namespace::try_new("myrepo/app").unwrap())
     }
 
     fn tag(name: &str) -> Tag {
-        Tag::new(name).unwrap()
+        Tag::try_new(name).unwrap()
     }
 
     #[tokio::test]

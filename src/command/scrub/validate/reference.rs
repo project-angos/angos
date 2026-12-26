@@ -25,7 +25,7 @@ impl Validator {
         namespace_raw: &str,
         link: LinkKind,
     ) -> Result<(), Error> {
-        let Ok(namespace) = Namespace::new(namespace_raw) else {
+        let Ok(namespace) = Namespace::try_new(namespace_raw) else {
             warn!("scrub: reference key '{key}' names invalid namespace '{namespace_raw}'");
             return Ok(());
         };

@@ -35,7 +35,7 @@ pub fn test_executor(blob_store: Arc<BlobStore>, metadata_store: Arc<MetadataSto
         ClaimMode::Atomic,
     ));
     let resolver = Arc::new(
-        RepositoryResolver::new(create_test_repositories())
+        RepositoryResolver::try_new(create_test_repositories())
             .expect("test repositories must not have overlapping prefixes"),
     );
     let registry = Registry::new(

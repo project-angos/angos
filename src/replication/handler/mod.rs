@@ -151,7 +151,7 @@ const MAX_ATTEMPTS: u32 = 24;
 fn envelope(job: &ReplicationJob, lock_key: &str) -> Result<JobEnvelope, Error> {
     Ok(JobEnvelope {
         max_attempts: Some(MAX_ATTEMPTS),
-        ..JobEnvelope::new(Queue::Replication, job.kind(), lock_key, job)?
+        ..JobEnvelope::try_new(Queue::Replication, job.kind(), lock_key, job)?
     })
 }
 

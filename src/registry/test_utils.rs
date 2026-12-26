@@ -102,7 +102,7 @@ pub fn fs_test_stack() -> FsTestStack {
 pub fn single_repo_resolver(name: &str, repository: Repository) -> Arc<RepositoryResolver> {
     let mut repositories = HashMap::new();
     repositories.insert(name.to_string(), repository);
-    Arc::new(RepositoryResolver::new(Arc::new(repositories)).expect("test resolver"))
+    Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).expect("test resolver"))
 }
 
 /// Run `test` once per registry backend, naming the active one in the captured
@@ -229,7 +229,7 @@ pub fn create_test_registry_with(
     validate_manifest_references: bool,
 ) -> Arc<Registry> {
     let resolver = Arc::new(
-        RepositoryResolver::new(create_test_repositories())
+        RepositoryResolver::try_new(create_test_repositories())
             .expect("test repositories must not have overlapping prefixes"),
     );
     let config = RegistryConfig {
@@ -247,7 +247,7 @@ pub fn create_test_registry_recording_pulls(
     metadata_store: Arc<MetadataStore>,
 ) -> Arc<Registry> {
     let resolver = Arc::new(
-        RepositoryResolver::new(create_test_repositories())
+        RepositoryResolver::try_new(create_test_repositories())
             .expect("test repositories must not have overlapping prefixes"),
     );
 
@@ -266,7 +266,7 @@ pub fn create_test_registry_with_max_manifest_size(
     max_manifest_size_bytes: usize,
 ) -> Arc<Registry> {
     let resolver = Arc::new(
-        RepositoryResolver::new(create_test_repositories())
+        RepositoryResolver::try_new(create_test_repositories())
             .expect("test repositories must not have overlapping prefixes"),
     );
     let config = RegistryConfig {
@@ -279,7 +279,7 @@ pub fn create_test_registry_with_max_manifest_size(
 
 /// Parse a media type that tests know to be valid.
 pub fn media_type(value: &str) -> MediaType {
-    MediaType::new(value).unwrap()
+    MediaType::try_new(value).unwrap()
 }
 
 /// An unfiltered referrers listing of `subject` at the default page size.
@@ -366,7 +366,7 @@ pub async fn drop_links(
 }
 
 pub async fn create_link(m: &MetadataStore, namespace: &str, link: &LinkKind, digest: &Digest) {
-    let namespace = Namespace::new(namespace).unwrap();
+    let namespace = Namespace::try_new(namespace).unwrap();
     seed_links(m, &namespace, &[(link.clone(), digest.clone())])
         .await
         .unwrap();
@@ -397,7 +397,7 @@ pub fn test_downstream(
         namespace_filter: Vec::new(),
         max_concurrent_pushes: NonZeroUsize::new(4).unwrap(),
         prune: false,
-        local_namespace: Namespace::new("nginx").unwrap(),
+        local_namespace: Namespace::try_new("nginx").unwrap(),
         target_namespace: None,
     }
 }
@@ -503,7 +503,10 @@ pub async fn create_test_blob(
         &registry.metadata_store,
         namespace,
         &[
-            (LinkKind::Tag(Tag::new("latest").unwrap()), digest.clone()),
+            (
+                LinkKind::Tag(Tag::try_new("latest").unwrap()),
+                digest.clone(),
+            ),
             (LinkKind::ReferencedBy(digest.clone()), digest.clone()),
         ],
     )
@@ -636,7 +639,7 @@ impl S3RegistryTestCase {
         );
 
         let meta_http = Arc::new(
-            S3HttpBackend::new(&meta_connection.to_client_config()).expect("s3 http client"),
+            S3HttpBackend::try_new(&meta_connection.to_client_config()).expect("s3 http client"),
         );
         let meta_object_store: Arc<dyn ObjectStore> =
             Arc::new(StorageS3Backend::builder(meta_http).build());
@@ -675,7 +678,7 @@ impl RegistryTestCase for S3RegistryTestCase {
     /// store can delete it whole.
     async fn cleanup(&self) {
         let http = Arc::new(
-            S3HttpBackend::new(&s3_test_connection(String::new()).to_client_config())
+            S3HttpBackend::try_new(&s3_test_connection(String::new()).to_client_config())
                 .expect("s3 http client"),
         );
         let bucket = StorageS3Backend::builder(http).build();
@@ -706,7 +709,7 @@ pub fn repository_with_replication(
     replication: Vec<ReplicationDownstream>,
 ) -> Repository {
     Repository {
-        name: Namespace::new(name).unwrap(),
+        name: Namespace::try_new(name).unwrap(),
         namespace: None,
         upstreams: Vec::new(),
         replication,
@@ -789,7 +792,7 @@ pub async fn seed_manifest(
         namespace,
         &[
             (
-                LinkKind::Tag(Tag::new("v1").unwrap()),
+                LinkKind::Tag(Tag::try_new("v1").unwrap()),
                 manifest_digest.clone(),
             ),
             (
@@ -831,7 +834,7 @@ pub fn response_digest(response: &Response<ResponseBody>) -> Digest {
 
 /// The `Docker-Upload-UUID` an upload session response served.
 pub fn response_session_id(response: &Response<ResponseBody>) -> UploadSessionId {
-    UploadSessionId::new(
+    UploadSessionId::try_new(
         response_header(response, &DOCKER_UPLOAD_UUID)
             .to_str()
             .expect("a session id is printable ASCII"),

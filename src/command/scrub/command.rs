@@ -64,7 +64,7 @@ pub struct Command {
 }
 
 impl Command {
-    pub async fn new(options: &Options, config: &Configuration) -> Result<Self, Error> {
+    pub async fn try_new(options: &Options, config: &Configuration) -> Result<Self, Error> {
         let StoreContext {
             blob_store,
             metadata_store,
@@ -214,10 +214,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let root = temp_dir.path().to_string_lossy().to_string();
         let config = scrub_config(&root);
-        let namespace = Namespace::new("test-repo/app").unwrap();
+        let namespace = Namespace::try_new("test-repo/app").unwrap();
 
         // Seed content plus one defect through a throwaway command's stores.
-        let seed = Command::new(&options(true, 2), &config).await.unwrap();
+        let seed = Command::try_new(&options(true, 2), &config).await.unwrap();
         seed_manifest(&seed.blob_store, &seed.metadata_store, &namespace).await;
         let objects = seed.metadata_store.object_store();
         objects
@@ -247,7 +247,7 @@ mod tests {
         }
 
         // Dry-run first: nothing changes.
-        let mut dry = Command::new(&options(true, 2), &config).await.unwrap();
+        let mut dry = Command::try_new(&options(true, 2), &config).await.unwrap();
         dry.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_ok());
         for marker in &expired_markers {
@@ -256,7 +256,7 @@ mod tests {
 
         // Real run: the junk is quarantined with its bytes preserved, and the
         // expired run markers reaped.
-        let mut real = Command::new(&options(false, 4), &config).await.unwrap();
+        let mut real = Command::try_new(&options(false, 4), &config).await.unwrap();
         real.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_err());
         for marker in &expired_markers {
@@ -274,7 +274,7 @@ mod tests {
         // assert it is reached quickly.
         let mut runs = 0;
         loop {
-            let mut again = Command::new(&options(false, 4), &config).await.unwrap();
+            let mut again = Command::try_new(&options(false, 4), &config).await.unwrap();
             again.run().await.unwrap();
             let stats = &again.validator.stats;
             let emitted = stats.repairs.load(Ordering::Relaxed)
@@ -313,9 +313,9 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             let root = temp_dir.path().to_string_lossy().to_string();
             let config = scrub_config(&root);
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
-            let seed = Command::new(&options(true, 1), &config).await.unwrap();
+            let seed = Command::try_new(&options(true, 1), &config).await.unwrap();
             seed_manifest(&seed.blob_store, &seed.metadata_store, &namespace).await;
             seed.metadata_store
                 .object_store()
@@ -323,7 +323,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut command = Command::new(&options(false, concurrency), &config)
+            let mut command = Command::try_new(&options(false, concurrency), &config)
                 .await
                 .unwrap();
             command.run().await.unwrap();

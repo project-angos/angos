@@ -40,8 +40,8 @@ const DOWNSTREAM: &str = "eu-region";
 fn sample_target() -> ReplicationTarget {
     ReplicationTarget {
         downstream: DOWNSTREAM.to_string(),
-        namespace: Namespace::new(NAMESPACE).unwrap(),
-        tag: Some(Tag::new("v1").unwrap()),
+        namespace: Namespace::try_new(NAMESPACE).unwrap(),
+        tag: Some(Tag::try_new("v1").unwrap()),
         digest: Some(
             "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
                 .parse()
@@ -271,7 +271,7 @@ async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
         blob_store,
     } = fs_test_stack();
 
-    let local_namespace = Namespace::new("nginx/app").unwrap();
+    let local_namespace = Namespace::try_new("nginx/app").unwrap();
     let mapped = "mirror/app";
     let (manifest_digest, config_digest, layer_digest) =
         seed_manifest(&blob_store, &metadata_store, &local_namespace).await;
@@ -291,7 +291,7 @@ async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
     // REPO stays `nginx` so the resolver routes `nginx/app` to this repo; the
     // downstream carries the strip+prepend mapping.
     let downstream = ReplicationDownstream {
-        target_namespace: Some(Namespace::new("mirror").unwrap()),
+        target_namespace: Some(Namespace::try_new("mirror").unwrap()),
         ..test_downstream(
             DOWNSTREAM.to_string(),
             downstream_client(&mock_server.uri()),
@@ -331,14 +331,14 @@ async fn execute_push_stamps_resolved_source_timestamp() {
     let (manifest_digest, config_digest, layer_digest) = seed_manifest(
         &blob_store,
         &metadata_store,
-        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::try_new(NAMESPACE).unwrap(),
     )
     .await;
 
     let expected_ts = metadata_store
         .read_link(
-            &Namespace::new(NAMESPACE).unwrap(),
-            &LinkKind::Tag(Tag::new("v1").unwrap()),
+            &Namespace::try_new(NAMESPACE).unwrap(),
+            &LinkKind::Tag(Tag::try_new("v1").unwrap()),
         )
         .await
         .unwrap()
@@ -531,7 +531,7 @@ async fn handler_with_downstream(
     let (_manifest_digest, config_digest, layer_digest) = seed_manifest(
         &blob_store,
         &metadata_store,
-        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::try_new(NAMESPACE).unwrap(),
     )
     .await;
 

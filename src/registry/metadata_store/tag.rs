@@ -316,8 +316,8 @@ mod tests {
     async fn a_group_wider_than_a_page_resolves_to_its_highest_digest() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("wide-group").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("wide-group").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let ts = Utc::now().trunc_subsecs(3);
         let digests: Vec<Digest> = (0..=2 * WINNER_PAGE)
             .map(|i| Digest::sha256_of_bytes(i.to_be_bytes()))
@@ -346,8 +346,8 @@ mod tests {
         };
         let a = store_for();
         let b = store_for();
-        let namespace = Namespace::new("two-writers").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("two-writers").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let link = LinkKind::Tag(tag.clone());
         let ts = Utc::now().trunc_subsecs(3);
         let digest_a = Digest::sha256_of_bytes(b"writer-a");
@@ -383,8 +383,8 @@ mod tests {
     async fn a_tombstone_names_the_digest_the_tag_held() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("tombstone-target").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let namespace = Namespace::try_new("tombstone-target").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let target = Digest::sha256_of_bytes(b"tombstoned-manifest");
 
         store
@@ -429,8 +429,8 @@ mod tests {
     async fn an_entry_written_by_an_older_angos_still_resolves() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("old-shape-entry").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let namespace = Namespace::try_new("old-shape-entry").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let target = Digest::sha256_of_bytes(b"old-shape-manifest");
         let ts = Utc::now().trunc_subsecs(3);
 
@@ -461,8 +461,8 @@ mod tests {
     async fn a_local_push_outranks_an_entry_from_a_faster_peer() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("skewed-peer").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("skewed-peer").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let peer = Digest::sha256_of_bytes(b"what the faster peer pushed");
         let local = Digest::sha256_of_bytes(b"what this replica pushed");
 
@@ -521,13 +521,13 @@ mod tests {
     async fn tag_pages_start_after_their_cursor() {
         let test_case = FSRegistryTestCase::new();
         let store = test_case.metadata_store();
-        let namespace = Namespace::new("paged-tags").unwrap();
+        let namespace = Namespace::try_new("paged-tags").unwrap();
 
         // Seeded out of lexical order, each tag pushed twice so a superseded entry
         // sits beside its winner in the listing.
         let base = Utc::now().trunc_subsecs(3);
         for name in ["v2", "v10", "v1", "v1.1"] {
-            let tag = Tag::new(name).unwrap();
+            let tag = Tag::try_new(name).unwrap();
             for revision in 0..2i64 {
                 let digest = Digest::sha256_of_bytes(format!("{name}-{revision}").as_bytes());
                 store

@@ -204,7 +204,7 @@ impl Fetcher<'_> {
             Entry::Vacant(entry) => {
                 let client = match &self.client {
                     Some(client) => client,
-                    None => self.client.insert(Client::new(self.connection)?),
+                    None => self.client.insert(Client::try_new(self.connection)?),
                 };
                 let list = client.list(entry.key()).await?;
                 Ok(entry.insert(list))

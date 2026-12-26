@@ -62,7 +62,7 @@ impl WinnerFold {
     /// point read would resolve it to. `None` for a tombstoned winner, which
     /// holds no content to list.
     fn resolve((group, entry): (String, TagEntry)) -> Option<(Tag, LinkMetadata)> {
-        let tag = Tag::new(group.strip_suffix('!')?).ok()?;
+        let tag = Tag::try_new(group.strip_suffix('!')?).ok()?;
         Some((tag, live_metadata(entry)?))
     }
 }
@@ -150,7 +150,7 @@ impl MetadataStore {
             let namespace = key
                 .strip_suffix('!')
                 .filter(|name| scope.is_none_or(|scope| namespace_belongs_to(name, scope)))
-                .and_then(|name| Namespace::new(name).ok());
+                .and_then(|name| Namespace::try_new(name).ok());
             ready(Ok(namespace))
         })
         .try_collect()
@@ -205,7 +205,7 @@ impl MetadataStore {
                 let Some(name) = key.strip_suffix('!') else {
                     continue;
                 };
-                let Ok(namespace) = Namespace::new(name) else {
+                let Ok(namespace) = Namespace::try_new(name) else {
                     continue;
                 };
                 if !allowed(&namespace) {
@@ -433,7 +433,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let metadata_store = test_case.metadata_store();
-            let namespace = &Namespace::new("derived-catalog/repo").unwrap();
+            let namespace = &Namespace::try_new("derived-catalog/repo").unwrap();
 
             let (digest, _) = create_test_blob(registry, namespace, b"content").await;
 
@@ -451,7 +451,7 @@ mod tests {
                 &metadata_store,
                 namespace,
                 &[
-                    LinkKind::Tag(Tag::new("latest").unwrap()),
+                    LinkKind::Tag(Tag::try_new("latest").unwrap()),
                     LinkKind::ReferencedBy(digest.clone()),
                 ],
             )
@@ -479,8 +479,8 @@ mod tests {
     async fn collect_referrers_groups_records_by_subject() {
         for_each_backend(async |test_case| {
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("collect/img").unwrap();
-            let neighbour = Namespace::new("collect/img2").unwrap();
+            let namespace = Namespace::try_new("collect/img").unwrap();
+            let neighbour = Namespace::try_new("collect/img2").unwrap();
             let subject_a = Digest::sha256_of_bytes(b"subject a");
             let subject_b = Digest::sha256_of_bytes(b"subject b");
             let (r1, r2, r3) = (
@@ -527,9 +527,9 @@ mod tests {
             let metadata_store = test_case.metadata_store();
             let blob_store = test_case.blob_store();
 
-            let manifest_only = &Namespace::new("upload-marker/manifest-only").unwrap();
-            let upload_only = &Namespace::new("upload-marker/upload-only").unwrap();
-            let mixed = &Namespace::new("upload-marker/mixed").unwrap();
+            let manifest_only = &Namespace::try_new("upload-marker/manifest-only").unwrap();
+            let upload_only = &Namespace::try_new("upload-marker/upload-only").unwrap();
+            let mixed = &Namespace::try_new("upload-marker/mixed").unwrap();
 
             create_test_blob(registry, manifest_only, b"manifest-only").await;
 
@@ -586,7 +586,7 @@ mod tests {
         for name in ["cat-nest", "cat-nest/b"] {
             store
                 .object_store()
-                .head(&Namespace::new(name).unwrap().catalog_index_path())
+                .head(&Namespace::try_new(name).unwrap().catalog_index_path())
                 .await
                 .expect("the catalog index key must exist beside the nested directory");
         }
@@ -671,11 +671,11 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let seeding = case.metadata_store();
         for name in ["lib", "lib-a", "lib.b", "lib/x"] {
-            let namespace = Namespace::new(name).unwrap();
+            let namespace = Namespace::try_new(name).unwrap();
             seeding.index_namespace(&namespace).await;
         }
         for i in 0..LIST_PAGE {
-            let namespace = Namespace::new(&format!("library/y{i}")).unwrap();
+            let namespace = Namespace::try_new(&format!("library/y{i}")).unwrap();
             seeding.index_namespace(&namespace).await;
         }
 
@@ -698,7 +698,7 @@ mod tests {
         for name in names {
             let digest = Digest::sha256_of_bytes(name.as_bytes());
             store
-                .put_revision(&Namespace::new(name).unwrap(), &digest, None, None)
+                .put_revision(&Namespace::try_new(name).unwrap(), &digest, None, None)
                 .await
                 .unwrap();
         }
@@ -710,14 +710,14 @@ mod tests {
     #[tokio::test]
     async fn taking_two_tags_reads_one_listing_of_a_namespace_that_spans_pages() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("wide-tag-ns").unwrap();
+        let namespace = Namespace::try_new("wide-tag-ns").unwrap();
         let digest = Digest::sha256_of_bytes(b"wide");
         let seeding = case.metadata_store();
         // One entry past a full listing page, so draining the walk would take
         // a second round trip that serving two tags must not pay for.
         let entries = usize::from(LIST_PAGE) + 1;
         for i in 0..entries {
-            let tag = Tag::new(&format!("t{i:05}")).unwrap();
+            let tag = Tag::try_new(&format!("t{i:05}")).unwrap();
             seeding
                 .object_store()
                 .put(
@@ -757,7 +757,7 @@ mod tests {
     async fn tags_pointing_at_a_digest_skip_the_namespace_tag_walk() {
         for_each_backend(async |test_case| {
             let seeding = test_case.metadata_store();
-            let namespace = &Namespace::new("pointing-ns").unwrap();
+            let namespace = &Namespace::try_new("pointing-ns").unwrap();
             let target = Digest::sha256_of_bytes(b"pointed at");
             let other = Digest::sha256_of_bytes(b"pointed elsewhere");
             for (name, digest) in [
@@ -767,11 +767,11 @@ mod tests {
                 ("other", &other),
                 ("moved", &other),
             ] {
-                let tag = LinkKind::Tag(Tag::new(name).unwrap());
+                let tag = LinkKind::Tag(Tag::try_new(name).unwrap());
                 create_link(&seeding, namespace, &tag, digest).await;
             }
             seeding
-                .put_tag_tombstone(namespace, &Tag::new("deleted").unwrap(), None)
+                .put_tag_tombstone(namespace, &Tag::try_new("deleted").unwrap(), None)
                 .await
                 .unwrap();
 
@@ -802,13 +802,13 @@ mod tests {
     async fn a_listed_tag_resolves_as_its_point_read_does() {
         for_each_backend(async |test_case| {
             let store = test_case.metadata_store();
-            let namespace = &Namespace::new("listed-resolve-ns").unwrap();
+            let namespace = &Namespace::try_new("listed-resolve-ns").unwrap();
             for (i, name) in ["a", "b", "c"].iter().enumerate() {
                 let digest = Digest::sha256_of_bytes(format!("target-{i}").as_bytes());
                 create_link(
                     &store,
                     namespace,
-                    &LinkKind::Tag(Tag::new(name).unwrap()),
+                    &LinkKind::Tag(Tag::try_new(name).unwrap()),
                     &digest,
                 )
                 .await;
@@ -881,7 +881,7 @@ mod tests {
             store.object_store().clone(),
             |op| matches!(op, StoreOp::List { prefix } if *prefix == CAT_ROOT),
         );
-        let shown = Namespace::new("cat-shown").unwrap();
+        let shown = Namespace::try_new("cat-shown").unwrap();
         let page = paged
             .list_namespaces(1, None, &|namespace| *namespace == shown)
             .await
@@ -895,12 +895,12 @@ mod tests {
     async fn test_list_tags() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let digest = put_blob_direct(&test_case.blob_store(), b"test blob content").await;
 
             let tags = ["latest", "v1.0", "v2.0"];
             for tag in tags {
-                let tag_link = LinkKind::Tag(Tag::new(tag).unwrap());
+                let tag_link = LinkKind::Tag(Tag::try_new(tag).unwrap());
                 create_link(&m, namespace, &tag_link, &digest).await;
             }
 
@@ -910,7 +910,7 @@ mod tests {
             } = m.list_tags(namespace, 10, None).await.unwrap();
             assert_eq!(all_tags.len(), tags.len());
             for tag in tags {
-                assert!(all_tags.contains(&Tag::new(tag).unwrap()));
+                assert!(all_tags.contains(&Tag::try_new(tag).unwrap()));
             }
             assert!(token.is_none());
 
@@ -929,14 +929,14 @@ mod tests {
             assert!(token2.is_none());
 
             let delete_tag = "v1.0";
-            let tag_link = LinkKind::Tag(Tag::new(delete_tag).unwrap());
+            let tag_link = LinkKind::Tag(Tag::try_new(delete_tag).unwrap());
             drop_links(&m, namespace, slice::from_ref(&tag_link))
                 .await
                 .unwrap();
 
             let tags_after_delete = m.list_tags(namespace, 10, None).await.unwrap().items;
             assert_eq!(tags_after_delete.len(), tags.len() - 1);
-            assert!(!tags_after_delete.contains(&Tag::new(delete_tag).unwrap()));
+            assert!(!tags_after_delete.contains(&Tag::try_new(delete_tag).unwrap()));
         })
         .await;
     }
@@ -945,7 +945,7 @@ mod tests {
     async fn test_stream_revisions_across_algorithms() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("multi-algo-repo").unwrap();
+            let namespace = &Namespace::try_new("multi-algo-repo").unwrap();
 
             // sha256 and sha512 live under separate prefixes; the stream must chain
             // them in global sort order, each digest exactly once.

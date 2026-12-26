@@ -856,11 +856,11 @@ mod tests {
     }
 
     fn mock_backend(server: &MockServer) -> Backend {
-        Backend::new(&test_config(server.uri())).unwrap()
+        Backend::try_new(&test_config(server.uri())).unwrap()
     }
 
     fn fast_retry_backend(server: &MockServer) -> Backend {
-        Backend::new(&fast_retry_config(server.uri())).unwrap()
+        Backend::try_new(&fast_retry_config(server.uri())).unwrap()
     }
 
     async fn assert_attempts(server: &MockServer, expected: usize, msg: &str) {
@@ -1275,7 +1275,7 @@ mod tests {
             max_attempts: 1,
             ..test_config(server.uri())
         };
-        let backend = Backend::new(&config).unwrap();
+        let backend = Backend::try_new(&config).unwrap();
 
         for _ in 0..100 {
             if backend.circuit_breaker.check().is_err() {
@@ -1344,7 +1344,7 @@ mod tests {
     async fn a_slow_streaming_download_outlives_the_attempt_timeout() {
         let body: &[u8] = b"0123456789";
         let addr = trickling_body_server(body).await;
-        let backend = Backend::new(&fast_retry_config(format!("http://{addr}"))).unwrap();
+        let backend = Backend::try_new(&fast_retry_config(format!("http://{addr}"))).unwrap();
 
         let mut result = backend
             .get_object("slow/blob", None)
@@ -1380,7 +1380,7 @@ mod tests {
             sleep(Duration::from_mins(1)).await;
         });
 
-        let backend = Backend::new(&fast_retry_config(format!("http://{addr}"))).unwrap();
+        let backend = Backend::try_new(&fast_retry_config(format!("http://{addr}"))).unwrap();
         let mut result = backend
             .get_object("stalled/blob", None)
             .await
@@ -1420,7 +1420,7 @@ mod tests {
             max_attempts: 1,
             ..fast_retry_config(format!("http://{addr}"))
         };
-        let backend = Backend::new(&config).unwrap();
+        let backend = Backend::try_new(&config).unwrap();
         let body = backend.read("overlong/blob").await.expect("read");
 
         assert_eq!(
@@ -1445,7 +1445,7 @@ mod tests {
             max_attempts: 1,
             ..test_config(server.uri())
         };
-        let backend = Backend::new(&config).unwrap();
+        let backend = Backend::try_new(&config).unwrap();
 
         for _ in 0..(config.circuit_breaker_threshold * 2) {
             let error = backend
@@ -1503,7 +1503,7 @@ mod tests {
             }
         });
 
-        let backend = Backend::new(&fast_retry_config(format!("http://{addr}"))).unwrap();
+        let backend = Backend::try_new(&fast_retry_config(format!("http://{addr}"))).unwrap();
         backend
             .create_multipart_upload("object")
             .await
@@ -1557,7 +1557,7 @@ mod tests {
             key_prefix: "tenant".to_string(),
             ..test_config(server.uri())
         };
-        Backend::new(&config)
+        Backend::try_new(&config)
             .unwrap()
             .list_multipart_uploads("", None, None)
             .await

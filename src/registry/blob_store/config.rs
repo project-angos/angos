@@ -53,7 +53,7 @@ impl S3BackendConfig {
             circuit_breaker_cooldown_secs: self.transport.circuit_breaker_cooldown_secs,
             ..self.connection.to_client_config()
         };
-        let http = S3HttpBackend::new(&transport)?;
+        let http = S3HttpBackend::try_new(&transport)?;
         Ok(StorageS3Backend::builder(Arc::new(http))
             .part_size(self.transport.multipart_part_size.as_u64())
             .uniform_parts(self.transport.multipart_uniform_parts)

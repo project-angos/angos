@@ -50,7 +50,7 @@ fn record_attempt(method: &str, outcome: &str) {
 }
 
 impl Authenticator {
-    pub fn new(config: &Configuration) -> Result<Self, Error> {
+    pub fn try_new(config: &Configuration) -> Result<Self, Error> {
         let auth_config = &config.auth;
         reject_provider_name_collision(auth_config)?;
 
@@ -58,10 +58,10 @@ impl Authenticator {
             token_validator: auth_config
                 .token_service
                 .as_ref()
-                .map(|config| TokenValidator::new(config, auth_config))
+                .map(|config| TokenValidator::try_new(config, auth_config))
                 .transpose()?,
             oidc_validators: Self::build_oidc_validators(auth_config)?,
-            basic_auth_validator: BasicAuthValidator::new(&auth_config.identity)?,
+            basic_auth_validator: BasicAuthValidator::try_new(&auth_config.identity)?,
         })
     }
 
@@ -311,7 +311,7 @@ mod tests {
         "#,
         );
 
-        let Err(error) = Authenticator::new(&config) else {
+        let Err(error) = Authenticator::try_new(&config) else {
             panic!("a colliding name must be refused at startup");
         };
         assert!(
@@ -416,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn test_authenticate_request_preserves_client_ip() {
         metrics_provider::initialize_metrics();
-        let authenticator = Authenticator::new(&minimal_config()).unwrap();
+        let authenticator = Authenticator::try_new(&minimal_config()).unwrap();
 
         let identity = authenticator
             .authenticate_request(&empty_parts(), Some("192.168.1.100:8080".parse().unwrap()))
@@ -465,7 +465,7 @@ mod tests {
             token_validator: None,
             oidc_validators: Authenticator::build_oidc_validators(&load_config(providers).auth)
                 .unwrap(),
-            basic_auth_validator: BasicAuthValidator::new(&HashMap::new()).unwrap(),
+            basic_auth_validator: BasicAuthValidator::try_new(&HashMap::new()).unwrap(),
         }
     }
 
@@ -482,7 +482,7 @@ mod tests {
         "#,
         ));
 
-        BasicAuthValidator::new(&config.auth.identity).unwrap()
+        BasicAuthValidator::try_new(&config.auth.identity).unwrap()
     }
 
     fn with_basic_admin(providers: &str) -> Authenticator {
@@ -504,11 +504,11 @@ mod tests {
         // claims, so no configured credential has to back them.
         let auth = AuthConfig::default();
         let authenticator = Authenticator {
-            token_validator: Some(TokenValidator::new(&config, &auth).unwrap()),
+            token_validator: Some(TokenValidator::try_new(&config, &auth).unwrap()),
             ..authenticator_with(providers)
         };
 
-        (authenticator, TokenIssuer::new(&config, &auth).unwrap())
+        (authenticator, TokenIssuer::try_new(&config, &auth).unwrap())
     }
 
     fn with_certificate(mut parts: Parts) -> Parts {

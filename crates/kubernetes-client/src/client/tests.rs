@@ -14,7 +14,7 @@ use super::*;
 use crate::object::Kind;
 
 fn external(server: &MockServer) -> Client {
-    Client::new(&Connection::External {
+    Client::try_new(&Connection::External {
         api_server: Url::parse(&server.uri()).unwrap(),
         namespace: "registry".to_string(),
         tls: Box::default(),
