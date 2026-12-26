@@ -10,7 +10,7 @@ use tokio::spawn;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::fs::Backend;
+use crate::fs::{Backend, Durability};
 use crate::test_util::frame;
 use crate::tests::{
     InPlaceUpload, in_place_upload_goes_on_after_a_death,
@@ -20,7 +20,7 @@ use crate::upload_session::pending_key;
 use crate::{ByteStream, Error, ObjectStore};
 
 fn backend(dir: &TempDir) -> Backend {
-    Backend::new(dir.path(), false)
+    Backend::new(dir.path(), Durability::Buffered)
 }
 
 object_store_conformance!({
@@ -188,7 +188,7 @@ async fn prune_empty_ancestors_refuses_to_escape_root_via_dotdot() {
     let outside = dir.path().join("outside");
     stdfs::create_dir(&outside).unwrap();
 
-    let store = Backend::new(&root, false);
+    let store = Backend::new(&root, Durability::Buffered);
 
     store.prune_empty_ancestors("../outside/leaf").await;
 
@@ -287,7 +287,7 @@ async fn list_after_pages_in_lexical_order_from_any_cursor() {
 #[tokio::test]
 async fn writes_round_trip_with_durability_enabled() {
     let dir = TempDir::new().unwrap();
-    let store = Backend::new(dir.path(), true);
+    let store = Backend::new(dir.path(), Durability::Fsync);
 
     store
         .put("dir/k", Bytes::from_static(b"durable"))

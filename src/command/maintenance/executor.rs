@@ -885,7 +885,7 @@ mod tests {
     use tempfile::TempDir;
 
     use angos_oci::Digest;
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
     use super::*;
@@ -908,7 +908,7 @@ mod tests {
     /// the job and race the assertion.
     fn standalone_job_store(worker_id: &str) -> (Arc<JobStore>, TempDir) {
         let dir = TempDir::new().expect("temp dir");
-        let raw = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let raw = Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         (
             Arc::new(JobStore::new(
                 &metadata_store_over(raw),

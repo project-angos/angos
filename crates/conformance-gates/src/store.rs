@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use angos_s3_client::{Backend as S3Client, BackendConfig};
-use angos_storage::fs::Backend as FsBackend;
+use angos_storage::fs::{Backend as FsBackend, Durability};
 use angos_storage::s3::Backend as S3Store;
 use angos_storage::{Error as StorageError, ObjectStore, paginated};
 use bytes::Bytes;
@@ -45,7 +45,7 @@ impl GateStore {
             "fs" => {
                 let root = require_env("GATE_DATA_ROOT")?;
                 let root = Path::new(&root).join(prefix);
-                Arc::new(FsBackend::new(&root, /* sync_to_disk= */ false))
+                Arc::new(FsBackend::new(&root, Durability::Buffered))
             }
             "s3" => {
                 let client = S3Client::try_new(&s3_config(prefix)?)?;

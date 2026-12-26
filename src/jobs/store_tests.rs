@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{advance, pause, resume, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use angos_storage::fs::Backend as StorageFsBackend;
+use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 use angos_storage::test_util::{HookedStore, MemoryStore, StoreHook, StoreOp};
 use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -80,7 +80,8 @@ fn harness() -> Harness {
 /// that wrap the store in a [`HookedStore`] build their `JobStore` by hand.
 fn fs_store() -> (Arc<dyn ObjectStore>, TempDir) {
     let dir = TempDir::new().expect("temp dir");
-    let store: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
     (store, dir)
 }
 

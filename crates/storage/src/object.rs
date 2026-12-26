@@ -267,6 +267,7 @@ mod tests {
     use bytes::Bytes;
     use tempfile::TempDir;
 
+    use crate::fs::Durability;
     use crate::test_util::{HookedStore, StoreHook, StoreOp};
     use crate::{Error, ObjectStore, fs};
 
@@ -305,7 +306,8 @@ mod tests {
         dir: &TempDir,
         truncations: usize,
     ) -> (HookedStore<TruncateDestination>, Arc<AtomicUsize>) {
-        let inner: Arc<dyn ObjectStore> = Arc::new(fs::Backend::new(dir.path(), false));
+        let inner: Arc<dyn ObjectStore> =
+            Arc::new(fs::Backend::new(dir.path(), Durability::Buffered));
         let copies = Arc::new(AtomicUsize::new(0));
         let hook = TruncateDestination {
             inner: Arc::clone(&inner),

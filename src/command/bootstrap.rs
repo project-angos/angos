@@ -5,7 +5,6 @@ use tracing::info;
 
 use angos_cache::{Cache, Error as CacheError};
 use angos_s3_client::Error as S3Error;
-use angos_storage::fs::Backend as StorageFsBackend;
 use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::configuration::{Configuration, GlobalConfig};
@@ -59,7 +58,7 @@ pub fn build_object_store(config: &BlobStoreConfig) -> Result<Arc<dyn ObjectStor
     Ok(match config {
         BlobStoreConfig::FS(config) => {
             info!("Using filesystem storage backend");
-            Arc::new(StorageFsBackend::new(&config.root_dir, config.sync_to_disk))
+            Arc::new(config.build())
         }
         BlobStoreConfig::S3(config) => {
             info!("Using S3 storage backend");

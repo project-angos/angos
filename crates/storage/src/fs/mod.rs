@@ -36,6 +36,15 @@ const ATOMIC_WRITE_TMP_PREFIX: &str = ".angos-write.";
 /// return EINVAL instead of EEXIST.
 const ENSURE_PARENT_RETRIES: u32 = 5;
 
+/// Whether a write is forced to disk before it becomes visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    /// Every write is `fsync`ed first.
+    Fsync,
+    /// The operating system flushes its page cache when it chooses.
+    Buffered,
+}
+
 #[derive(Clone, Debug)]
 pub struct Backend {
     root: PathBuf,
@@ -43,12 +52,11 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// With `sync_to_disk`, every write is `fsync`ed before it becomes visible.
     #[must_use]
-    pub fn new(root: &Path, sync_to_disk: bool) -> Self {
+    pub fn new(root: &Path, durability: Durability) -> Self {
         Self {
             root: root.to_path_buf(),
-            sync_to_disk,
+            sync_to_disk: durability == Durability::Fsync,
         }
     }
 

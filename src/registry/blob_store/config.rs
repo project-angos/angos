@@ -12,7 +12,7 @@ use serde::Deserialize;
 use angos_s3_client::{
     Backend as S3HttpBackend, BackendConfig as S3TransportConfig, Error as S3ClientError,
 };
-use angos_storage::fs::Backend as StorageFsBackend;
+use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 use angos_storage::s3::{Backend as StorageS3Backend, DEFAULT_RANGE_CONCURRENCY};
 use angos_storage::{ObjectStore, PresignedStore};
 
@@ -25,6 +25,18 @@ pub struct FsBackendConfig {
     pub root_dir: PathBuf,
     #[serde(default)]
     pub sync_to_disk: bool,
+}
+
+impl FsBackendConfig {
+    /// The object store these settings describe, for blobs or metadata.
+    pub fn build(&self) -> StorageFsBackend {
+        let durability = if self.sync_to_disk {
+            Durability::Fsync
+        } else {
+            Durability::Buffered
+        };
+        StorageFsBackend::new(&self.root_dir, durability)
+    }
 }
 
 /// An S3-backed store, for blobs or metadata. Connection fields are required
@@ -118,8 +130,7 @@ impl BlobStoreConfig {
     pub fn build_backend(&self) -> Result<BlobStore, Error> {
         match self {
             BlobStoreConfig::FS(config) => {
-                let object: Arc<dyn ObjectStore> =
-                    Arc::new(StorageFsBackend::new(&config.root_dir, config.sync_to_disk));
+                let object: Arc<dyn ObjectStore> = Arc::new(config.build());
                 Ok(BlobStore::new(object, None))
             }
             BlobStoreConfig::S3(config) => {
