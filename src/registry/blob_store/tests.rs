@@ -8,9 +8,8 @@ use angos_oci::{Algorithm, Digest, Namespace, UploadSessionId};
 use angos_storage::test_util::frame;
 
 use super::*;
-use crate::command::maintenance::action::LOST_AND_FOUND_PREFIX;
 use crate::registry::Error;
-use crate::registry::keys::{BlobId, DigestExt, NamespaceExt, UniqueId};
+use crate::registry::keys::{BlobId, DigestExt, LOST_AND_FOUND_PREFIX, NamespaceExt, UniqueId};
 use crate::registry::test_utils::{
     BlobLayout, FSRegistryTestCase, RegistryTestCase, for_each_backend, for_each_backend_in,
 };

@@ -12,8 +12,7 @@ use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::command::bootstrap;
 use crate::command::maintenance::action::{
-    ATIME_CONCURRENCY, Action, AtimeCompaction, InPlaceAction, JobAction, LOST_AND_FOUND_PREFIX,
-    WalkedStore,
+    ATIME_CONCURRENCY, Action, AtimeCompaction, InPlaceAction, JobAction, WalkedStore,
 };
 use crate::command::maintenance::error::Error;
 use crate::configuration::Configuration;
@@ -25,7 +24,7 @@ use crate::jobs::store::{
 use crate::layer;
 use crate::registry::blob_store::BlobStore;
 use crate::registry::collector::{Collector, GcJob};
-use crate::registry::keys::{DigestExt, NamespaceExt, Placement};
+use crate::registry::keys::{DigestExt, LOST_AND_FOUND_PREFIX, NamespaceExt, Placement};
 use crate::registry::manifest::referenced_digests;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::repository_resolver::RepositoryResolver;

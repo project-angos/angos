@@ -9,6 +9,7 @@
 //! ended: [`grants`](crate::registry::metadata_store::grants) says why no order
 //! of steps deletes bytes in use.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
 use std::pin::pin;
 use std::sync::Arc;
@@ -19,18 +20,22 @@ use chrono::{DateTime, Utc};
 use futures_util::future::try_join_all;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio::try_join;
 use tracing::{debug, error, info, warn};
 
 use angos_oci::{Digest, Manifest, Namespace, Tag};
+use angos_storage::ObjectStore;
 
+use crate::command::maintenance::categorize::{KeyCategory, categorize};
 use crate::jobs::Queue;
-use crate::jobs::store::{Error as JobError, JobEnvelope, JobHandler, JobStore};
+use crate::jobs::store::{Error as JobError, JOBS_ROOT, JobEnvelope, JobHandler, JobStore};
 use crate::registry::Error;
 use crate::registry::blob_store::BlobStore;
 use crate::registry::keys::{
-    DigestExt, GrantId, OwnEntry, Placement, ReclaimEntry, UniqueId, UseEntry, parse_holder_key,
+    DATA_ROOT, DigestExt, GrantId, LAYOUT_KEY, LOST_AND_FOUND_PREFIX, OWN_ROOT, OwnEntry,
+    Placement, ReclaimEntry, UP_ROOT, USE_ROOT, UniqueId, UseEntry, parse_holder_key,
 };
 use crate::registry::manifest::{parse_stored, referenced_digests};
 use crate::registry::metadata_store::grants::{Grant, GrantKey, GrantState, OwnListing};
@@ -164,6 +169,9 @@ enum Closed {
     Gone,
     /// It was wanted after all, so a new grant took its place, or will.
     Reissued,
+    /// An older scrub took keys of this layout away, perhaps the very use that
+    /// keeps the grant.
+    Undecided,
 }
 
 /// Whether clients get their window to come back before a grant goes.
@@ -438,6 +446,10 @@ impl Collector {
                 self.delete_leftovers(namespace, digest, &leftovers).await
             }
             Closed::Gone | Closed::Reissued => Ok(()),
+            Closed::Undecided => {
+                warn!("Not reclaiming the grant of '{namespace}' on {digest} yet: {QUARANTINED}");
+                Ok(self.run_again(&close, now).await?)
+            }
         }
     }
 
@@ -478,9 +490,17 @@ impl Collector {
                 return Ok(Closed::Reissued);
             }
         };
-        // Before the grant goes, for nothing else comes back to the bytes.
         let bytes = GcJob::bytes(digest, grant.key.placement());
-        self.run_after_requests(&bytes, now).await?;
+        let (quarantined, ()) = try_join!(
+            // After the listings: a quarantine copies a key before deleting it,
+            // so one they missed is there by now.
+            self.quarantined(),
+            // Before the grant goes, for nothing else comes back to the bytes.
+            async { Ok(self.run_after_requests(&bytes, now).await?) },
+        )?;
+        if quarantined {
+            return Ok(Closed::Undecided);
+        }
         store.delete_grant(namespace, digest, grant.key).await?;
         Ok(Closed::Deleted(Leftovers {
             id,
@@ -569,6 +589,11 @@ impl Collector {
             Uses::Young => {
                 let evaluate = GcJob::evaluate(namespace, digest);
                 Ok(self.run_again(&evaluate, now).await?)
+            }
+            // An older scrub took the bytes, perhaps, or the use.
+            Uses::Dead(_) if self.quarantined().await? => {
+                let close = GcJob::close(namespace, digest, grant.key.id());
+                Ok(self.run_again(&close, now).await?)
             }
             Uses::Dead(dead) => {
                 store.delete_grant(namespace, digest, grant.key).await?;
@@ -863,12 +888,21 @@ impl Collector {
         if holders == Holders::None {
             holders = self.granted_holders(digest, Some(placement), now).await?;
         }
-        if holders == Holders::InFlight {
+        let again = match holders {
+            Holders::Some => return Ok(false),
             // If it died, nothing else comes back to these bytes.
+            Holders::InFlight => true,
+            // After the listings, as in `shut`.
+            Holders::None => self.quarantined().await?,
+        };
+        if again {
+            if holders == Holders::None {
+                warn!("Not reclaiming the bytes of {digest} at '{placement}' yet: {QUARANTINED}");
+            }
             self.run_again(&GcJob::bytes(digest, placement), now)
                 .await?;
         }
-        Ok(holders == Holders::None)
+        Ok(!again)
     }
 
     async fn delete_bytes(
@@ -989,6 +1023,37 @@ impl Collector {
         }
         Ok(holders)
     }
+
+    /// Whether an older scrub, which does not know this layout, moved some of
+    /// its keys to the lost and found.
+    async fn quarantined(&self) -> Result<bool, Error> {
+        let (metadata, blobs) = try_join!(
+            taken_keys(self.metadata_store.object_store().as_ref()),
+            taken_keys(self.blob_store.object_store().as_ref()),
+        )?;
+        let taken = metadata.iter().chain(&blobs);
+        for key in taken {
+            if !self.names_missing_bytes(key).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `key` is a grant on bytes that are gone, which nothing brings
+    /// back.
+    async fn names_missing_bytes(&self, key: &str) -> Result<bool, Error> {
+        let KeyCategory::Own {
+            digest,
+            entry: OwnEntry::Grant { placement, .. },
+            ..
+        } = categorize(key)
+        else {
+            return Ok(false);
+        };
+        let bytes = placement.path(&digest);
+        Ok(!self.blob_store.object_store().exists(&bytes).await?)
+    }
 }
 
 fn grant_of(listing: &OwnListing, id: GrantId) -> Option<Grant> {
@@ -996,6 +1061,47 @@ fn grant_of(listing: &OwnListing, id: GrantId) -> Option<Grant> {
         .grants()
         .into_iter()
         .find(|grant| grant.key.id() == id)
+}
+
+const QUARANTINED: &str = "an `angos scrub` older than 1.15, which must not run against a store \
+                           with in-place blobs, moved some of its keys to '_lost_and_found/'";
+
+/// The keys that [`Collector::restore`] cannot bring back, each reported once
+/// although every round finds it again.
+static BEYOND_RESTORE: Mutex<BTreeSet<String>> = Mutex::const_new(BTreeSet::new());
+
+/// The keys of this layout that `store` has in the lost and found, by their
+/// former names. Whatever else is there, such as a malformed key that this
+/// version quarantined, never belonged to it.
+async fn taken_keys(store: &dyn ObjectStore) -> Result<Vec<String>, Error> {
+    // Normally there is none of these, nor a need to walk the rest.
+    let found = store
+        .list_all_children(&format!("{LOST_AND_FOUND_PREFIX}/v2"))
+        .await?;
+    let mut keys = Vec::new();
+    for root in [DATA_ROOT, UP_ROOT, OWN_ROOT, USE_ROOT] {
+        if !found
+            .sub_prefixes
+            .iter()
+            .any(|name| root == format!("v2/{name}"))
+        {
+            continue;
+        }
+        let taken = format!("{LOST_AND_FOUND_PREFIX}/{root}");
+        let mut names = store.list_all(&taken);
+        while let Some(name) = names.try_next().await? {
+            keys.push(format!("{root}/{name}"));
+        }
+    }
+    if found
+        .objects
+        .iter()
+        .any(|name| LAYOUT_KEY == format!("v2/{name}"))
+    {
+        keys.push(LAYOUT_KEY.to_string());
+    }
+    keys.retain(|key| categorize(key) != KeyCategory::Unknown);
+    Ok(keys)
 }
 
 #[async_trait]
@@ -1107,13 +1213,19 @@ impl Collector {
             // Finishes what a crash of this request leaves closing.
             let close = GcJob::close(namespace, digest, grant.key.id());
             self.run_again(&close, now).await?;
-            let closed = self
+            let mut closed = self
                 .shut(namespace, digest, &grant, Notice::Waived, now)
                 .await?;
+            if matches!(closed, Closed::Undecided) {
+                self.restore(now).await?;
+                closed = self
+                    .shut(namespace, digest, &grant, Notice::Waived, now)
+                    .await?;
+            }
             match closed {
                 Closed::Deleted(leftovers) => deleted.push(leftovers),
                 Closed::Gone => {}
-                Closed::Reissued => return Err(Error::BlobReferenced),
+                Closed::Reissued | Closed::Undecided => return Err(Error::BlobReferenced),
             }
         }
         // Another run may have replaced one of them, or be about to. Success
@@ -1129,6 +1241,69 @@ impl Collector {
             Err(Error::BlobReferenced)
         }
     }
+
+    /// Move back the keys of this layout that an older scrub took away, best
+    /// effort: that scrub also deletes bytes, which nothing brings back.
+    pub async fn restore(&self, now: DateTime<Utc>) -> Result<(), Error> {
+        let mut restored = 0;
+        // Bytes first, for a grant comes back only to bytes that are there.
+        for store in [
+            self.blob_store.object_store(),
+            self.metadata_store.object_store(),
+        ] {
+            let mut keys = taken_keys(store.as_ref()).await?;
+            keys.extend(taken_jobs(store.as_ref()).await?);
+            for key in keys {
+                let taken = format!("{LOST_AND_FOUND_PREFIX}/{key}");
+                if self.names_missing_bytes(&key).await? {
+                    if BEYOND_RESTORE.lock().await.insert(taken.clone()) {
+                        error!("Not restoring '{taken}': the bytes it names are gone");
+                    }
+                } else if !store.exists(&key).await? {
+                    store.move_object(&taken, &key).await?;
+                    restored += 1;
+                } else if !self.taken_lately(store.as_ref(), &taken, now).await? {
+                    store.delete(&taken).await?;
+                }
+            }
+        }
+        if restored > 0 {
+            error!("Moved back {restored} keys: {QUARANTINED}");
+        }
+        Ok(())
+    }
+
+    /// Whether the scrub that made the copy `taken` may still be about to
+    /// delete the original, which would then be the only one left.
+    async fn taken_lately(
+        &self,
+        store: &dyn ObjectStore,
+        taken: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        let settings = &self.metadata_store.settings;
+        Ok(store
+            .head(taken)
+            .await?
+            .last_modified
+            .is_none_or(|copied| settings.may_be_in_flight(copied, now)))
+    }
+}
+
+/// The collector's jobs that an older scrub, not knowing their queue, took.
+async fn taken_jobs(store: &dyn ObjectStore) -> Result<Vec<String>, Error> {
+    let mut jobs = Vec::new();
+    let taken = format!("{LOST_AND_FOUND_PREFIX}/{JOBS_ROOT}");
+    let mut names = store.list_all(&taken);
+    while let Some(name) = names.try_next().await? {
+        let key = format!("{JOBS_ROOT}/{name}");
+        if name.split('/').nth(1) == Some(Queue::Gc.as_str())
+            && categorize(&key) != KeyCategory::Unknown
+        {
+            jobs.push(key);
+        }
+    }
+    Ok(jobs)
 }
 
 mod sweeper;

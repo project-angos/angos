@@ -191,6 +191,10 @@ pub const OWN_ROOT: &str = "v2/own";
 pub const USE_ROOT: &str = "v2/use";
 /// The key whose presence says that the store uses the four roots above.
 pub const LAYOUT_KEY: &str = "v2/layout";
+/// Root prefix quarantined keys are moved under, preserving their original
+/// path below it. The walk knows the prefix, so quarantined objects are never
+/// re-processed; emptying it is the operator's job.
+pub const LOST_AND_FOUND_PREFIX: &str = "_lost_and_found";
 
 /// A fresh `UUIDv7` as 32 lowercase hex digits: what makes a key name nobody
 /// else can take, so that deleting the key deletes exactly what its writer

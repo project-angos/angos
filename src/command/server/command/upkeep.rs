@@ -36,8 +36,8 @@ pub struct Upkeep {
 }
 
 impl Upkeep {
-    /// Once the store has switched, drain the gc queue and publish its depth, and
-    /// end idle uploads.
+    /// Once the store has switched, drain the gc queue and publish its depth, end
+    /// idle uploads and put back what an older scrub took away.
     pub async fn run(self, shutdown: CancellationToken) {
         while !self.collector.metadata_store.switched().await {
             select! {
@@ -75,7 +75,11 @@ impl Upkeep {
         let quarter = Duration::from_secs(window.get()) / 4;
         let pause = Backoff::exponential(quarter, quarter).with_jitter();
         loop {
-            match self.collector.sweep_sessions(Utc::now()).await {
+            let now = Utc::now();
+            if let Err(e) = self.collector.restore(now).await {
+                warn!("Failed to look for the keys an older scrub took away: {e}");
+            }
+            match self.collector.sweep_sessions(now).await {
                 Ok(0) => {}
                 Ok(swept) => info!("Ended {swept} uploads that nobody went on with"),
                 Err(e) => warn!("Failed to sweep the upload sessions: {e}"),

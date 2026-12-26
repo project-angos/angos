@@ -17,7 +17,7 @@ use angos_oci::{Descriptor, Digest, MediaType, Namespace, Reference, Tag};
 use angos_storage::ObjectStore;
 
 use crate::registry::keys::REPOS_ROOT;
-use crate::registry::metadata_store::layout::Switch;
+use crate::registry::metadata_store::layout::{LayoutAccess, Switch};
 use crate::registry::{Error, pagination};
 
 pub mod access_time;
@@ -222,6 +222,7 @@ pub struct Settings {
     /// How long that collector keeps an unused blob after a client was last
     /// told that it is there. Never less than a request may last.
     pub gc_window_secs: NonZeroU64,
+    pub layout: LayoutAccess,
 }
 
 /// `secs` as a delta no arithmetic on a present date overflows with.
@@ -266,6 +267,7 @@ impl Default for Settings {
             release_linger_ms: DEFAULT_RELEASE_LINGER_MS,
             request_window_secs: DEFAULT_REQUEST_WINDOW_SECS,
             gc_window_secs: DEFAULT_GC_WINDOW_SECS,
+            layout: LayoutAccess::default(),
         }
     }
 }

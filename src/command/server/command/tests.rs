@@ -15,11 +15,11 @@ use crate::command::server::listeners::tls::tests::{build_config, init_crypto_pr
 use crate::command::server::{Command, ServerContext};
 use crate::configuration::Configuration;
 use crate::jobs::Queue;
-use crate::jobs::store::{ClaimMode, JobEnvelope, JobStore};
+use crate::jobs::store::{ClaimMode, JobEnvelope, JobStore, job_pending_path};
 use crate::metrics_provider::initialize_metrics;
 use crate::registry::blob_store::in_place_upload::InPlaceSession;
 use crate::registry::collector::GcJob;
-use crate::registry::keys::{BlobId, Placement, UniqueId};
+use crate::registry::keys::{BlobId, LOST_AND_FOUND_PREFIX, Placement, UniqueId};
 use crate::registry::test_utils::{put_blob_direct, switch_to_in_place_blobs};
 use crate::test_fixtures::configuration::parse_config;
 use crate::test_fixtures::events::create_test_event;
@@ -216,7 +216,9 @@ async fn test_notify_config_change_tls_to_insecure_does_not_fail() {
 /// loops stay installed and that none started on the refused queue.
 async fn assert_refused_without_new_loops(command: &Command, refused: &Configuration) {
     let StoreContext { metadata_store, .. } =
-        bootstrap::maintenance_context(refused).await.unwrap();
+        bootstrap::maintenance_context(refused, /* dry_run= */ false)
+            .await
+            .unwrap();
     let refused_queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
     // An index loop claims this on its first poll and dead-letters the kind.
     refused_queue
@@ -293,9 +295,11 @@ async fn every_server_keeps_a_switched_store_clean() {
             blob_store,
             metadata_store,
             ..
-        } = bootstrap::maintenance_context(&config).await.unwrap();
+        } = bootstrap::maintenance_context(&config, /* dry_run= */ false)
+            .await
+            .unwrap();
         switch_to_in_place_blobs(&metadata_store).await;
-        let blobs = blob_store.object_store();
+        let (blobs, meta) = (blob_store.object_store(), metadata_store.object_store());
 
         let orphan = put_blob_direct(&blob_store, b"orphan").await;
         let bytes = GcJob::Bytes {
@@ -305,6 +309,13 @@ async fn every_server_keeps_a_switched_store_clean() {
         let envelope = JobEnvelope::try_new(Queue::Gc, "gc.bytes", "gc.orphan", &bytes).unwrap();
         let queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
         queue.enqueue(envelope).await.unwrap();
+        // As a scrub of 1.14, which knows no such queue, leaves it.
+        let [job] = &queue.list_pending(Queue::Gc, 2).await.unwrap()[..] else {
+            panic!("one job");
+        };
+        let job = job_pending_path(Queue::Gc.as_str(), job);
+        let taken = format!("{LOST_AND_FOUND_PREFIX}/{job}");
+        meta.move_object(&job, &taken).await.unwrap();
 
         let abandoned = BlobId::from(UniqueId::at(DateTime::UNIX_EPOCH));
         let namespace = Namespace::try_new("app").unwrap();
@@ -316,7 +327,10 @@ async fn every_server_keeps_a_switched_store_clean() {
             .unwrap();
 
         let command = Command::try_new(&config).await.unwrap();
-        wait_for("drained", async || blob_store.size(&orphan).await.is_err()).await;
+        wait_for("restored and drained", async || {
+            blob_store.size(&orphan).await.is_err()
+        })
+        .await;
         wait_for("swept", async || {
             !blobs.exists(&abandoned.session_path()).await.unwrap()
         })
@@ -336,7 +350,9 @@ async fn every_server_keeps_a_switched_store_clean() {
 async fn a_store_that_did_not_switch_has_no_gc_queue_drained() {
     let (config, _blobs, _meta) = tempdir_config("");
     let StoreContext { metadata_store, .. } =
-        bootstrap::maintenance_context(&config).await.unwrap();
+        bootstrap::maintenance_context(&config, /* dry_run= */ false)
+            .await
+            .unwrap();
     let _command = Command::try_new(&config).await.unwrap();
 
     let queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);

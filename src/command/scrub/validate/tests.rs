@@ -19,7 +19,7 @@ use angos_oci::{Digest, Namespace, Reference, Tag};
 use angos_storage::Error as StorageError;
 use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
-use crate::command::maintenance::action::{ATIME_CONCURRENCY, Action, LOST_AND_FOUND_PREFIX};
+use crate::command::maintenance::action::{ATIME_CONCURRENCY, Action};
 use crate::command::maintenance::executor::ActionSink;
 use crate::command::maintenance::test_helper::test_executor;
 use crate::command::maintenance::walk;
@@ -32,7 +32,8 @@ use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::BlobStore;
 use crate::registry::collector::Collector;
 use crate::registry::keys::{
-    DigestExt, NamespaceExt, OWN_ROOT, REF_ROOT, TagEntryKind, USE_ROOT, atime_entry_name,
+    DigestExt, LOST_AND_FOUND_PREFIX, NamespaceExt, OWN_ROOT, REF_ROOT, TagEntryKind, USE_ROOT,
+    atime_entry_name,
 };
 use crate::registry::metadata_store::access_time::ATIME_CHUNK_CAP;
 use crate::registry::metadata_store::record::RevisionRecord;

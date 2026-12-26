@@ -41,8 +41,8 @@ use crate::registry::holding::{
     Access, advertised, any_grant, finish_upload, grant_again, mount, readable,
 };
 use crate::registry::keys::{
-    BlobId, DigestExt, GrantId, LAYOUT_KEY, NamespaceExt, OwnEntry, Placement, UP_ROOT, UniqueId,
-    UseEntry,
+    BlobId, DigestExt, GrantId, LAYOUT_KEY, LOST_AND_FOUND_PREFIX, NamespaceExt, OwnEntry,
+    Placement, ReclaimEntry, UP_ROOT, UniqueId, UseEntry,
 };
 use crate::registry::manifest::ReferencePolicy;
 use crate::registry::metadata_store::grants::{GrantKey, GrantState};
@@ -85,14 +85,16 @@ enum Missing {
 }
 
 /// Parks the calls whose order can matter and lets the others through: no race
-/// test reads the catalog or sends two requests for one upload, and of the
-/// queue's keys only those of pending jobs decide what runs.
+/// test fills the lost and found, reads the catalog or sends two requests for
+/// one upload, and of the queue's keys only those of pending jobs decide what
+/// runs.
 struct Contended(Gate);
 
 #[async_trait]
 impl StoreHook for Contended {
     async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
         match &op {
+            StoreOp::ListChildren { prefix } if prefix.starts_with(LOST_AND_FOUND_PREFIX) => Ok(()),
             StoreOp::Put { key } if key.starts_with("v2/cat/") => Ok(()),
             StoreOp::Get { key } if key.starts_with(UP_ROOT) => Ok(()),
             // The manifests' own bodies: no job of these tests looks at them.
@@ -1354,7 +1356,18 @@ async fn an_unused_grant_on_missing_bytes_goes_too() {
                 site.announce(&owner, &MANIFEST).await.unwrap();
             }
 
+            // The bytes, or a use, may be where an older scrub took them.
+            let blobs = site.blob_store.object_store();
+            let id = BlobId::from(UniqueId::generate());
+            let taken = quarantine(blobs.as_ref(), &id.session_path(), b"").await;
             site.close(&owner, grant.id()).await.unwrap();
+            let left = store
+                .grant_exists(&owner, &LAYER_DIGEST, grant)
+                .await
+                .unwrap();
+            assert!(left, "held {held:?}");
+            blobs.delete(&taken).await.unwrap();
+
             let forever = site.now + site.metadata_store.settings.gc_window() * 100;
             for _ in 0..20 {
                 site.run_next(forever).await.unwrap();
@@ -1672,6 +1685,202 @@ async fn keys(store: &(impl ObjectStore + ?Sized)) -> Result<Vec<String>, String
         .map_err(|e| e.to_string())
 }
 
+/// Leave `body` where a scrub that does not know `key` moves it.
+async fn quarantine(store: &dyn ObjectStore, key: &str, body: &'static [u8]) -> String {
+    let taken = format!("{LOST_AND_FOUND_PREFIX}/{key}");
+    store.put(&taken, Bytes::from_static(body)).await.unwrap();
+    taken
+}
+
+/// A key of the layout that is missing may be the very one that keeps a blob.
+#[tokio::test]
+async fn nothing_goes_while_an_older_scrub_holds_keys_of_the_layout() {
+    for_each_site(async |site| {
+        let owner = Namespace::try_new("owner").unwrap();
+        let blobs = site.blob_store.object_store();
+        let (metadata, store) = (site.metadata.as_ref(), &site.metadata_store);
+        let id = UniqueId::generate();
+        let data = BlobId::from(id);
+        // Any scrub quarantines the malformed keys it meets, and nothing brings
+        // back the bytes of that grant.
+        let own = LAYER_DIGEST.own_namespace_dir(&owner);
+        for key in [
+            "v2/ref/malformed".to_string(),
+            "v2/own/malformed".to_string(),
+            "v2/use/malformed".to_string(),
+            format!("{own}/{id}.grant.{id}.5"),
+        ] {
+            quarantine(metadata, &key, b"").await;
+        }
+        quarantine(blobs.as_ref(), "v2/data/malformed", b"").await;
+
+        let uses = LAYER_DIGEST.use_namespace_dir(&owner);
+        let manifest = UseEntry {
+            manifest: MANIFEST.clone(),
+            nonce: id,
+        };
+        let reclaim = ReclaimEntry {
+            nonce: id,
+            placement: Placement::Digest,
+        };
+        let layout_keys = [
+            (metadata, format!("{uses}/{manifest}")),
+            (metadata, format!("{own}/{id}.grant.digest.5")),
+            (metadata, format!("{own}/{id}.closing")),
+            (
+                metadata,
+                format!("{}/{reclaim}", LAYER_DIGEST.reclaim_dir()),
+            ),
+            (metadata, LAYOUT_KEY.to_string()),
+            (blobs.as_ref(), Placement::Id(data).path(&LAYER_DIGEST)),
+            (blobs.as_ref(), data.session_path()),
+        ];
+        // What the grant on the digest path names.
+        site.write_layer(Placement::Digest).await.unwrap();
+        for (taker, key) in layout_keys {
+            let grant = site.seed(&owner, Held::InPlace).await;
+            site.condemn(&owner, grant.id()).await;
+            let taken = quarantine(taker, &key, b"").await;
+            site.close(&owner, grant.id()).await.unwrap();
+            let again = ("gc.close", site.metadata_store.settings.request_window());
+            assert!(site.queued().await.contains(&again), "{key}");
+            let left = store
+                .grant_exists(&owner, &LAYER_DIGEST, grant)
+                .await
+                .unwrap();
+            assert!(left, "{key}");
+            assert!(site.readable(&owner).await.unwrap(), "{key}");
+            taker.delete(&taken).await.unwrap();
+            site.close(&owner, grant.id()).await.unwrap();
+            let left = store
+                .grant_exists(&owner, &LAYER_DIGEST, grant)
+                .await
+                .unwrap();
+            assert!(!left, "{key}");
+
+            let taken = quarantine(taker, &key, b"").await;
+            site.reclaim(grant.placement()).await.unwrap();
+            let again = ("gc.bytes", site.metadata_store.settings.request_window());
+            assert!(site.queued().await.contains(&again), "{key}");
+            let bytes = grant.placement().path(&LAYER_DIGEST);
+            assert!(blobs.exists(&bytes).await.unwrap(), "{key}");
+            taker.delete(&taken).await.unwrap();
+            site.reclaim(grant.placement()).await.unwrap();
+            assert!(!blobs.exists(&bytes).await.unwrap(), "{key}");
+        }
+    })
+    .await;
+}
+
+/// The answer would claim that the blob is gone, or that it cannot go.
+#[tokio::test]
+async fn deleting_a_blob_first_takes_back_what_an_older_scrub_took() {
+    for_each_site(async |mut site| {
+        let owner = Namespace::try_new("owner").unwrap();
+        let store = site.metadata_store.clone();
+        for used in [false, true] {
+            let grant = site.seed(&owner, Held::InPlace).await;
+            let use_of_it = async || {
+                let nonce = UniqueId::at(site.now);
+                let manifest = MANIFEST.clone();
+                let entry = UseEntry { manifest, nonce };
+                let dir = LAYER_DIGEST.use_namespace_dir(&owner);
+                quarantine(site.metadata.as_ref(), &format!("{dir}/{entry}"), b"").await;
+            };
+            if used {
+                use_of_it().await;
+            } else {
+                // The scrub copies a key before it deletes the original.
+                let key = LAYER_DIGEST.own_namespace_dir(&owner);
+                let GrantKey::Unique { id, .. } = grant else {
+                    panic!("not in place: {grant:?}");
+                };
+                let key = format!("{key}/{id}.grant.{}.{}", grant.placement(), LAYER.len());
+                quarantine(site.metadata.as_ref(), &key, b"").await;
+                site.now +=
+                    site.metadata_store.settings.request_window() * 2 + TimeDelta::minutes(1);
+            }
+
+            let deleted = site.delete_blob(&owner).await;
+            let readable = site.readable(&owner).await.unwrap();
+            if used {
+                assert!(matches!(deleted, Err(Error::BlobReferenced)), "{deleted:?}");
+                assert!(readable);
+            } else {
+                deleted.unwrap();
+                assert!(!readable);
+            }
+            let left = store
+                .object_store()
+                .list(LOST_AND_FOUND_PREFIX, 10, None)
+                .await
+                .unwrap();
+            assert_eq!(left.items, Vec::<String>::new(), "used: {used}");
+        }
+        site.check(Crash::None).await.unwrap();
+    })
+    .await;
+}
+
+/// The session, the grant and their bytes may each be on either side.
+#[tokio::test]
+async fn what_an_older_scrub_took_comes_back_where_its_bytes_are() {
+    for_each_site(async |site| {
+        let owner = Namespace::try_new("owner").unwrap();
+        let (metadata, blobs) = (site.metadata.clone(), site.blob_store.object_store());
+        let there = BlobId::from(UniqueId::generate());
+        let gone = BlobId::from(UniqueId::generate());
+        let own = LAYER_DIGEST.own_namespace_dir(&owner);
+        let grant = |data: BlobId| {
+            let (id, placement) = (UniqueId::generate(), Placement::Id(data));
+            format!("{own}/{id}.grant.{placement}.5")
+        };
+        let (granted, dangling, kept) = (grant(there), grant(gone), grant(there));
+        for key in [&granted, &dangling, &kept] {
+            quarantine(metadata.as_ref(), key, b"").await;
+        }
+        metadata.put(&kept, Bytes::new()).await.unwrap();
+        quarantine(metadata.as_ref(), LAYOUT_KEY, b"older").await;
+        quarantine(metadata.as_ref(), "v2/use/malformed", b"").await;
+        let data = Placement::Id(there).path(&LAYER_DIGEST);
+        quarantine(blobs.as_ref(), &data, LAYER).await;
+        let evaluate = GcJob::evaluate(&owner, &LAYER_DIGEST);
+        site.collector.run_at(&evaluate, site.now).await.unwrap();
+        let (job, _) = site.next_job().await.unwrap().unwrap();
+        let job = format!("_jobs/pending/{}/{job}.json", Queue::Gc);
+        let taken = format!("{LOST_AND_FOUND_PREFIX}/{job}");
+        metadata.move_object(&job, &taken).await.unwrap();
+
+        site.collector.restore(site.now).await.unwrap();
+
+        assert_eq!(blobs.get(&data).await.unwrap(), LAYER);
+        assert!(metadata.exists(&granted).await.unwrap());
+        assert!(!metadata.exists(&dangling).await.unwrap());
+        assert!(metadata.exists(&job).await.unwrap());
+        assert_ne!(metadata.get(LAYOUT_KEY).await.unwrap(), b"older");
+        let left = async || {
+            let page = metadata.list(LOST_AND_FOUND_PREFIX, 10, None).await;
+            page.unwrap().items.into_iter().collect::<BTreeSet<_>>()
+        };
+        // Whoever copied these may still be about to delete the originals.
+        let mut expected = BTreeSet::from([
+            "v2/use/malformed".to_string(),
+            LAYOUT_KEY.to_string(),
+            dangling,
+            kept,
+        ]);
+        assert_eq!(left().await, expected);
+        let later =
+            site.now + site.metadata_store.settings.request_window() * 2 + TimeDelta::minutes(1);
+        site.collector.restore(later).await.unwrap();
+        expected.retain(|key| {
+            key.contains("malformed") || key.contains(&Placement::Id(gone).to_string())
+        });
+        assert_eq!(left().await, expected);
+    })
+    .await;
+}
+
 /// Before that, a push of the former layout may be at work, whose keys the
 /// collector does not wait for.
 #[tokio::test]
@@ -1949,9 +2158,10 @@ async fn a_manifest_whose_record_is_unreadable_can_be_deleted() {
     .await;
 }
 
-/// The queue runs thousands of jobs.
+/// The queue runs thousands of jobs, and each round of the upkeep finds again
+/// what cannot come back.
 #[tokio::test]
-async fn a_job_and_a_deleted_blob_take_a_line_each() {
+async fn a_job_a_deleted_blob_and_a_key_beyond_restore_take_a_line_each() {
     let site = Site::in_memory(&Gate::default(), ListingStep::Directory).await;
     site.write_layer(Placement::Digest).await.unwrap();
     let logs = LogCapture::default();
@@ -1965,9 +2175,16 @@ async fn a_job_and_a_deleted_blob_take_a_line_each() {
     site.collector.run_at(&bytes, site.now).await.unwrap();
     let ran = run_once(&site.jobs, site.collector.as_ref(), Queue::Gc).await;
     assert!(ran.unwrap() && site.blobs().await.unwrap().is_empty());
+    let own = LAYER_DIGEST.own_namespace_dir(&Namespace::try_new("owner").unwrap());
+    let id = UniqueId::generate();
+    let dangling = format!("{own}/{id}.grant.{id}.5");
+    quarantine(site.metadata.as_ref(), &dangling, b"").await;
+    for _ in 0..2 {
+        site.collector.restore(site.now).await.unwrap();
+    }
 
     let logs = logs.contents();
-    for level in ["DEBUG", "INFO"] {
+    for level in ["DEBUG", "INFO", "ERROR"] {
         let lines: Vec<_> = logs.lines().filter(|line| line.contains(level)).collect();
         assert!(
             matches!(lines[..], [line] if line.contains(LAYER_DIGEST.hash())),

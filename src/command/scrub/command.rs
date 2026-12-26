@@ -69,7 +69,7 @@ impl Command {
             blob_store,
             metadata_store,
             repositories,
-        } = bootstrap::maintenance_context(config).await?;
+        } = bootstrap::maintenance_context(config, options.dry_run).await?;
 
         let mut registry = None;
         let sink: Arc<dyn ActionSink> = run_sink(options.dry_run, || {
@@ -176,9 +176,9 @@ mod tests {
     use angos_oci::{Digest, Namespace};
 
     use super::*;
-    use crate::command::maintenance::action::LOST_AND_FOUND_PREFIX;
     use crate::registry::keys::{
-        DigestExt, GC_ROOT, GrantId, OwnEntry, UniqueId, UseEntry, gc_run_name,
+        DigestExt, GC_ROOT, GrantId, LOST_AND_FOUND_PREFIX, OwnEntry, UniqueId, UseEntry,
+        gc_run_name,
     };
     use crate::registry::test_utils::{seed_manifest, switch_to_in_place_blobs};
     use crate::test_fixtures::configuration::parse_config;

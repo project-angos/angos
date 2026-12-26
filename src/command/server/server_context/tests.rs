@@ -22,6 +22,7 @@ use crate::command::server::server_context::{
 use crate::configuration::{Configuration, TrustedProxy};
 use crate::event_webhook::dispatcher::EventDispatcher;
 use crate::identity::RequestScheme;
+use crate::registry::metadata_store::layout::LayoutAccess;
 use crate::registry::test_utils::test_job_store;
 use crate::registry::{Registry, RegistryConfig};
 use crate::test_fixtures::configuration::{load_config, minimal_config};
@@ -40,7 +41,9 @@ pub async fn create_test_server_context_from_config(config: &Configuration) -> S
         blob_store,
         metadata_store,
         repositories,
-    } = bootstrap::build_context(config, &cache).await.unwrap();
+    } = bootstrap::build_context(config, &cache, LayoutAccess::default())
+        .await
+        .unwrap();
 
     let registry_config = RegistryConfig {
         update_pull_time: config.global.update_pull_time,

@@ -208,7 +208,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         blob_store,
         metadata_store,
         repositories,
-    } = bootstrap::maintenance_context(config).await?;
+    } = bootstrap::maintenance_context(config, options.dry_run).await?;
     let checker = IndexChecker {
         blob_store: blob_store.clone(),
         metadata_store: metadata_store.clone(),

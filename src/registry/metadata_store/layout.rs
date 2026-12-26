@@ -8,8 +8,9 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch::Sender;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -17,7 +18,7 @@ use tracing::{info, warn};
 use angos_storage::Error as StorageError;
 
 use crate::registry::Error;
-use crate::registry::keys::LAYOUT_KEY;
+use crate::registry::keys::{LAYOUT_KEY, LOST_AND_FOUND_PREFIX, OWN_ROOT};
 use crate::registry::metadata_store::MetadataStore;
 
 /// How long an answer of the store stands before it is asked again.
@@ -28,8 +29,18 @@ const REREAD_AFTER: Duration = Duration::from_mins(1);
 /// that long for them.
 const STALE_AFTER: Duration = Duration::from_mins(5);
 
+/// What this process may do to the key that says which layout the store uses.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LayoutAccess {
+    /// Nothing but read it: a `--dry-run`.
+    Read,
+    /// Put it back in a store that has switched and lost it.
+    #[default]
+    Keep,
+}
+
 /// The body of [`LAYOUT_KEY`].
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Layout {
     switched_at: DateTime<Utc>,
 }
@@ -119,11 +130,64 @@ impl MetadataStore {
     }
 
     /// When the store switched, or `None` if it has not, read from the store.
+    /// Puts a lost key back where [`LayoutAccess`] says to.
     async fn settle_switch(&self) -> Result<Option<DateTime<Utc>>, Error> {
-        match self.object.get(LAYOUT_KEY).await {
-            Ok(body) => Ok(Some(serde_json::from_slice::<Layout>(&body)?.switched_at)),
-            Err(StorageError::NotFound) => Ok(None),
-            Err(e) => Err(e.into()),
+        let known = self.switch.known();
+        let unreadable = match self.object.get(LAYOUT_KEY).await {
+            Ok(body) => match serde_json::from_slice::<Layout>(&body) {
+                Ok(layout) => return Ok(Some(layout.switched_at)),
+                Err(e) => {
+                    warn!("The key '{LAYOUT_KEY}' is unreadable: {e}");
+                    true
+                }
+            },
+            Err(StorageError::NotFound) => false,
+            Err(e) => return Err(e.into()),
+        };
+        let now = Utc::now();
+        let has_switched = match known {
+            Known::Switched(_) => true,
+            // It would have been written with the first new key.
+            Known::Former { .. } if !unreadable => return Ok(None),
+            Known::Former { .. } | Known::Nothing => {
+                self.holds_any(OWN_ROOT).await?
+                    || self
+                        .holds_any(&format!("{LOST_AND_FOUND_PREFIX}/{OWN_ROOT}"))
+                        .await?
+            }
+        };
+        if !has_switched || self.settings.layout == LayoutAccess::Read {
+            return Ok(has_switched.then_some(now));
+        }
+
+        warn!(
+            "Putting back the key '{LAYOUT_KEY}', which this store lost: no `angos scrub` \
+             before 1.15 may run against it"
+        );
+        let body = Bytes::from(serde_json::to_vec(&Layout { switched_at: now })?);
+        if unreadable {
+            self.object.put(LAYOUT_KEY, body).await?;
+        } else {
+            // Another process may come first. Its time is earlier then, which
+            // only the collector minds, and that asks again.
+            self.object.create_if_absent(LAYOUT_KEY, body).await?;
+        }
+        Ok(Some(now))
+    }
+
+    /// Whether a key exists below `prefix`. A page may end before the first
+    /// one, which its token says.
+    async fn holds_any(&self, prefix: &str) -> Result<bool, Error> {
+        let mut token = None;
+        loop {
+            let page = self.object.list(prefix, 1, token).await?;
+            if !page.items.is_empty() {
+                return Ok(true);
+            }
+            token = page.next_token;
+            if token.is_none() {
+                return Ok(false);
+            }
         }
     }
 }
@@ -183,28 +247,54 @@ mod tests {
     use std::thread;
 
     use async_trait::async_trait;
-    use bytes::Bytes;
-    use serde_json::json;
     use tokio::join;
     use tokio::sync::Notify;
     use tokio::task::yield_now;
     use tokio::time::{advance, pause, resume};
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use angos_s3_client::Backend as S3Client;
+    use angos_storage::ObjectStore;
+    use angos_storage::s3::Backend as S3Backend;
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
     use super::*;
     use crate::registry::metadata_store::Settings;
-    use crate::registry::test_utils::{BlobLayout, RegistryTestCase, for_each_backend_in};
+    use crate::registry::s3_connection::S3ConnectionConfig;
+    use crate::registry::test_utils::{
+        BlobLayout, RegistryTestCase, for_each_backend_in, s3_test_connection,
+    };
+
+    fn over(object: Arc<dyn ObjectStore>, layout: LayoutAccess) -> MetadataStore {
+        let settings = Settings {
+            layout,
+            ..Settings::default()
+        };
+        MetadataStore::new(object, settings)
+    }
 
     /// Another process over the case's store.
-    fn process(case: &dyn RegistryTestCase) -> MetadataStore {
-        MetadataStore::new(case.metadata_store().object.clone(), Settings::default())
+    fn process(case: &dyn RegistryTestCase, layout: LayoutAccess) -> MetadataStore {
+        over(case.metadata_store().object.clone(), layout)
+    }
+
+    async fn put(case: &dyn RegistryTestCase, key: &str, body: &str) {
+        let body = Bytes::copy_from_slice(body.as_bytes());
+        case.metadata_store().object.put(key, body).await.unwrap();
     }
 
     async fn put_layout(case: &dyn RegistryTestCase, switched_at: DateTime<Utc>) {
-        let body = json!({"switched_at": switched_at}).to_string();
-        let object = &case.metadata_store().object;
-        object.put(LAYOUT_KEY, Bytes::from(body)).await.unwrap();
+        let body = serde_json::to_string(&Layout { switched_at }).unwrap();
+        put(case, LAYOUT_KEY, &body).await;
+    }
+
+    async fn stored(case: &dyn RegistryTestCase) -> Option<DateTime<Utc>> {
+        match case.metadata_store().object.get(LAYOUT_KEY).await {
+            Ok(body) => Some(serde_json::from_slice::<Layout>(&body).unwrap().switched_at),
+            Err(StorageError::NotFound) => None,
+            Err(e) => panic!("{e}"),
+        }
     }
 
     /// Let `REREAD_AFTER` go by, but only for this process: the S3 client
@@ -215,20 +305,82 @@ mod tests {
         resume();
     }
 
+    /// A rollback to 1.14 stays possible.
     #[tokio::test]
-    async fn a_switched_store_binds_every_process() {
+    async fn no_process_switches_a_store() {
         for_each_backend_in(&[BlobLayout::Former], async |case| {
-            let running = process(case);
+            for layout in [LayoutAccess::Read, LayoutAccess::Keep] {
+                let store = process(case, layout);
+                assert!(!store.switched().await, "{layout:?}");
+                assert!(!store.collects().await.unwrap(), "{layout:?}");
+                assert_eq!(stored(case).await, None, "{layout:?}");
+            }
+        })
+        .await;
+    }
+
+    /// S3 may end a page before its first key, among delete markers.
+    #[tokio::test]
+    async fn a_proof_of_the_switch_is_found_past_an_empty_page() {
+        let page = |prefix: &str, rest: &str| {
+            let body = format!(
+                "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}/</Prefix>{rest}\
+                 </ListBucketResult>"
+            );
+            ResponseTemplate::new(200).set_body_string(body)
+        };
+        let server = MockServer::start().await;
+        let truncated = "<IsTruncated>true</IsTruncated>\
+                         <NextContinuationToken>more</NextContinuationToken>";
+        let grant = "<IsTruncated>false</IsTruncated><Contents><Key>v2/own/key</Key>\
+                     <LastModified>2026-12-25T00:00:00.000Z</LastModified><Size>0</Size></Contents>";
+        for (continued, rest) in [(true, grant), (false, truncated)] {
+            let mut list = Mock::given(method("GET")).and(query_param("prefix", "v2/own/"));
+            if continued {
+                list = list.and(query_param("continuation-token", "more"));
+            }
+            list.respond_with(page(OWN_ROOT, rest)).mount(&server).await;
+        }
+        Mock::given(method("GET"))
+            .and(query_param("list-type", "2"))
+            .respond_with(page("", "<IsTruncated>false</IsTruncated>"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let connection = S3ConnectionConfig {
+            endpoint: server.uri(),
+            ..s3_test_connection(String::new())
+        };
+        let client = S3Client::try_new(&connection.to_client_config()).unwrap();
+        let object = S3Backend::builder(Arc::new(client)).build();
+
+        let store = over(Arc::new(object), LayoutAccess::Keep);
+        assert!(store.switched().await);
+    }
+
+    #[tokio::test]
+    async fn a_switched_store_binds_every_process_whatever_its_configuration() {
+        for_each_backend_in(&[BlobLayout::Former], async |case| {
+            let running = process(case, LayoutAccess::Keep);
             assert!(!running.switched().await);
             put_layout(case, Utc::now()).await;
 
-            assert!(process(case).switched().await);
+            for layout in [LayoutAccess::Read, LayoutAccess::Keep] {
+                assert!(process(case, layout).switched().await, "{layout:?}");
+            }
             assert!(!running.switched().await, "asked again too soon");
             wait().await;
             assert!(running.switched().await);
 
             // A process that meets the new layout first need not wait.
-            let meeting = process(case);
+            let meeting = process(case, LayoutAccess::Keep);
             case.metadata_store()
                 .object
                 .delete(LAYOUT_KEY)
@@ -283,7 +435,7 @@ mod tests {
         });
         let object = case.metadata_store().object.clone();
         let hooked = Arc::new(HookedStore::new(object, Watch(calls.clone())));
-        (MetadataStore::new(hooked, Settings::default()), calls)
+        (over(hooked, LayoutAccess::Keep), calls)
     }
 
     #[tokio::test]
@@ -386,6 +538,26 @@ mod tests {
         .await;
     }
 
+    /// The collector allows for a time in which others know nothing of the
+    /// switch, however long the store took to answer them.
+    #[tokio::test]
+    async fn an_answer_ages_from_when_the_store_was_asked() {
+        for_each_backend_in(&[BlobLayout::Former], async |case| {
+            // The key is not there, and the look for a proof takes its time.
+            let (store, calls) = watched(case, 2);
+            let meanwhile = async {
+                calls.holding().await;
+                put_layout(case, Utc::now()).await;
+                wait().await;
+                calls.go_on.notify_one();
+            };
+            let (early, ()) = join!(store.switched(), meanwhile);
+            assert!(!early);
+            assert!(store.switched().await);
+        })
+        .await;
+    }
+
     /// A read that started before the switch may end after one that saw it.
     #[tokio::test]
     async fn a_slow_read_does_not_undo_what_a_faster_one_learnt() {
@@ -405,10 +577,67 @@ mod tests {
         .await;
     }
 
+    /// An older scrub takes the key away. The switch may be a moment old, so
+    /// whoever puts it back starts the collector's wait again.
+    #[tokio::test]
+    async fn a_switched_store_that_lost_its_key_gets_it_back() {
+        for_each_backend_in(&[BlobLayout::Former], async |case| {
+            put_layout(case, DateTime::UNIX_EPOCH).await;
+            let running = process(case, LayoutAccess::Keep);
+            assert!(running.collects().await.unwrap());
+
+            let object = &running.object;
+            object.delete(LAYOUT_KEY).await.unwrap();
+            let before = Utc::now();
+            assert!(!running.collects().await.unwrap());
+            assert!(stored(case).await.unwrap() >= before);
+
+            object.delete(LAYOUT_KEY).await.unwrap();
+            wait().await;
+            assert!(running.switched().await);
+            assert!(stored(case).await.unwrap() >= before);
+
+            // A process that starts has only the store to tell.
+            let own = format!("{OWN_ROOT}/key");
+            for proof in [own.clone(), format!("{LOST_AND_FOUND_PREFIX}/{own}")] {
+                put(case, &proof, "").await;
+                for (lost, layout) in [
+                    (None, LayoutAccess::Read),
+                    (None, LayoutAccess::Keep),
+                    (Some("{"), LayoutAccess::Read),
+                    (Some("{"), LayoutAccess::Keep),
+                ] {
+                    object.delete(LAYOUT_KEY).await.unwrap();
+                    if let Some(body) = lost {
+                        put(case, LAYOUT_KEY, body).await;
+                    }
+                    let started = process(case, layout);
+                    let context = format!("{proof}, {lost:?}, {layout:?}");
+                    assert!(started.switched().await, "{context}");
+                    assert!(!started.collects().await.unwrap(), "{context}");
+                    if layout == LayoutAccess::Keep {
+                        assert!(stored(case).await.unwrap() >= before, "{context}");
+                    } else {
+                        let left = object.get(LAYOUT_KEY).await.ok();
+                        assert_eq!(left.as_deref(), lost.map(str::as_bytes), "{context}");
+                    }
+                }
+                object.delete(&proof).await.unwrap();
+            }
+
+            // Nothing proves that this one switched.
+            put(case, LAYOUT_KEY, "{").await;
+            let started = process(case, LayoutAccess::Keep);
+            assert!(!started.switched().await);
+            assert_eq!(object.get(LAYOUT_KEY).await.unwrap(), b"{");
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn the_collector_waits_for_every_request_of_the_former_layout() {
         for_each_backend_in(&[BlobLayout::Former], async |case| {
-            let store = process(case);
+            let store = process(case, LayoutAccess::Keep);
             let window = store.settings.request_window();
             let missed = TimeDelta::from_std(STALE_AFTER).unwrap();
             for (ago, collects) in [

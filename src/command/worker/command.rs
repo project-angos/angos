@@ -269,7 +269,7 @@ impl WorkerContext {
             blob_store,
             metadata_store,
             repositories,
-        } = bootstrap::maintenance_context(config).await?;
+        } = bootstrap::maintenance_context(config, /* dry_run= */ false).await?;
 
         let Some(job_queue) = config.global.job_queue.as_ref() else {
             return Err(Error::JobQueue(JobStoreError::Initialization(

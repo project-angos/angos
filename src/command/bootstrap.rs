@@ -14,6 +14,7 @@ use crate::event_webhook::dispatcher::EventDispatcher;
 use crate::jobs::store::{Error as JobStoreError, JobStore};
 use crate::policy::ImagePolicy;
 use crate::registry::blob_store::{BlobStore, BlobStoreConfig};
+use crate::registry::metadata_store::layout::LayoutAccess;
 use crate::registry::metadata_store::{MetadataStore, Settings};
 use crate::registry::repository_resolver::{OverlapError, RepositoryResolver};
 use crate::registry::{
@@ -76,8 +77,16 @@ pub struct StoreContext {
 
 /// Build the auth cache, blob backend, metadata store and repositories a
 /// maintenance command shares.
-pub async fn maintenance_context(config: &Configuration) -> Result<StoreContext, Error> {
-    build_context(config, &config.cache.to_backend()?).await
+pub async fn maintenance_context(
+    config: &Configuration,
+    dry_run: bool,
+) -> Result<StoreContext, Error> {
+    let layout = if dry_run {
+        LayoutAccess::Read
+    } else {
+        LayoutAccess::Keep
+    };
+    build_context(config, &config.cache.to_backend()?, layout).await
 }
 
 /// Build the blob backend, metadata store and repositories, the latter over the
@@ -85,6 +94,7 @@ pub async fn maintenance_context(config: &Configuration) -> Result<StoreContext,
 pub async fn build_context(
     config: &Configuration,
     auth_cache: &Arc<Cache>,
+    layout: LayoutAccess,
 ) -> Result<StoreContext, Error> {
     let global = &config.global;
     let blob_store = Arc::new(
@@ -103,6 +113,7 @@ pub async fn build_context(
             pull_history: global.pull_history,
             request_window_secs: config.request_window_secs(),
             gc_window_secs: config.gc_window_secs(),
+            layout,
             // No configuration knob: the linger is bounded by the writer
             // backoff the store itself defines.
             ..Settings::default()

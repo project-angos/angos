@@ -11,11 +11,6 @@ use crate::registry::collector::GcJob;
 use crate::registry::metadata_store::LinkKind;
 use crate::scan::ScanImagePayload;
 
-/// Root prefix quarantined keys are moved under, preserving their original
-/// path below it. The walk knows the prefix, so quarantined objects are never
-/// re-processed; emptying it is the operator's job.
-pub const LOST_AND_FOUND_PREFIX: &str = "_lost_and_found";
-
 /// Which physical object store a walked key was found in. The two stores may
 /// be distinct buckets, so a raw-key action must name the one it targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
