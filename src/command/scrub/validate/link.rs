@@ -411,8 +411,9 @@ impl Validator {
             }
             Err(e) => return Err(e.into()),
         };
-        let manifest =
-            Manifest::from_slice(&content).map_err(|e| RegistryError::manifest_invalid(&e))?;
+        // Left to an operator: while it is there, its image may be repaired.
+        let manifest = Manifest::from_slice(&content)
+            .map_err(|e| RegistryError::Corrupt(format!("the manifest does not parse: {e}")))?;
         // 1.14 reads the body from the blob store, and takes a manifest without it
         // for lost.
         if inline {
