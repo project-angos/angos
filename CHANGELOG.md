@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A manifest's revision record also holds the manifest, so Angos answers a manifest download from the metadata store, and `enable_manifest_redirect` only redirects to manifests that an earlier version stored. `angos scrub` writes a manifest missing from the blob store back from there, instead of removing its revision and tags.
 - **Breaking:** on an S3 blob store, a `PATCH` shorter than `multipart_part_size` that follows another short one answers `400 BLOB_UPLOAD_INVALID`, so a client pushing a blob in many small chunks no longer makes Angos download and upload the staged bytes again for each one.
 - Angos ends a request whose client sends nothing for 60 seconds in the middle of its body, so an upload whose client vanished can go on elsewhere.
+- `[global] listing_read_concurrency`, 16 by default, also sets how many reads a scan job, `angos reconcile scan` and `angos prune` keep in flight to find an image's scan reports, instead of a fixed 16.
 
 ### Removed
 

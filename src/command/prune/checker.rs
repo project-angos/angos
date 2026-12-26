@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ pub struct RetentionChecker {
     metadata_store: Arc<MetadataStore>,
     resolver: Arc<RepositoryResolver>,
     global_retention_policy: Option<Arc<RetentionPolicy>>,
+    read_concurrency: NonZeroUsize,
 }
 
 /// Whether the global and repository policies keep `image`: either retaining
@@ -266,12 +268,14 @@ impl RetentionChecker {
         metadata_store: Arc<MetadataStore>,
         resolver: Arc<RepositoryResolver>,
         global_retention_policy: Option<Arc<RetentionPolicy>>,
+        read_concurrency: NonZeroUsize,
     ) -> Self {
         Self {
             blob_store,
             metadata_store,
             resolver,
             global_retention_policy,
+            read_concurrency,
         }
     }
 
@@ -513,7 +517,13 @@ impl RetentionChecker {
         if !is_report {
             return Ok(false);
         }
-        let reports = scan_reports(&self.metadata_store, namespace, subject).await?;
+        let reports = scan_reports(
+            &self.metadata_store,
+            namespace,
+            subject,
+            self.read_concurrency,
+        )
+        .await?;
         Ok(reports
             .iter()
             .skip(1)
@@ -580,6 +590,7 @@ mod tests {
     use crate::policy::{CelRule, RetentionPolicy};
     use crate::registry::manifest::{ReferencePolicy, StoreManifest};
     use crate::registry::metadata_store::LinkMetadata;
+    use crate::registry::pagination::LISTING_READ_CONCURRENCY;
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
         self, BlobLayout, FSRegistryTestCase, RegistryTestCase, angos_report, drop_links,
@@ -713,6 +724,7 @@ mod tests {
             test_case.metadata_store(),
             resolver(),
             rule.map(|rule| Arc::new(policy(rule))),
+            LISTING_READ_CONCURRENCY,
         )
     }
 
@@ -1245,6 +1257,7 @@ mod tests {
             metadata_store.clone(),
             resolver,
             Some(Arc::new(policy(KEEP_NOTHING))),
+            LISTING_READ_CONCURRENCY,
         )
         .check(namespace, &executor)
         .await

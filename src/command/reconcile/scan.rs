@@ -4,6 +4,7 @@
 //! running server or a worker drains the jobs. Nothing runs this pass on its
 //! own: a `CronJob` or a timer schedules it, as for `prune`.
 
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -55,6 +56,7 @@ pub struct ScanChecker {
     pub blob_store: Arc<BlobStore>,
     pub metadata_store: Arc<MetadataStore>,
     pub resolver: Arc<RepositoryResolver>,
+    pub read_concurrency: NonZeroUsize,
     pub force: bool,
 }
 
@@ -101,7 +103,13 @@ impl NamespaceChecker for ScanChecker {
             // here on is created after it and the handler sees the push it
             // came from.
             let now = Utc::now();
-            let reports = scan_reports(&self.metadata_store, namespace, &digest).await?;
+            let reports = scan_reports(
+                &self.metadata_store,
+                namespace,
+                &digest,
+                self.read_concurrency,
+            )
+            .await?;
             let newest = reports.first();
             let scanned_at = newest
                 .and_then(|report| report.created)
@@ -131,6 +139,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         blob_store: blob_store.clone(),
         metadata_store: metadata_store.clone(),
         resolver: repositories,
+        read_concurrency: config.global.listing_read_concurrency,
         force: options.force,
     };
     let sink = run_sink(options.dry_run, || {
@@ -168,6 +177,7 @@ mod tests {
     use crate::jobs::store::{ClaimMode, JobStore};
     use crate::policy::{CelRule, ImagePolicy, PolicyConfig};
     use crate::registry::Repository;
+    use crate::registry::pagination::LISTING_READ_CONCURRENCY;
     use crate::registry::test_utils::{
         EVERY_LAYOUT, FsTestStack, angos_report, fs_test_stack, fs_test_stack_in,
         repository_with_replication, seed_manifest, single_repo_resolver,
@@ -215,6 +225,7 @@ mod tests {
             blob_store: stack.blob_store.clone(),
             metadata_store: stack.metadata_store.clone(),
             resolver: single_repo_resolver("apps", repository),
+            read_concurrency: LISTING_READ_CONCURRENCY,
             force,
         }
     }

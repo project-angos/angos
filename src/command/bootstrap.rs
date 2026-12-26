@@ -126,7 +126,7 @@ pub async fn build_context(
     })
 }
 
-/// Registry over the shared stores, with webhooks from configuration and a
+/// Registry over the shared stores, with configured webhooks, read fan-out and a
 /// caller-held job queue so no in-process drain loop is spawned.
 pub fn registry(
     config: &Configuration,
@@ -140,6 +140,7 @@ pub fn registry(
         metadata_store,
         resolver,
         RegistryConfig {
+            listing_read_concurrency: config.global.listing_read_concurrency,
             event_dispatcher: EventDispatcher::from_config(config)?,
             ..RegistryConfig::new(job_store)
         },

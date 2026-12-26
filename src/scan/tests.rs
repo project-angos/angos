@@ -16,6 +16,7 @@ use crate::jobs::Queue;
 use crate::jobs::store::{ClaimMode, JobHandler, JobStore};
 use crate::policy::{CelRule, ImagePolicy, PolicyConfig};
 use crate::registry::manifest::{DEFAULT_MAX_MANIFEST_SIZE_BYTES, read_manifest};
+use crate::registry::pagination::LISTING_READ_CONCURRENCY;
 use crate::registry::repository::Config as RepositoryConfig;
 use crate::registry::test_utils::{
     EVERY_LAYOUT, FsTestStack, angos_report, fs_test_stack, fs_test_stack_in, get_manifest,
@@ -24,8 +25,8 @@ use crate::registry::test_utils::{
 use crate::registry::{Registry, RegistryConfig, Repository};
 use crate::scan::handler::ScanJobHandler;
 use crate::scan::{
-    SARIF_MEDIA_TYPE, ScanAction, ScanConfig, ScanImagePayload, ScanSummary, build_envelope,
-    scan_reports,
+    SARIF_MEDIA_TYPE, ScanAction, ScanConfig, ScanImagePayload, ScanReport, ScanSummary,
+    build_envelope, scan_reports,
 };
 use crate::test_fixtures::client::test_client_config;
 
@@ -74,9 +75,7 @@ async fn a_scan_job_attaches_one_report_and_reruns_as_a_no_op() {
         let envelope = build_envelope(&payload(&namespace, &image)).unwrap();
         handler.execute(&envelope).await.unwrap();
 
-        let reports = scan_reports(&stack.metadata_store, &namespace, &image)
-            .await
-            .unwrap();
+        let reports = attached_reports(&stack, &namespace, &image).await;
         assert_eq!(
             reports.len(),
             1,
@@ -95,10 +94,7 @@ async fn a_scan_job_attaches_one_report_and_reruns_as_a_no_op() {
 
         handler.execute(&envelope).await.unwrap();
         assert_eq!(
-            scan_reports(&stack.metadata_store, &namespace, &image)
-                .await
-                .unwrap()
-                .len(),
+            attached_reports(&stack, &namespace, &image).await.len(),
             1,
             "a re-run must not attach a second report"
         );
@@ -143,9 +139,8 @@ async fn a_report_a_client_pushes_is_not_an_angos_report() {
         .await
         .unwrap();
     assert!(
-        scan_reports(&stack.metadata_store, &namespace, &image)
+        attached_reports(&stack, &namespace, &image)
             .await
-            .unwrap()
             .is_empty(),
         "a client's SARIF referrer must not count as a report"
     );
@@ -166,10 +161,7 @@ async fn a_report_a_client_pushes_is_not_an_angos_report() {
         .await
         .unwrap();
     assert_eq!(
-        scan_reports(&stack.metadata_store, &namespace, &image)
-            .await
-            .unwrap()
-            .len(),
+        attached_reports(&stack, &namespace, &image).await.len(),
         1,
         "only the report the job attached counts"
     );
@@ -197,9 +189,8 @@ async fn a_failing_scanner_fails_the_job() {
         .expect_err("a 502 from the scanner must fail the job");
     assert!(err.to_string().contains("grype exited with 1"), "{err}");
     assert!(
-        scan_reports(&stack.metadata_store, &namespace, &image)
+        attached_reports(&stack, &namespace, &image)
             .await
-            .unwrap()
             .is_empty()
     );
 }
@@ -394,13 +385,7 @@ async fn a_forced_scan_job_scans_a_reported_image_again() {
         .unwrap();
     // The forced report carries a later `created` annotation, so it is a
     // distinct manifest and a second referrer.
-    assert_eq!(
-        scan_reports(&stack.metadata_store, &namespace, &image)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(attached_reports(&stack, &namespace, &image).await.len(), 2);
 }
 
 /// Trivy tags each rule with its severity and states it in the message;
@@ -448,6 +433,21 @@ fn summary_reads_grype_messages_then_scores() {
 #[test]
 fn summary_of_a_non_sarif_body_is_empty() {
     assert_eq!(ScanSummary::of(b"not json"), ScanSummary::default());
+}
+
+async fn attached_reports(
+    stack: &FsTestStack,
+    namespace: &Namespace,
+    image: &Digest,
+) -> Vec<ScanReport> {
+    scan_reports(
+        &stack.metadata_store,
+        namespace,
+        image,
+        LISTING_READ_CONCURRENCY,
+    )
+    .await
+    .unwrap()
 }
 
 /// A handler over `scanner`, presenting the token `s3cret`, for the
@@ -532,13 +532,7 @@ async fn reported_before_skips_only_when_a_newer_report_exists() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        scan_reports(&stack.metadata_store, &namespace, &image)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(attached_reports(&stack, &namespace, &image).await.len(), 1);
 
     // Judged after it: the report is the stale one, so it is scanned again.
     handler
@@ -551,13 +545,7 @@ async fn reported_before_skips_only_when_a_newer_report_exists() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        scan_reports(&stack.metadata_store, &namespace, &image)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(attached_reports(&stack, &namespace, &image).await.len(), 2);
 }
 
 /// A scan policy that scans every image.
