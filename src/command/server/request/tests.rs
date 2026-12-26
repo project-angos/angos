@@ -1,13 +1,24 @@
+use std::io::ErrorKind;
+use std::time::Duration;
+
+use bytes::Bytes;
 use chrono::{TimeZone, Utc};
-use hyper::HeaderMap;
+use futures_util::{StreamExt, stream};
+use http_body_util::StreamBody;
+use hyper::body::Frame;
 use hyper::header::{HeaderName, HeaderValue};
+use hyper::{Error as HyperError, HeaderMap};
+use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
 
 use angos_oci::header::X_ANGOS_SOURCE_TIMESTAMP;
 use angos_oci::http_range::{ByteWindow, RequestRange};
 use angos_oci::{MediaRange, MediaType};
 
 use crate::command::server::error::Error;
-use crate::command::server::request::{RequestHeaders, X_ANGOS_NO_REDIRECT};
+use crate::command::server::request::{
+    RequestHeaders, X_ANGOS_NO_REDIRECT, incoming_into_async_read,
+};
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -208,4 +219,18 @@ fn accepts_gzip_honours_a_zero_quality() {
     assert!(!accepts("gzip; Q = 0"));
     assert!(!accepts("br, x-gzip2"));
     assert!(!RequestHeaders::new(&HeaderMap::new()).accepts_gzip());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_ends_when_its_client_falls_silent() {
+    let sent = Ok::<_, HyperError>(Frame::data(Bytes::from_static(b"sent")));
+    let body = StreamBody::new(stream::iter([sent]).chain(stream::pending()));
+    let mut reader = Box::pin(incoming_into_async_read(body));
+    let mut read = Vec::new();
+    let ended = timeout(Duration::from_secs(3600), reader.read_to_end(&mut read)).await;
+    let error = ended.unwrap().unwrap_err();
+    assert_eq!(
+        (&read[..], error.kind()),
+        (&b"sent"[..], ErrorKind::TimedOut)
+    );
 }

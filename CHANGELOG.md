@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** a pull-through repository indexes a layer on demand only when it has an index policy, its own or `[global.index]`, so a reader can no longer have the registry fetch and index every layer the upstream holds. Without one, the layer entries endpoint answers `404` for a layer that has no listing; `default = "skip"` restores indexing on first open.
 - A manifest's revision record also holds the manifest, so Angos answers a manifest download from the metadata store, and `enable_manifest_redirect` only redirects to manifests that an earlier version stored. `angos scrub` writes a manifest missing from the blob store back from there, instead of removing its revision and tags.
 - **Breaking:** on an S3 blob store, a `PATCH` shorter than `multipart_part_size` that follows another short one answers `400 BLOB_UPLOAD_INVALID`, so a client pushing a blob in many small chunks no longer makes Angos download and upload the staged bytes again for each one.
+- Angos ends a request whose client sends nothing for 60 seconds in the middle of its body, so an upload whose client vanished can go on elsewhere.
 
 ### Removed
 
