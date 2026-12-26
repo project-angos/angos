@@ -2,8 +2,9 @@ use uuid::Uuid;
 
 use crate::types::Error;
 
-/// A blob upload session id: a canonical hyphenated v4 UUID, which also keeps
-/// it safe as a single storage path segment.
+/// A blob upload session id: a canonical hyphenated UUID, which also keeps it
+/// safe as a single storage path segment. Its version is the registry's to
+/// choose.
 #[derive(Clone, Debug, Ord, Eq, Hash, PartialEq, PartialOrd)]
 pub struct UploadSessionId(String);
 
@@ -22,6 +23,12 @@ impl UploadSessionId {
             Ok(uuid) if uuid.as_hyphenated().to_string() == s => Ok(Self(s.to_owned())),
             _ => Err(Error::UploadSessionId(s.to_string())),
         }
+    }
+}
+
+impl From<Uuid> for UploadSessionId {
+    fn from(uuid: Uuid) -> Self {
+        Self(uuid.to_string())
     }
 }
 
