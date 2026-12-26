@@ -9,8 +9,9 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::spawn;
 use tokio::time::{sleep, timeout};
-use tracing::Level;
 use tracing::subscriber::set_default;
+use tracing::{Dispatch, Level};
+use tracing_subscriber::Registry;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
 use wiremock::matchers::{body_bytes, header, method, path, query_param, query_param_is_missing};
@@ -1063,6 +1064,9 @@ async fn upload_spans_record_no_credential_or_signed_state() {
         .with_ansi(false)
         .finish();
     let guard = set_default(subscriber);
+    // While one dispatcher is all there is, a span first used by a test on
+    // another thread, which has none, stays off for good.
+    let _second = Dispatch::new(Registry::default());
 
     client
         .put_upload(
