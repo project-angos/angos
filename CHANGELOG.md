@@ -110,6 +110,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - On shutdown the server stops claiming background jobs at once, so its connections and its jobs share one `shutdown_drain_secs` instead of taking two in a row.
 - The server refuses at startup a scanner `url` that is not HTTP or HTTPS, and a scanner `timeout_secs` or event webhook `timeout_ms` of 0.
 - A client can send an upload chunk again after it failed part-way, where the registry used to answer `DIGEST_INVALID` and drop the upload.
+- Angos logs a warning at startup when the metadata filesystem ignores case, as macOS and Windows volumes do by default, because tags that differ only in case become one tag there.
 
 ### Security
 

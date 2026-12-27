@@ -110,6 +110,7 @@ root_dir = "/var/registry/data"  # Can be same as blob store
 - No built-in redundancy or high availability
 - Shared filesystem (NFS, EFS) not recommended for production (see below)
 - Completing a blob upload copies its bytes into place, a reflink on XFS or btrfs but a full second write on ext4
+- On a filesystem that ignores case, the default on macOS and Windows, tags that differ only in case become one tag; Angos logs a warning at startup when it finds one
 
 ### Durability Options
 

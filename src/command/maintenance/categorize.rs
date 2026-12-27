@@ -106,8 +106,8 @@ pub enum UploadArtifact {
     ChunkClaim,
 }
 
-/// Prefix of the startup CAS-probe objects at the store root.
-const PROBE_KEY_PREFIX: &str = "_angos_probe_";
+/// Prefix of the startup probe objects at the store root.
+pub const PROBE_KEY_PREFIX: &str = "_angos_probe_";
 
 /// The only reserved segment left after the namespace in a repository key.
 /// Valid namespace components never start with `_`, so it unambiguously ends
