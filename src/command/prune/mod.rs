@@ -100,6 +100,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         metadata_store.clone(),
         repositories.clone(),
         global_retention_policy(&config.global.retention_policy),
+        config.global.listing_read_concurrency,
     );
     let mut registry = None;
     let sink = run_sink(options.dry_run, || {

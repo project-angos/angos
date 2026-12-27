@@ -85,7 +85,8 @@ pub struct GlobalConfig {
     #[serde(default = "default_namespace_walk_concurrency")]
     pub namespace_walk_concurrency: NonZeroUsize,
     /// Concurrent reads an admin listing behind the web UI keeps in flight
-    /// per request: revision records, referrer descriptors, job records.
+    /// per request: revision records, referrer descriptors, job records. Also
+    /// bounds the referrer reads finding an image's scan reports.
     #[serde(default = "default_listing_read_concurrency")]
     pub listing_read_concurrency: NonZeroUsize,
     /// Reference keys a manifest push or pull-through fill writes at once.

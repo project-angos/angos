@@ -62,7 +62,8 @@ pub struct RegistryConfig {
     /// push. `subject` references and pull-through cache-fill writes are exempt
     /// either way.
     pub validate_manifest_references: bool,
-    /// Concurrent reads an admin listing keeps in flight per request.
+    /// Concurrent reads an admin listing, or a scan job finding an image's
+    /// reports, keeps in flight.
     pub listing_read_concurrency: NonZeroUsize,
     /// Manifests whose analysis the revision listing keeps in memory.
     pub revision_cache_entries: NonZeroUsize,
@@ -173,6 +174,11 @@ impl Registry {
     #[must_use]
     pub fn blob_stream_frame_size(&self) -> usize {
         self.config.blob_stream_frame_size
+    }
+
+    #[must_use]
+    pub fn listing_read_concurrency(&self) -> NonZeroUsize {
+        self.config.listing_read_concurrency
     }
 
     #[instrument(skip(blob_store, metadata_store, resolver, config))]

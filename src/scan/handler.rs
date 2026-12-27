@@ -75,7 +75,13 @@ impl ScanJobHandler {
         if !manifest.is_plain_image() {
             return Ok(());
         }
-        let reports = scan_reports(&self.metadata_store, namespace, digest).await?;
+        let reports = scan_reports(
+            &self.metadata_store,
+            namespace,
+            digest,
+            self.registry.listing_read_concurrency(),
+        )
+        .await?;
         if !force && reported_since(&reports, *reported_before) {
             debug!("Scan of {namespace}@{digest} skipped: already reported");
             return Ok(());
