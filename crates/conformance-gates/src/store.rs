@@ -33,21 +33,27 @@ pub struct GateStore {
 }
 
 impl GateStore {
+    /// S3 credentials default to the CI rustfs ones.
     pub fn from_env() -> GateResult<Self> {
-        Self::below("")
-    }
-
-    /// The part of the store under `prefix`, as if there were nothing else.
-    pub fn below(prefix: &str) -> GateResult<Self> {
         let mode = require_env("GATE_MODE")?;
         let objects: Arc<dyn ObjectStore> = match mode.as_str() {
             "fs" => {
                 let root = require_env("GATE_DATA_ROOT")?;
-                let root = Path::new(&root).join(prefix);
-                Arc::new(FsBackend::new(&root, Durability::Buffered))
+                Arc::new(FsBackend::new(Path::new(&root), Durability::Buffered))
             }
             "s3" => {
-                let client = S3Client::try_new(&s3_config(prefix)?)?;
+                let config = BackendConfig {
+                    endpoint: require_env("GATE_ENDPOINT")?,
+                    bucket: require_env("GATE_BUCKET")?,
+                    access_key_id: env::var("AWS_ACCESS_KEY_ID")
+                        .unwrap_or_else(|_| "root".to_string()),
+                    secret_key: env::var("AWS_SECRET_ACCESS_KEY")
+                        .unwrap_or_else(|_| "roottoor".to_string()),
+                    region: env::var("AWS_DEFAULT_REGION")
+                        .unwrap_or_else(|_| "us-east-1".to_string()),
+                    ..BackendConfig::default()
+                };
+                let client = S3Client::try_new(&config)?;
                 Arc::new(S3Store::builder(Arc::new(client)).build())
             }
             other => {
@@ -168,20 +174,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-/// How to reach what the bucket under test has below `key_prefix`. The
-/// credentials default to the CI rustfs ones.
-pub fn s3_config(key_prefix: &str) -> GateResult<BackendConfig> {
-    Ok(BackendConfig {
-        endpoint: require_env("GATE_ENDPOINT")?,
-        bucket: require_env("GATE_BUCKET")?,
-        access_key_id: env::var("AWS_ACCESS_KEY_ID").unwrap_or_else(|_| "root".to_string()),
-        secret_key: env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_else(|_| "roottoor".to_string()),
-        region: env::var("AWS_DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
-        key_prefix: key_prefix.to_string(),
-        ..BackendConfig::default()
-    })
-}
-
-pub fn require_env(name: &str) -> GateResult<String> {
+fn require_env(name: &str) -> GateResult<String> {
     env::var(name).map_err(|_| GateError::Environment(format!("{name} must be set")))
 }
