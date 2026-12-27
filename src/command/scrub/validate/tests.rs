@@ -9,6 +9,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use tokio::time::sleep;
+use tracing::subscriber::set_default;
 use uuid::Uuid;
 
 use angos_oci::request::{DeleteBlobRequest, PutManifestRequest};
@@ -35,6 +36,7 @@ use crate::registry::test_utils::{
     RegistryTestCase, create_test_registry_with, for_each_backend, fs_test_stack, media_type,
     put_blob_direct, put_manifest_direct, upload_blob,
 };
+use crate::test_fixtures::logging::LogCapture;
 
 /// Run the three walk passes over the test case's stores with `sink`,
 /// mirroring `Command::run`.
@@ -889,6 +891,37 @@ async fn delete_unknown_removes_aliens_without_quarantining() {
             2,
             "deleted unknowns still count in the unknown-key tally"
         );
+    })
+    .await;
+}
+
+/// Its image may still be repaired, so an operator must hear of it.
+#[tokio::test]
+async fn an_unreadable_manifest_is_reported_as_corrupt_and_kept() {
+    for_each_backend(async |test_case| {
+        let namespace = Namespace::try_new("test-repo/unreadable").unwrap();
+        let (manifest, _, _) = push_healthy_image(test_case, &namespace).await;
+        let blob_store = test_case.blob_store();
+        let (store, key) = (blob_store.object_store(), manifest.blob_path());
+        store.put(&key, Bytes::from_static(b"{")).await.unwrap();
+
+        let logs = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        let guard = set_default(subscriber);
+        scrub_apply(test_case).await;
+        drop(guard);
+
+        let logs = logs.contents();
+        let record = namespace.revision_record_path(&manifest);
+        let mut reports = logs.lines().filter(|line| line.contains(&record));
+        assert!(
+            reports.any(|line| line.contains("corrupt stored data")),
+            "{logs}"
+        );
+        assert_eq!(store.get(&key).await.unwrap(), b"{");
     })
     .await;
 }
