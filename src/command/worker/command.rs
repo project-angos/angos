@@ -280,7 +280,7 @@ impl WorkerContext {
             blob_store.clone(),
             metadata_store.clone(),
             repositories.clone(),
-            Arc::new(JobStore::with_retry_policy(
+            Arc::new(JobStore::new_with_config(
                 &metadata_store,
                 "worker",
                 claim_mode,
@@ -305,7 +305,7 @@ impl WorkerContext {
     /// A fresh `JobStore` consumer over the shared storage, plus the handler
     /// bound to `queue`.
     fn components_for(&self, queue: Queue) -> Result<Components, Error> {
-        let consumer = Arc::new(JobStore::with_retry_policy(
+        let consumer = Arc::new(JobStore::new_with_config(
             &self.metadata_store,
             &Uuid::new_v4().to_string(),
             self.claim_mode,
