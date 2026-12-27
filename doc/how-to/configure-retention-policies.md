@@ -220,7 +220,7 @@ Result: Production images kept for 365 days, others for 7 days.
 Retention policies are enforced by the `prune` command, which also reclaims aged upload-lifecycle leftovers within its `-u` window (default `1h`; see [Storage Maintenance](run-storage-maintenance.md#what-prune-does)). Retention deletions take the registry's standard delete path:
 
 - They emit `manifest.delete` / `tag.delete` webhook events whose actor carries `internal = "prune"`, so subscribers can tell retention apart from client deletes.
-- The manifest's blob bytes are reclaimed immediately once unreferenced (no separate scrub pass needed for pruned content).
+- The next `angos scrub` reclaims the blob bytes nothing references any more.
 - On repositories with replication, the deletion is mirrored **only to downstreams marked `prune = true`** (authoritative one-way mirrors); additive downstreams keep their copies. Mirror deletions are enqueued on the durable job queue and drained by the running server or `angos worker`, so they complete asynchronously after the prune run exits.
 
 ```bash
