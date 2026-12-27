@@ -307,6 +307,40 @@ async fn future_storage_key_yields_next_ready_without_claiming() {
     );
 }
 
+/// With no backoff a retry can fall in the millisecond the job was scheduled
+/// for, so its new pending file is the one it was claimed from.
+#[tokio::test]
+async fn a_retry_landing_on_its_own_storage_key_survives() {
+    let h = harness();
+    h.store
+        .enqueue(dummy_envelope("cache.ns:sha256:same-key"))
+        .await
+        .expect("enqueue");
+    let claimed = h
+        .store
+        .claim_one(Queue::Cache)
+        .await
+        .expect("claim")
+        .claimed
+        .expect("Some");
+    let scheduled = parse_not_before(&claimed.storage_key).expect("not_before");
+
+    h.store
+        .reschedule(claimed, 1, scheduled)
+        .await
+        .expect("reschedule");
+
+    let retried = h.store.claim_one(Queue::Cache).await.expect("claim");
+    assert_eq!(
+        retried
+            .claimed
+            .expect("the job must survive")
+            .envelope
+            .attempts,
+        1
+    );
+}
+
 #[tokio::test]
 async fn orphan_index_is_self_healed_on_next_lookup() {
     let h = harness();

@@ -453,7 +453,7 @@ const ADVISORY_SETTLE_JITTER_MS: u64 = 200;
 
 /// Wait before a deferred job is claimable again, so a job that cannot start
 /// yet is not reclaimed in a hot loop.
-const DEFER_DELAY: Duration = Duration::from_secs(1);
+const DEFER_DELAY: ChronoDuration = ChronoDuration::seconds(1);
 
 /// Wait after consecutive failed claims. It stays apart from the retry
 /// backoff, whose ceiling of minutes would idle the loops long after a brief
@@ -1221,8 +1221,9 @@ impl JobStore {
             return self.fail_terminal(claimed, err).await;
         }
 
-        let delay = self.retry_backoff.delay(new_attempts);
-        let next_at = self.reschedule(claimed, new_attempts, delay).await?;
+        let delay = ChronoDuration::from_std(self.retry_backoff.delay(new_attempts));
+        let next_at = Utc::now() + delay.unwrap_or_default();
+        let next_at = self.reschedule(claimed, new_attempts, next_at).await?;
         Ok(FailOutcome::Retried { next_at })
     }
 
@@ -1230,7 +1231,8 @@ impl JobStore {
     /// an attempt. Returns when it is claimable again.
     pub async fn defer(&self, claimed: ClaimedJob) -> Result<DateTime<Utc>, Error> {
         let attempts = claimed.envelope.attempts;
-        self.reschedule(claimed, attempts, DEFER_DELAY).await
+        self.reschedule(claimed, attempts, Utc::now() + DEFER_DELAY)
+            .await
     }
 
     /// Rewrite the pending file under a new storage key encoding the later
@@ -1240,14 +1242,13 @@ impl JobStore {
         &self,
         claimed: ClaimedJob,
         attempts: u32,
-        delay: Duration,
+        next_at: DateTime<Utc>,
     ) -> Result<DateTime<Utc>, Error> {
         let ClaimedJob {
             envelope,
             storage_key: old_storage_key,
             claim,
         } = claimed;
-        let next_at = Utc::now() + ChronoDuration::from_std(delay).unwrap_or_default();
         let updated = JobEnvelope {
             attempts,
             ..envelope
@@ -1270,7 +1271,10 @@ impl JobStore {
 
         let rewrite = async {
             self.store.put(&new_pending_path, pending_body).await?;
-            self.store.delete(&old_pending_path).await?;
+            // A retry without backoff can land on the key it is leaving.
+            if old_pending_path != new_pending_path {
+                self.store.delete(&old_pending_path).await?;
+            }
             // Index the rescheduled job only while the entry is absent: a
             // producer that indexed a fresh job meanwhile keeps its entry, since
             // a missed dedup costs a duplicate job while clobbering the entry
