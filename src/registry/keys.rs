@@ -342,9 +342,10 @@ pub fn parse_referrer_record(key: &str) -> Option<(Digest, Digest)> {
     Some((parse_revision_record(subject)?, parse_ref_digest(referrer)?))
 }
 
-/// The layer a listing key names, `v2/layers/<algorithm>/<prefix>/<hash>/...`.
+/// The layer a listing key below [`LAYERS_ROOT`] names,
+/// `<algorithm>/<prefix>/<hash>/...`.
 pub fn parse_layer_key(key: &str) -> Option<Digest> {
-    let mut parts = key.strip_prefix(LAYERS_ROOT)?.strip_prefix('/')?.split('/');
+    let mut parts = key.split('/');
     parse_sharded(parts.next()?, parts.next()?, parts.next()?)
 }
 

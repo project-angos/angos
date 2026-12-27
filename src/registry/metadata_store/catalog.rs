@@ -10,7 +10,7 @@ use futures_util::stream::{self, Stream, StreamExt, TryStreamExt};
 use tracing::{instrument, warn};
 
 use angos_oci::{Digest, Namespace, Tag, namespace_belongs_to};
-use angos_storage::{Page, paginated};
+use angos_storage::{Error as StorageError, Page, paginated};
 
 use crate::registry::keys::{
     CAT_ROOT, DigestExt, NamespaceExt, TagEntry, parse_ref_digest, parse_referrer_record,
@@ -108,6 +108,19 @@ impl MetadataStore {
             .await
         {
             warn!("failed to write catalog index for '{namespace}': {error}");
+        }
+    }
+
+    /// Drop the namespace from the `v2/cat` index; one already gone is not a
+    /// failure.
+    pub async fn unindex_namespace(&self, namespace: &Namespace) -> Result<(), Error> {
+        match self
+            .object_store()
+            .delete(&namespace.catalog_index_path())
+            .await
+        {
+            Ok(()) | Err(StorageError::NotFound) => Ok(()),
+            Err(e) => Err(e.into()),
         }
     }
 

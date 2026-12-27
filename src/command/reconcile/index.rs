@@ -12,11 +12,12 @@ use std::sync::Arc;
 
 use argh::FromArgs;
 use async_trait::async_trait;
+use futures_util::future::ready;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::sync::Mutex;
 use tracing::info;
 
-use angos_oci::Namespace;
+use angos_oci::{Digest, Namespace};
 
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::maintenance::Error;
@@ -24,12 +25,10 @@ use crate::command::maintenance::action::{Action, JobAction};
 use crate::command::maintenance::check::{self, NamespaceChecker};
 use crate::command::maintenance::executor::{ActionSink, Executor, run_job_store, run_sink};
 use crate::command::maintenance::tags::Rankings;
-use crate::command::maintenance::walk::for_each_key;
 use crate::command::scrub::default_concurrency;
 use crate::configuration::Configuration;
 use crate::layer::{IndexLayerPayload, filesystem_layers};
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::{LAYERS_ROOT, parse_layer_key};
 use crate::registry::manifest::read_manifest;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
@@ -128,22 +127,12 @@ async fn reclaim_listings(
     sink: &dyn ActionSink,
     concurrency: usize,
 ) -> Result<(), Error> {
-    let unwanted = Mutex::new(HashSet::new());
-    let found = &unwanted;
-    for_each_key(
-        metadata_store.object_store(),
-        LAYERS_ROOT,
-        1,
-        |key| async move {
-            if let Some(digest) =
-                parse_layer_key(&key).filter(|digest| !kept.contains(&hasher.hash_one(digest)))
-            {
-                found.lock().await.insert(digest);
-            }
-        },
-    )
-    .await?;
-    stream::iter(unwanted.into_inner().into_iter().map(Ok))
+    let unwanted: HashSet<Digest> = metadata_store
+        .stream_listed_layers()
+        .try_filter(|digest| ready(!kept.contains(&hasher.hash_one(digest))))
+        .try_collect()
+        .await?;
+    stream::iter(unwanted.into_iter().map(Ok))
         .try_for_each_concurrent(concurrency, |digest| {
             sink.apply(Action::ReclaimListing(digest))
         })

@@ -558,19 +558,6 @@ impl Executor {
         }
     }
 
-    /// A key already gone is the outcome wanted, not a failure.
-    async fn reap_catalog_index(&self, namespace: Namespace) -> Result<(), Error> {
-        match self
-            .metadata_store
-            .object_store()
-            .delete(&namespace.catalog_index_path())
-            .await
-        {
-            Ok(()) | Err(StorageError::NotFound) => Ok(()),
-            Err(e) => Err(Error::from(RegistryError::from(e))),
-        }
-    }
-
     /// Delete a dedup index whose pending job never landed, re-checking both
     /// the absence and the index's age so a concurrent enqueue between the
     /// walk and here is never dropped.
@@ -663,7 +650,9 @@ impl ActionSink for Executor {
                 self.metadata_store.index_namespace(&namespace).await;
                 Ok(())
             }
-            Action::ReapCatalogIndex { namespace } => self.reap_catalog_index(namespace).await,
+            Action::ReapCatalogIndex { namespace } => {
+                Ok(self.metadata_store.unindex_namespace(&namespace).await?)
+            }
             Action::RemoveOrphanBlobGrant { namespace, blob } => {
                 self.remove_orphan_blob_grant(namespace, blob).await
             }
