@@ -457,7 +457,10 @@ mod tests {
     impl Calls {
         /// Wait for the call to hold back.
         async fn holding(&self) {
+            let begin = Instant::now();
             while self.count.load(Ordering::SeqCst) < self.held {
+                let waited = begin.elapsed();
+                assert!(waited < Duration::from_mins(1), "the store was not asked");
                 yield_now().await;
             }
         }
