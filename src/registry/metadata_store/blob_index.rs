@@ -10,13 +10,14 @@
 //! "nothing references it".
 
 use std::collections::{HashMap, HashSet};
+use std::future::ready;
 use std::ops::ControlFlow;
 use std::time::Instant;
 
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::future::try_join;
-use futures_util::stream::{self, TryStreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tracing::instrument;
 
 use angos_oci::{Digest, Namespace, namespace_belongs_to};
@@ -40,8 +41,8 @@ impl MetadataStore {
         &self,
         namespace: &Namespace,
         digest: &Digest,
-    ) -> Result<HashSet<LinkKind>, Error> {
-        let mut links = HashSet::new();
+    ) -> Result<Vec<LinkKind>, Error> {
+        let mut links = Vec::new();
         let dir = digest.blob_ref_namespace_dir(namespace);
         let mut entries = self.object_store().list_all(&dir);
         while let Some(entry) = entries.try_next().await? {
@@ -175,12 +176,15 @@ impl MetadataStore {
         if self.owns(namespace, digest).await? {
             return Ok(true);
         }
-        for entry in &self.listed_ref_entries(namespace, digest).await? {
-            if self.reference_backed(namespace, entry, digest).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let entries = self.listed_ref_entries(namespace, digest).await?;
+        let looks: Vec<_> = entries
+            .iter()
+            .map(|entry| self.reference_backed(namespace, entry, digest))
+            .collect();
+        stream::iter(looks)
+            .buffer_unordered(self.settings.reference_write_concurrency.get())
+            .try_any(ready)
+            .await
     }
 
     /// The first `limit` local namespaces referencing `digest`, in name order;
@@ -310,7 +314,8 @@ impl MetadataStore {
                     .await?,
             )
         };
-        let (owned, mut links) = try_join(own, self.listed_ref_entries(namespace, digest)).await?;
+        let (owned, links) = try_join(own, self.listed_ref_entries(namespace, digest)).await?;
+        let mut links = HashSet::from_iter(links);
         if owned {
             links.insert(LinkKind::Blob(digest.clone()));
         }
