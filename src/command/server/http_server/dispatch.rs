@@ -451,6 +451,7 @@ pub fn handle_unknown_route(parts: &Parts) -> Result<Response<ResponseBody>, Err
                 "the token endpoint serves GET, not {}",
                 parts.method
             )),
+            retry_after: None,
         });
     }
 

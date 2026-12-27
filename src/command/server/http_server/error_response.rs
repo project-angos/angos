@@ -3,7 +3,7 @@ use hyper::body::Bytes;
 use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
 use hyper::{Response, StatusCode};
 
-use angos_oci::response::{ErrorCode, RECLAMATION_IN_PROGRESS_CODE};
+use angos_oci::response::ErrorCode;
 use angos_transport::{ResponseBody, json_response};
 
 use crate::command::server::error::Error;
@@ -23,12 +23,14 @@ pub fn error_to_response(
             .unwrap_or_else(|_| fallback_500());
     response.extensions_mut().insert(error.to_string());
 
-    if matches!(error, Error::Custom { code, .. } if code == RECLAMATION_IN_PROGRESS_CODE) {
-        // The collector's writer backoff clears in about a second, so say when
-        // to come back rather than leaving the client to guess.
+    if let Error::Custom {
+        retry_after: Some(seconds),
+        ..
+    } = error
+    {
         response
             .headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+            .insert(RETRY_AFTER, HeaderValue::from(*seconds));
     }
 
     // A 405 must name what the path does accept, and the only one angos answers

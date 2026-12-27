@@ -121,6 +121,7 @@ fn server_answers() -> Vec<Answer> {
                 status_code: StatusCode::TOO_MANY_REQUESTS,
                 code: "TOOMANYREQUESTS".to_string(),
                 msg: Some("slow down".to_string()),
+                retry_after: None,
             },
             429,
             "TOOMANYREQUESTS",
@@ -355,6 +356,7 @@ fn a_5xx_body_omits_the_internal_error_string() {
             status_code: StatusCode::BAD_GATEWAY,
             code: "UPSTREAM".to_string(),
             msg: Some(secret.to_string()),
+            retry_after: None,
         },
     ];
     for error in errors {

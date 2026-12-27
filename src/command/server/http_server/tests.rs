@@ -55,6 +55,7 @@ fn only_our_own_denial_carries_the_bearer_challenge() {
         status_code: StatusCode::UNAUTHORIZED,
         code: "UNAUTHORIZED".to_string(),
         msg: Some("upstream refused".to_string()),
+        retry_after: None,
     };
 
     let relayed = error_to_response(&upstream, None, Some(challenge.clone()));
