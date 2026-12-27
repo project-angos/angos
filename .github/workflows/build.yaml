@@ -305,12 +305,14 @@ jobs:
       - name: Shorten the requests of the gated server
         if: matrix.part == 'gates' && matrix.layout == 'in-place'
         run: |
-          # The collector acts on nothing younger than two of the longest
-          # requests, which are an hour each by default, and the gates wait for
-          # it. The e2e configs above keep the defaults.
-          sed -i -e '/^\[server\]$/a query_timeout = 20\nquery_timeout_grace_period = 5' \
-              -e '/^\[\(blob\|metadata\)_store\.s3\]$/a operation_timeout_secs = 25' \
-              -e '/^\[blob_store\.s3\]$/a presign_ttl_secs = 25' \
+          # The collector comes to rest five to six times the longest request
+          # after the last upload, which is an hour by default, and the gates
+          # wait for it. A request that takes longer than this fails a gate:
+          # they take milliseconds, and took two seconds on a machine with ten
+          # times the work it can do. The e2e configs above keep the defaults.
+          sed -i -e '/^\[server\]$/a query_timeout = 8\nquery_timeout_grace_period = 2' \
+              -e '/^\[\(blob\|metadata\)_store\.s3\]$/a operation_timeout_secs = 10' \
+              -e '/^\[blob_store\.s3\]$/a presign_ttl_secs = 10' \
               "conformance/${{ matrix.config }}"
           cat "conformance/${{ matrix.config }}"
 

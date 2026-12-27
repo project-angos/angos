@@ -4,12 +4,13 @@
 //! still read, so the gate waits for both.
 
 use std::collections::BTreeSet;
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use reqwest::StatusCode;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use crate::error::{GateError, GateResult, ensure};
 use crate::gates::{
@@ -28,6 +29,8 @@ const EXPECTED_CORRUPT_SESSIONS: u64 = 1;
 /// short requests the gate configuration allows.
 const HEAL_DEADLINE: Duration = Duration::from_mins(5);
 const HEAL_PAUSE: Duration = Duration::from_secs(5);
+/// Well below how long an upload may be idle with those requests.
+const DECOY_LIFETIME: Duration = Duration::from_secs(4);
 
 /// A key name nobody else takes: a `UUIDv7` made three days ago, long after
 /// which no request can be behind it.
@@ -150,14 +153,8 @@ pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
     let raw = seed_raw_states(ctx, &probes).await?;
 
     pin_dry_run(ctx, &raw).await?;
-    // Uploads idle for as long as a request may last end, so this one starts
-    // right before the run that has to leave it alone.
-    let decoy = ctx.registry.start_upload(GATE_NS).await?;
-    pin_first_run(ctx, EXPECTED_CORRUPT + EXPECTED_CORRUPT_SESSIONS).await?;
-    let decoy = ctx.registry.upload_status(&decoy).await?;
-    ensure(decoy == StatusCode::NO_CONTENT, || {
-        format!("decoy in-flight upload was damaged (status {decoy})")
-    })?;
+    let corrupt = EXPECTED_CORRUPT + EXPECTED_CORRUPT_SESSIONS;
+    leaves_uploads_alone(ctx, pin_first_run(ctx, corrupt)).await?;
 
     heal(ctx, &probes, &raw).await?;
     pin_end_states(ctx, &probes, &raw).await?;
@@ -219,6 +216,27 @@ pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
         raw.gone.len()
     );
     Ok(())
+}
+
+/// Requires that `run` leaves the uploads alone that clients open while it lasts.
+/// One idle for as long as a request may last is refused, so on a slow machine
+/// another takes its place in time.
+async fn leaves_uploads_alone(
+    ctx: &GateContext,
+    run: impl Future<Output = GateResult<()>>,
+) -> GateResult<()> {
+    let mut run = pin!(run);
+    loop {
+        let decoy = ctx.registry.start_upload(GATE_NS).await?;
+        let ended = timeout(DECOY_LIFETIME, run.as_mut()).await;
+        let decoy = ctx.registry.upload_status(&decoy).await?;
+        ensure(decoy == StatusCode::NO_CONTENT, || {
+            format!("decoy in-flight upload was damaged (status {decoy})")
+        })?;
+        if let Ok(result) = ended {
+            return result;
+        }
+    }
 }
 
 /// An operator sees what a run would free before it does.
