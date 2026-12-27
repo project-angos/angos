@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -71,7 +72,7 @@ async fn cache_fill_emits_blob_push_with_internal_actor() {
         policy: DeliveryPolicy::Required,
         token: None,
         signing_secret: None,
-        timeout_ms: 5_000,
+        timeout_ms: NonZeroU64::new(5_000).unwrap(),
         max_retries: Some(0),
         events: vec![EventKind::BlobPush],
         repository_filter: None,

@@ -1,7 +1,9 @@
 use std::io::Cursor;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use chrono::{TimeDelta, Utc};
+use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -24,8 +26,8 @@ use crate::registry::test_utils::{
 use crate::registry::{Registry, RegistryConfig, Repository};
 use crate::scan::handler::ScanJobHandler;
 use crate::scan::{
-    SARIF_MEDIA_TYPE, ScanAction, ScanConfig, ScanImagePayload, ScanSummary, build_envelope,
-    scan_reports,
+    SARIF_MEDIA_TYPE, ScanAction, ScanConfig, ScanImagePayload, ScanSummary, ScannerUrl,
+    build_envelope, scan_reports,
 };
 use crate::test_fixtures::client::test_client_config;
 
@@ -479,9 +481,9 @@ fn handler_for(
         stack.blob_store.clone(),
         stack.metadata_store.clone(),
         &ScanConfig {
-            url: scanner.uri(),
+            url: ScannerUrl::try_from(Url::parse(&scanner.uri()).unwrap()).unwrap(),
             token: Secret::new("s3cret".to_string()),
-            timeout_secs: 5,
+            timeout_secs: NonZeroU64::new(5).unwrap(),
             tls: ClientTls::default(),
             policy: PolicyConfig {
                 default: None,

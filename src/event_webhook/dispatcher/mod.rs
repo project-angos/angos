@@ -186,7 +186,7 @@ impl EventDispatcher {
 
         for (name, config) in webhooks {
             let client = build_client(
-                Client::builder().timeout(Duration::from_millis(config.timeout_ms)),
+                Client::builder().timeout(Duration::from_millis(config.timeout_ms.get())),
                 &config.tls,
             )
             .map_err(|e| {

@@ -229,6 +229,30 @@ fn scan_error(extra: &str) -> String {
     }
 }
 
+/// Each of these used to load and then fail every request it was used for.
+#[test]
+fn unusable_scanner_and_webhook_settings_fail_load() {
+    let scanner = |url: &str, timeout: u32| {
+        format!("[global.scan]\nurl = \"{url}\"\ntoken = \"t\"\ntimeout_secs = {timeout}\n")
+    };
+    let webhook = |timeout: u32| {
+        format!(
+            "[event_webhook.hook]\nurl = \"http://hook\"\npolicy = \"required\"\n\
+             events = [\"manifest.push\"]\ntimeout_ms = {timeout}\n"
+        )
+    };
+
+    parse_config(&config_toml(&scanner("http://scanner:8080", 1))).unwrap();
+    parse_config(&config_toml(&webhook(1))).unwrap();
+    for extra in [
+        scanner("scanner:8080", 1),
+        scanner("http://scanner:8080", 0),
+        webhook(0),
+    ] {
+        assert!(parse_config(&config_toml(&extra)).is_err(), "{extra}");
+    }
+}
+
 #[test]
 fn scan_and_index_policies_parse_at_both_levels() {
     let config = load_config(

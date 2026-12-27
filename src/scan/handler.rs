@@ -45,7 +45,7 @@ impl ScanJobHandler {
         config: &ScanConfig,
     ) -> Result<Self, Error> {
         let client = build_client(
-            Client::builder().timeout(Duration::from_secs(config.timeout_secs)),
+            Client::builder().timeout(Duration::from_secs(config.timeout_secs.get())),
             &config.tls,
         )
         .map_err(|e| Error::Initialization(format!("scanner client: {e}")))?;
@@ -54,7 +54,7 @@ impl ScanJobHandler {
             blob_store,
             metadata_store,
             client,
-            url: config.url.trim_end_matches('/').to_string(),
+            url: config.url.as_str().trim_end_matches('/').to_string(),
             token: config.token.clone(),
         })
     }

@@ -675,7 +675,7 @@ HTTP POST notifications for registry operations. See [Event Webhooks Reference](
 | `events`            | [string] | required | Event types to deliver (at least one)            |
 | `token`             | string   | -        | Bearer token sent with each delivery             |
 | `signing_secret`    | string   | -        | HMAC key signing each delivery, never sent       |
-| `timeout_ms`        | u64      | `5000`   | HTTP request timeout in milliseconds             |
+| `timeout_ms`        | non-zero u64 | `5000` | HTTP request timeout in milliseconds           |
 | `max_retries`       | u32      | policy   | Maximum retry attempts after initial failure (max 16); defaults to `3` for `required`, `0` otherwise |
 | `repository_filter` | [string] | -        | Regex patterns to match repository names         |
 | `server_ca_bundle`  | string   | -        | CA bundle trusted for the endpoint, beside the system roots |
@@ -701,9 +701,9 @@ The scanner service scanning repositories send their image pushes to, and the sc
 
 | Option         | Type     | Default  | Description                                                  |
 |----------------|----------|----------|--------------------------------------------------------------|
-| `url`          | string   | required | Base URL of the scanner service; the job posts to its `/scan` |
+| `url`          | string   | required | `http` or `https` base URL of the scanner service; the job posts to its `/scan` |
 | `token`        | string   | required | Bearer token the service expects, its `[scanner]` `token`    |
-| `timeout_secs` | u64      | `600`    | Bound on one scan request, pull and analysis included        |
+| `timeout_secs` | non-zero u64 | `600` | Bound on one scan request, pull and analysis included       |
 | `server_ca_bundle` | string | -      | CA bundle trusted for the scanner service, beside the system roots |
 | `client_certificate_bundle` | string | - | Client certificate for mTLS                             |
 | `client_private_key` | string | -    | Client key for mTLS                                          |

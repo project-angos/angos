@@ -541,6 +541,7 @@ impl RetentionChecker {
 mod tests {
     use std::collections::HashMap;
     use std::fs::{File, FileTimes};
+    use std::num::NonZeroU64;
     use std::str::FromStr;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1173,7 +1174,7 @@ mod tests {
             policy: DeliveryPolicy::Required,
             token: None,
             signing_secret: None,
-            timeout_ms: 5_000,
+            timeout_ms: NonZeroU64::new(5_000).unwrap(),
             max_retries: Some(0),
             events: vec![EventKind::ManifestDelete, EventKind::TagDelete],
             repository_filter: None,
