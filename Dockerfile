@@ -27,7 +27,7 @@ COPY crates ./crates
 COPY src ./src
 COPY ui ./ui
 
-# ring requires those variables for cross-compilation
+# The host's cc cannot cross-link: use rust-lld and the musl shipped with Rust
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Clink-self-contained=yes -Clinker=rust-lld"
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Clink-self-contained=yes -Clinker=rust-lld"
 
