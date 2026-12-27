@@ -31,7 +31,6 @@ use angos_storage::Page;
 use crate::configuration::RegexPattern;
 use crate::configuration::global::NamespaceCounts;
 use crate::jobs::store::{Error as JobStoreError, parse_not_before};
-use crate::jobs::{JobState, Queue};
 use crate::registry::content_discovery::DEFAULT_PAGE_SIZE;
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::{Error, Registry};
@@ -647,7 +646,6 @@ impl Registry {
     #[instrument(skip(self))]
     pub async fn handle_list_jobs(&self, request: ListJobsRequest) -> Result<JobsBody, Error> {
         let ListJobsRequest { queue, n, after } = request;
-        let queue = Queue::from(queue);
         let n = n.map_or(DEFAULT_PAGE_SIZE, NonZeroU16::get);
         let page = self
             .config
@@ -693,7 +691,6 @@ impl Registry {
         request: ListJobsRequest,
     ) -> Result<FailedJobsBody, Error> {
         let ListJobsRequest { queue, n, after } = request;
-        let queue = Queue::from(queue);
         let n = n.map_or(DEFAULT_PAGE_SIZE, NonZeroU16::get);
         let page = self
             .config
@@ -737,7 +734,7 @@ impl Registry {
     pub async fn handle_retry_job(&self, request: RetryJobRequest) -> Result<NoContent, Error> {
         self.config
             .job_queue
-            .retry_failed(Queue::from(request.queue), request.storage_key.as_str())
+            .retry_failed(request.queue, request.storage_key.as_str())
             .await?;
 
         Ok(NoContent)
@@ -749,11 +746,7 @@ impl Registry {
     pub async fn handle_delete_job(&self, request: DeleteJobRequest) -> Result<NoContent, Error> {
         self.config
             .job_queue
-            .delete_job(
-                Queue::from(request.queue),
-                JobState::from(request.state),
-                request.storage_key.as_str(),
-            )
+            .delete_job(request.queue, request.state, request.storage_key.as_str())
             .await?;
 
         Ok(NoContent)

@@ -9,7 +9,6 @@ use angos_oci_service::{
 };
 
 use crate::identity::Action;
-use crate::jobs::{JobState, Queue};
 
 /// Shared with the dispatcher, which answers an unserved method here with 405.
 pub const TOKEN_PATH: &str = "/token";
@@ -265,22 +264,22 @@ impl From<&AngosEndpoint> for Action {
                 path: request.path.clone(),
             },
             AngosEndpoint::ListJobs(request) => Action::ListJobs {
-                queue: Queue::from(request.queue),
+                queue: request.queue,
                 n: request.n,
                 after: request.after.clone(),
             },
             AngosEndpoint::ListFailedJobs(request) => Action::ListFailedJobs {
-                queue: Queue::from(request.queue),
+                queue: request.queue,
                 n: request.n,
                 after: request.after.clone(),
             },
             AngosEndpoint::RetryJob(request) => Action::RetryJob {
-                queue: Queue::from(request.queue),
+                queue: request.queue,
                 storage_key: request.storage_key.clone(),
             },
             AngosEndpoint::DeleteJob(request) => Action::DeleteJob {
-                queue: Queue::from(request.queue),
-                state: JobState::from(request.state),
+                queue: request.queue,
+                state: request.state,
                 storage_key: request.storage_key.clone(),
             },
         }

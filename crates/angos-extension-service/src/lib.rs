@@ -3,7 +3,9 @@
 //! `angos_oci_service`; the registry crate supplies the behaviour.
 
 use std::collections::HashMap;
+use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroU16;
+use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -426,8 +428,9 @@ pub struct LayerFile<R> {
     pub reader: R,
 }
 
-/// The interface's own copy of the job engine's queue set.
-#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// The durable job queues, selecting the storage prefix, the worker's `--queue`
+/// filter, and the dispatch handler.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Queue {
     #[default]
@@ -437,6 +440,44 @@ pub enum Queue {
     Index,
 }
 
+impl Queue {
+    /// The on-disk / metric-label name (`"cache"`, `"replication"`, `"scan"`
+    /// or `"index"`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Queue::Cache => "cache",
+            Queue::Replication => "replication",
+            Queue::Scan => "scan",
+            Queue::Index => "index",
+        }
+    }
+}
+
+impl Display for Queue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Queue {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "cache" => Ok(Queue::Cache),
+            "replication" => Ok(Queue::Replication),
+            "scan" => Ok(Queue::Scan),
+            "index" => Ok(Queue::Index),
+            other => Err(format!(
+                "unknown queue '{other}'; expected 'cache', 'replication', 'scan' or 'index'"
+            )),
+        }
+    }
+}
+
+/// Which durable partition a job lives in, addressing admin mutations at the
+/// correct storage prefix.
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum JobState {

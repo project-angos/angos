@@ -7,7 +7,6 @@ use tokio::sync::{Mutex, Semaphore};
 use tracing::{instrument, warn};
 
 pub mod admin;
-mod angos_extension;
 pub mod blob;
 pub mod blob_ownership;
 pub mod blob_store;
