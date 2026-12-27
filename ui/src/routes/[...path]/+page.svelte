@@ -468,7 +468,10 @@
 			actionError = 'Could not delete the manifest.';
 			return;
 		}
+		// Leaving the page clears its banner, and this one is about the page left.
+		const failure = actionError;
 		await goto(resolve(data.path));
+		if (failure) actionError = failure;
 	}
 
 	async function cancelUpload(uuid: string) {
