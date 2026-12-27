@@ -1,8 +1,8 @@
 use std::env;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, LOCATION};
+use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::Value;
 use tokio::time::sleep;
 
@@ -11,11 +11,11 @@ use crate::store::sha256_hex;
 
 /// Every manifest media type the audit accepts, matching what a real client
 /// negotiates.
-const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.index.v1+json,\
+pub const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.index.v1+json,\
 application/vnd.oci.image.manifest.v1+json,\
 application/vnd.docker.distribution.manifest.v2+json,\
 application/vnd.docker.distribution.manifest.list.v2+json";
-const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const CATALOG_PAGE: u16 = 1000;
 
 /// A `503` asks for a retry: a reclamation marker lingers a few seconds past
@@ -47,6 +47,13 @@ pub struct PushedImage {
     pub manifest: String,
 }
 
+/// What the registry answered, read whole.
+pub struct Answer {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
 /// OCI distribution API client for the registry under test.
 pub struct RegistryClient {
     http: Client,
@@ -56,11 +63,60 @@ pub struct RegistryClient {
 impl RegistryClient {
     /// Construct against `REGISTRY_URL` (default `http://127.0.0.1:8000`).
     pub fn from_env() -> Self {
-        let base = env::var("REGISTRY_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".to_string());
+        Self::new(env::var("REGISTRY_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".to_string()))
+    }
+
+    pub fn new(base: String) -> Self {
         Self {
             http: Client::new(),
             base,
         }
+    }
+
+    /// Any request to `path`, whatever its answer; only a `503` is asked again.
+    pub async fn ask(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> GateResult<Answer> {
+        let response = retry_503(|| async move {
+            let url = format!("{}{path}", self.base);
+            let mut request = self.http.request(method.clone(), url);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            Ok(request.body(body.to_vec()).send().await?)
+        })
+        .await?;
+        Ok(Answer {
+            status: response.status(),
+            headers: response.headers().clone(),
+            body: response.bytes().await?.to_vec(),
+        })
+    }
+
+    /// GET `path`, a manifest's as clients do.
+    pub async fn get(&self, path: &str) -> GateResult<Answer> {
+        let headers = [(ACCEPT.as_str(), ACCEPT_MANIFESTS)];
+        self.ask(&Method::GET, path, &headers, &[]).await
+    }
+
+    /// A request that has to be answered with `status`.
+    pub async fn send(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        status: StatusCode,
+    ) -> GateResult<()> {
+        let answer = self.ask(method, path, headers, body).await?;
+        ensure(answer.status == status, || {
+            let body = String::from_utf8_lossy(&answer.body);
+            format!("{method} {path} answered {}: {body}", answer.status)
+        })
     }
 
     /// Start a blob upload session and return its status path, query

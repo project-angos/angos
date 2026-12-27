@@ -544,7 +544,7 @@ fn write_retention_config(ctx: &GateContext) -> GateResult<String> {
     Ok(absolute.to_string_lossy().into_owned())
 }
 
-fn report_keys(keys: &[String]) -> String {
+pub fn report_keys(keys: &[String]) -> String {
     let mut lines: Vec<&str> = keys
         .iter()
         .take(DIFF_REPORT_LIMIT)
