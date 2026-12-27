@@ -59,6 +59,21 @@ impl Backend {
         self.root.join(key)
     }
 
+    /// With `sync_to_disk`, syncs the directory `path` was just named in: a
+    /// synced file is still lost in a crash that loses its name.
+    async fn sync_parent(&self, path: &Path) -> Result<(), Error> {
+        if !self.sync_to_disk {
+            return Ok(());
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        match fs::File::open(parent).await {
+            Ok(directory) => Ok(directory.sync_all().await?),
+            // A concurrent delete pruned it, along with the name.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(backend_error("sync", parent, &e)),
+        }
+    }
+
     /// Best-effort removal of the empty ancestors of `key`, up to but never
     /// including the root.
     async fn prune_empty_ancestors(&self, key: &str) {
@@ -339,7 +354,8 @@ impl ObjectStore for Backend {
                 .map_err(|e| e.error)?;
             Ok(())
         })
-        .await
+        .await?;
+        self.sync_parent(&target).await
     }
 
     async fn create_if_absent(&self, key: &str, data: Bytes) -> Result<bool, Error> {
@@ -347,11 +363,13 @@ impl ObjectStore for Backend {
         let link = target.clone();
         let sync = self.sync_to_disk;
         // The temp file is fully written before the name appears.
-        write_beside(&target, "create_if_absent", move |parent| {
+        let created = write_beside(&target, "create_if_absent", move |parent| {
             let temp = staged_file(parent, sync, |file| file.write_all(&data))?;
             link_if_absent(&temp, &link)
         })
-        .await
+        .await?;
+        self.sync_parent(&target).await?;
+        Ok(created)
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {
@@ -458,13 +476,11 @@ impl ObjectStore for Backend {
     }
 
     async fn copy(&self, source: &str, destination: &str) -> Result<u64, Error> {
-        copy_into_place(
-            self.full_path(source),
-            self.full_path(destination),
-            self.sync_to_disk,
-            None,
-        )
-        .await
+        let dst = self.full_path(destination);
+        let source = self.full_path(source);
+        let copied = copy_into_place(source, dst.clone(), self.sync_to_disk, None).await?;
+        self.sync_parent(&dst).await?;
+        Ok(copied)
     }
 
     async fn move_object(&self, source: &str, destination: &str) -> Result<(), Error> {
@@ -472,6 +488,7 @@ impl ObjectStore for Backend {
         let dst = self.full_path(destination);
         ensure_parent(&dst).await?;
         if fs::rename(&src, &dst).await.is_ok() {
+            self.sync_parent(&dst).await?;
             self.prune_empty_ancestors(source).await;
             return Ok(());
         }
@@ -530,13 +547,10 @@ impl ObjectStore for Backend {
     async fn promote_upload(&self, key: &str, destination: &str, size: u64) -> Result<(), Error> {
         // Never a rename: a write that opened the staging file before the
         // promotion would keep appending to the published blob through it.
-        copy_into_place(
-            self.full_path(key),
-            self.full_path(destination),
-            self.sync_to_disk,
-            Some(size),
-        )
-        .await?;
+        let dst = self.full_path(destination);
+        let staged = self.full_path(key);
+        copy_into_place(staged, dst.clone(), self.sync_to_disk, Some(size)).await?;
+        self.sync_parent(&dst).await?;
         self.delete(key).await
     }
 

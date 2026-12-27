@@ -230,24 +230,18 @@ async fn list_after_pages_in_lexical_order_from_any_cursor() {
     }
 }
 
-#[tokio::test]
-async fn writes_round_trip_with_durability_enabled() {
-    let dir = TempDir::new().unwrap();
-    let store = Backend::new(dir.path(), Durability::Fsync);
+/// The same contract with every write synced, its directory included.
+mod fsync {
+    use tempfile::TempDir;
 
-    store
-        .put("dir/k", Bytes::from_static(b"durable"))
-        .await
-        .unwrap();
-    assert_eq!(store.get("dir/k").await.unwrap(), b"durable");
+    use crate::fs::{Backend, Durability};
+    use crate::tests::object_store_conformance;
 
-    let written = store
-        .write_upload("up/synced", frame(b"durable bytes"), Some(13))
-        .await
-        .unwrap();
-    store.complete_upload("up/synced").await.unwrap();
-    assert_eq!(written, 13);
-    assert_eq!(store.get("up/synced").await.unwrap(), b"durable bytes");
+    object_store_conformance!({
+        let dir = TempDir::new().unwrap();
+        let store = Backend::new(dir.path(), Durability::Fsync);
+        (store, dir)
+    });
 }
 
 /// A retransmitted `LINK` finds the name its first attempt created, so linking
