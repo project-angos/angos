@@ -679,10 +679,13 @@ impl ObjectStore for Backend {
         let moved = async {
             write_beside(&path, "finish_upload", move |_| {
                 let file = open_upload(&data, size)?;
-                // A failed append leaves its bytes past the end.
-                file.set_len(size)?;
-                if sync {
-                    file.sync_all()?;
+                // A failed append leaves its bytes past the end. Those before are
+                // on the disk since they were written.
+                if file.metadata()?.len() > size {
+                    file.set_len(size)?;
+                    if sync {
+                        file.sync_all()?;
+                    }
                 }
                 Ok(())
             })
