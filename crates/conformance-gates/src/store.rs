@@ -150,7 +150,8 @@ impl GateStore {
         Ok(count)
     }
 
-    /// Re-reads and re-hashes every object, trusting nothing cached.
+    /// Re-reads and re-hashes every object, trusting nothing cached. One that
+    /// the server deletes meanwhile counts as gone.
     pub async fn snapshot(&self) -> GateResult<Snapshot> {
         paginated(|token| async move {
             Ok::<_, GateError>(self.objects.list("", LIST_PAGE_SIZE, token).await?)
@@ -158,13 +159,16 @@ impl GateStore {
         .map_ok(|key| {
             let store = Arc::clone(&self.objects);
             async move {
-                let body = store.get(&key).await?;
-                Ok((key, sha256_hex(&body)))
+                match store.get(&key).await {
+                    Ok(body) => Ok(Some((key, sha256_hex(&body)))),
+                    Err(StorageError::NotFound) => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
             }
         })
         .try_buffer_unordered(SNAPSHOT_CONCURRENCY)
-        .try_fold(Snapshot::new(), |mut snap, (key, hash)| async move {
-            snap.insert(key, hash);
+        .try_fold(Snapshot::new(), |mut snap, entry| async move {
+            snap.extend(entry);
             Ok(snap)
         })
         .await

@@ -14,7 +14,9 @@
 //!   `GATE_LAYOUT=former|in-place` how the store under test keeps its blobs,
 //!                                 default `former`. In place, the running
 //!                                 server takes part, and its requests have to
-//!                                 be short for the gates to see it act
+//!                                 be short for the gates to see it act.
+//!                                 `healthy` waits until it is done with every
+//!                                 push, so it goes last
 //!
 //! The rollback gate starts its own servers, on stores of its own below
 //! `GATE_DATA_ROOT` or in `GATE_BUCKET`, and needs `GATE_ANGOS_BIN`, `STATE_DIR` and

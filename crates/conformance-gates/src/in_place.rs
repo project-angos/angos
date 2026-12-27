@@ -3,6 +3,7 @@
 //! them, and the collector of the running server decides on what a client may
 //! still read, so the gate waits for both.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -25,7 +26,7 @@ use crate::store::{sha256_hex, snapshot_diff};
 const EXPECTED_CORRUPT_SESSIONS: u64 = 1;
 /// Longer than the collector waits out two requests a few times over, with the
 /// short requests the gate configuration allows.
-const HEAL_DEADLINE: Duration = Duration::from_mins(10);
+const HEAL_DEADLINE: Duration = Duration::from_mins(5);
 const HEAL_PAUSE: Duration = Duration::from_secs(5);
 
 /// A key name nobody else takes: a `UUIDv7` made three days ago, long after
@@ -54,6 +55,8 @@ struct RawStates {
     lost_data: String,
     /// A grant without bytes, as an incomplete backup leaves it.
     lost_grant: String,
+    /// The mark of a collector that crashed, whose age only its key tells.
+    closing: String,
     gone: Vec<String>,
 }
 
@@ -82,7 +85,8 @@ async fn seed_raw_states(ctx: &GateContext, probes: &Probes) -> GateResult<RawSt
     let id = aged_id(5);
     keys.push((format!("{own}/{id}.pending.digest.7"), b""));
     keys.push((format!("{own}/{id}.condemned.{}", aged_id(6)), b""));
-    keys.push((format!("{own}/{id}.closing"), b""));
+    let closing = format!("{own}/{id}.closing");
+    keys.push((closing.clone(), b""));
     let reclaims = holder_dir("v2/own", &crashed, "");
     keys.push((format!("{reclaims}/{}.reclaim.digest", aged_id(7)), b""));
     let uses = holder_dir("v2/use", &crashed, GATE_NS);
@@ -131,6 +135,7 @@ async fn seed_raw_states(ctx: &GateContext, probes: &Probes) -> GateResult<RawSt
         former,
         lost_data,
         lost_grant,
+        closing,
         gone,
     })
 }
@@ -139,7 +144,7 @@ async fn seed_raw_states(ctx: &GateContext, probes: &Probes) -> GateResult<RawSt
 /// lists, the counters of the first run, the end states once scrub and
 /// collector are done, the blast radius, and the prune window.
 pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
-    ctx.settle().await?;
+    ctx.check_layout().await?;
     let baseline = ctx.snapshot_to("snap-baseline").await?;
     let probes = seed_defects(&ctx.store, &ctx.registry).await?;
     let raw = seed_raw_states(ctx, &probes).await?;
@@ -156,8 +161,11 @@ pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
 
     heal(ctx, &probes, &raw).await?;
     pin_end_states(ctx, &probes, &raw).await?;
+    pin_prune(ctx, &probes).await?;
 
-    // Not a key of the other images changed. New bytes are the gate's own.
+    // Not a key of the other images changed, nor bytes that one of them reads.
+    // New bytes are the gate's own, and those without a grant, of an upload that
+    // came with a blob already there, are the collector's to delete.
     let after_repair = ctx.snapshot_to("snap-after-repair").await?;
     let mut radius = probes.blast_prefixes();
     radius.extend(["_jobs/", "v2/up/", "v2/ns/conformance/emptied!"].map(String::from));
@@ -184,13 +192,16 @@ pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
     }
     radius.push(blob_data_key(&raw.former));
     radius.push(own_ref_key(&raw.former));
+    let granted: BTreeSet<String> = baseline
+        .keys()
+        .filter_map(|key| granted_placement(key))
+        .map(data_key)
+        .collect();
     let touched: Vec<String> = snapshot_diff(&baseline, &after_repair)
         .into_iter()
-        .filter(|key| !key.starts_with("v2/data/") || baseline.contains_key(key))
+        .filter(|key| !key.starts_with("v2/data/") || granted.contains(key))
         .collect();
     ensure_within(touched, &radius)?;
-
-    pin_prune(ctx, &probes).await?;
 
     ctx.store.objects.delete_prefix("_lost_and_found").await?;
     ctx.settle().await?;
@@ -239,11 +250,16 @@ async fn pin_dry_run(ctx: &GateContext, raw: &RawStates) -> GateResult<()> {
     Ok(())
 }
 
-/// Scrubs until a run acts on nothing and every seeded state is gone. Some
-/// become old enough for a scrub on the way, and the collector lets two
-/// requests pass before it deletes bytes.
+/// Scrubs until a run acts on nothing and every seeded state is gone, the
+/// collector being done with what the runs told it.
 async fn heal(ctx: &GateContext, probes: &Probes, raw: &RawStates) -> GateResult<()> {
     let started = Instant::now();
+    // Some states are only old enough for a scrub once two requests could have
+    // passed. The collector goes on with the others meanwhile.
+    while ctx.store.exists(&raw.closing).await? && started.elapsed() < HEAL_DEADLINE {
+        sleep(HEAL_PAUSE).await;
+        ctx.scrub_logged("scrub-fix.log").await?;
+    }
     loop {
         ctx.settle().await?;
         let summary = ctx.scrub_logged("scrub-fix.log").await?;
@@ -261,7 +277,6 @@ async fn heal(ctx: &GateContext, probes: &Probes, raw: &RawStates) -> GateResult
         ensure(started.elapsed() < HEAL_DEADLINE, || {
             format!("never healed: {summary}\n{}", report_keys(&left))
         })?;
-        sleep(HEAL_PAUSE).await;
     }
 }
 
@@ -352,12 +367,18 @@ async fn granted_data(ctx: &GateContext, digest: &str, namespace: &str) -> GateR
     let keys = ctx.store.keys_under(&own).await?;
     keys.iter()
         .find_map(|key| {
-            let (_, held) = key.split_once(".grant.")?;
-            let (placement, _) = held.split_once('.')?;
-            Some(match placement {
+            Some(match granted_placement(key)? {
                 "digest" => blob_data_key(digest),
                 id => data_key(id),
             })
         })
         .ok_or_else(|| GateError::Failure(format!("{namespace} holds no grant of {digest}")))
+}
+
+/// Where the bytes are that the grant `key` names: an upload's id, or `digest`
+/// for the path of the former layout.
+fn granted_placement(key: &str) -> Option<&str> {
+    let (_, held) = key.split_once(".grant.")?;
+    let (placement, _) = held.split_once('.')?;
+    Some(placement)
 }

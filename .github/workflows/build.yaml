@@ -407,9 +407,11 @@ jobs:
 
           # Push synthetic images so the fresh store clears the gate floors.
           ./scrub-gates populate
-          ./scrub-gates healthy
-          ./scrub-gates corruption
-          ./scrub-gates chaos
+          gates="healthy corruption chaos"
+          # The collector of blobs in place has to be done with every push before
+          # the healthy gate, and the others need not wait for that.
+          if [[ "${{ matrix.layout }}" == "in-place" ]]; then gates="corruption chaos healthy"; fi
+          for gate in $gates; do ./scrub-gates "$gate"; done
 
           # Release port 8000 so the e2e scenarios can reuse the same backend.
           docker rm -f conformance-${{ matrix.variant }}-backend

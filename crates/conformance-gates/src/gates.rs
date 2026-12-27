@@ -82,7 +82,7 @@ pub struct GateContext {
 
 impl GateContext {
     /// Requires the layout the gates are told of.
-    async fn check_layout(&self) -> GateResult<()> {
+    pub async fn check_layout(&self) -> GateResult<()> {
         let switched = self.store.exists(LAYOUT_KEY).await?;
         ensure(switched == (self.layout == BlobLayout::InPlace), || {
             "the store has another layout than GATE_LAYOUT says".to_string()
@@ -235,7 +235,7 @@ pub async fn corruption(ctx: &GateContext) -> GateResult<()> {
     if ctx.layout == BlobLayout::InPlace {
         return in_place::corruption(ctx).await;
     }
-    ctx.settle().await?;
+    ctx.check_layout().await?;
     let baseline = ctx.snapshot_to("snap-baseline").await?;
 
     let probes = seed_defects(&ctx.store, &ctx.registry).await?;
@@ -546,7 +546,7 @@ async fn pin_prune_window(ctx: &GateContext, probes: &Probes) -> GateResult<()> 
 /// SIGKILL mid-scrub three times, then require convergence and full content
 /// integrity.
 pub async fn chaos(ctx: &GateContext) -> GateResult<()> {
-    ctx.settle().await?;
+    ctx.check_layout().await?;
     let mut backlog = CHAOS_BACKLOG;
     for round in 1..=CHAOS_ROUNDS {
         while !kill_mid_scrub(ctx, round, backlog).await? {
