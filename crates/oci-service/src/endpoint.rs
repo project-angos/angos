@@ -162,7 +162,7 @@ impl UploadEndpoint {
 #[must_use]
 pub fn parse(method: &Method, path: &str, query: Option<&str>) -> Option<Endpoint> {
     // HEAD as well as GET: the version check is the OCI conformance probe.
-    if path == "/v2/" && (method == Method::GET || method == Method::HEAD) {
+    if path == API_PREFIX && (method == Method::GET || method == Method::HEAD) {
         return Some(Endpoint::CheckVersion);
     }
 
