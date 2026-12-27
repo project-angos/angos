@@ -184,7 +184,7 @@ impl Registry {
         };
         // A range narrows the bytes read to its own, from the nearest checkpoint.
         let (offset, size) = match range {
-            Some(range) => (entry.offset + range.start, range.length()),
+            Some(range) => (entry.offset + range.start(), range.length()),
             None => (entry.offset, entry.size),
         };
 
