@@ -97,6 +97,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The revision listing shows manifests that refer to each other, such as an index whose `subject` is one of its own children.
 - A single-request blob upload (`POST ?digest=`) that fails no longer leaves its upload session behind.
 - A blob upload that lands while garbage collection runs over the same digest answers a retryable error instead of reporting a blob the collector may delete.
+- OIDC discovery works for an issuer configured with a trailing slash, as Auth0 uses.
 
 ### Security
 

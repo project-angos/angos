@@ -96,13 +96,15 @@ async fn test_fetch_jwks_uses_cache() {
 }
 
 /// Without `jwks_uri` the JWKS location comes from discovery, itself cached.
+/// The issuer keeps its trailing slash, which its discovery URL must not double.
 #[tokio::test]
 async fn test_fetch_jwks_with_discovery() {
     let mock_server = MockServer::start().await;
+    let issuer = format!("{}/", mock_server.uri());
     Mock::given(method("GET"))
         .and(path("/.well-known/openid-configuration"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "issuer": mock_server.uri(),
+            "issuer": issuer,
             "jwks_uri": format!("{}/.well-known/jwks", mock_server.uri())
         })))
         .expect(1)
@@ -112,7 +114,7 @@ async fn test_fetch_jwks_with_discovery() {
 
     let provider = Config {
         jwks_uri: None,
-        ..build_test_provider_config(&mock_server.uri())
+        ..build_test_provider_config(&issuer)
     };
     let client = Client::new();
     let cache = CacheConfig::Memory.to_backend().unwrap();

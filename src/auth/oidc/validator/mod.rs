@@ -438,7 +438,10 @@ async fn fetch_oidc_configuration_with_timeout(
     fetch_timeout: Duration,
 ) -> Result<OpenIdConfiguration, Error> {
     let cache_key = issuer_key(provider, "config");
-    let config_url = format!("{}/.well-known/openid-configuration", provider.issuer);
+    let config_url = format!(
+        "{}/.well-known/openid-configuration",
+        provider.issuer.trim_end_matches('/')
+    );
     let fetched = fetch_cached_json::<OpenIdConfiguration, _>(
         CachedJsonRequest {
             client,
