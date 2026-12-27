@@ -89,6 +89,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The Vulnerabilities tab shows the report of the selected platform even when an earlier selection's report arrives last.
 - Deleting a manifest page keeps its "Could not delete N of M manifests" banner when it returns to the namespace.
 - A failed "Load more" shows its error above the repositories or pull history already loaded instead of replacing them.
+- A `GET` of a manifest whose stored body is gone answers `MANIFEST_UNKNOWN`, as its `HEAD` does, instead of `BLOB_UNKNOWN`.
 
 ### Security
 

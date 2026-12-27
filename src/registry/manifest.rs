@@ -233,7 +233,7 @@ enum ServeLocal<T> {
 /// storage outage look like deleted images.
 pub fn hosted_manifest_error(namespace: &Namespace, reference: &Reference, error: Error) -> Error {
     match error {
-        Error::NotFound | Error::ManifestUnknown => {
+        Error::NotFound | Error::ManifestUnknown | Error::BlobUnknown => {
             debug!("No local manifest for {namespace}:{reference}");
             Error::ManifestUnknown
         }
@@ -2766,6 +2766,43 @@ mod tests {
                 _ => Ok(()),
             }
         }
+    }
+
+    /// A revision whose body is gone reads as a missing manifest, not as a
+    /// missing blob.
+    #[tokio::test]
+    async fn a_manifest_without_its_body_is_an_unknown_manifest() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = Namespace::try_new("test-repo").unwrap();
+            let (content, media_type) = create_test_manifest(registry, &namespace).await;
+            let digest =
+                put_manifest_direct(registry, &namespace, &latest(), Some(&media_type), &content)
+                    .await
+                    .unwrap()
+                    .digest;
+            test_case.blob_store().delete_blob(&digest).await.unwrap();
+
+            for reference in [latest(), Reference::Digest(digest.clone())] {
+                let result = registry
+                    .handle_get_manifest(
+                        None,
+                        GetManifestRequest {
+                            namespace: namespace.clone(),
+                            reference: reference.clone(),
+                            accepted_types: Vec::new(),
+                        },
+                        /* allow_redirect= */ false,
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(Error::ManifestUnknown)),
+                    "{reference}: got {:?}",
+                    result.map(|_| ())
+                );
+            }
+        })
+        .await;
     }
 
     /// A storage outage must not reach the client as a deleted image: collapsing
