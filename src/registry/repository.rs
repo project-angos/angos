@@ -325,7 +325,7 @@ impl Repository {
         accepted_types: &[MediaRange],
         namespace: &Namespace,
         digest: &Digest,
-    ) -> Result<(Digest, u64), Error> {
+    ) -> Result<u64, Error> {
         self.try_upstreams(namespace, Error::BlobUnknown, |client, remote| {
             Box::pin(client.head_blob(HeadBlobRequest {
                 namespace: remote,
@@ -672,7 +672,10 @@ mod tests {
             MANIFEST_PATH,
             ResponseTemplate::new(200)
                 .set_body_bytes(manifest_content)
-                .insert_header("Docker-Content-Digest", TEST_DIGEST),
+                .insert_header(
+                    "Docker-Content-Digest",
+                    Digest::sha256_of_bytes(manifest_content).to_string(),
+                ),
         )
         .await;
         let result = repo.get_manifest(&namespace, &reference).await;
@@ -689,7 +692,7 @@ mod tests {
         )
         .await;
         let result = repo.head_blob(&[], &namespace, &digest).await;
-        let (_returned_digest, size) = result.unwrap();
+        let size = result.unwrap();
         assert_eq!(size, 5432);
 
         let blob_content = b"blob data here";

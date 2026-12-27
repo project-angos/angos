@@ -92,6 +92,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A `GET` of a manifest whose stored body is gone answers `MANIFEST_UNKNOWN`, as its `HEAD` does, instead of `BLOB_UNKNOWN`.
 - A manifest push by sha512 digest names that digest in its webhook events, and re-pushing it onto the immutable tag that already holds it succeeds instead of answering `409`.
 - A manifest push whose body does not match its digest fails before Angos sends its webhook events.
+- A pull-through cache refuses an upstream manifest whose body does not match its `Docker-Content-Digest`, and answers a blob `HEAD` with the digest the client asked for.
+- A pull-through cache stores a tag under the digest its upstream names, so it no longer fetches the tag again on every pull from an upstream that uses sha512.
 
 ### Security
 

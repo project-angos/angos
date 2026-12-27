@@ -17,6 +17,7 @@ use tracing::{debug, error, instrument, warn};
 use angos_oci::request::{
     DeleteManifestRequest, GetManifestRequest, HeadManifestRequest, PutManifestRequest,
 };
+use angos_oci::response::ManifestResponse;
 use angos_oci::{Content, Descriptor, Digest, Manifest, MediaType, Namespace, Reference, Tag};
 use angos_oci_service::{Accepted, ManifestDescriptor, ManifestGet, ManifestWritten};
 
@@ -547,23 +548,40 @@ impl Registry {
             return Ok(local);
         }
 
-        let fetched = upstream.get_manifest(namespace, reference).await?;
+        let ManifestResponse {
+            media_type,
+            digest,
+            body,
+        } = upstream.get_manifest(namespace, reference).await?;
 
-        // `Docker-Content-Digest` may be omitted, so hash the body under the
-        // algorithm the reference asked for; a tag names none and takes sha256.
-        let content = fetched.body;
-        let media_type = fetched.media_type;
-        let digest = match fetched.digest {
-            Some(digest) => digest,
-            None => match reference {
-                Reference::Digest(requested) => Digest::from_bytes(requested.algorithm(), &content),
-                Reference::Tag(_) => Digest::sha256_of_bytes(&content),
-            },
+        // A tag lands under the digest the upstream names it by, which the next
+        // freshness check compares; without one it takes sha256.
+        let (stored_as, created_tags) = match (reference, digest) {
+            (Reference::Tag(tag), Some(digest)) => {
+                (Reference::Digest(digest), slice::from_ref(tag))
+            }
+            _ => (reference.clone(), &[][..]),
         };
+        let actor = EventActor::internal(CACHE_ACTOR);
+        let digest = self
+            .store_manifest(
+                StoreManifest {
+                    namespace,
+                    reference: &stored_as,
+                    content_type: media_type.as_ref(),
+                    created_tags,
+                    reference_policy: ReferencePolicy::Trusted,
+                    created_at: None,
+                    repository: Some(upstream),
+                    actor: Some(&actor),
+                },
+                &body,
+            )
+            .await?
+            .digest;
 
         // Best effort: the client operation is the pull, so a delivery failure
         // must not fail it.
-        let actor = EventActor::internal(CACHE_ACTOR);
         let event = Event::new(
             EventSubject::ManifestPush {
                 digest: digest.clone(),
@@ -577,25 +595,10 @@ impl Registry {
             warn!("Cache-fill event delivery failed: {error}");
         }
 
-        self.store_manifest(
-            StoreManifest {
-                namespace,
-                reference,
-                content_type: media_type.as_ref(),
-                created_tags: &[],
-                reference_policy: ReferencePolicy::Trusted,
-                created_at: None,
-                repository: Some(upstream),
-                actor: Some(&actor),
-            },
-            &content,
-        )
-        .await?;
-
         Ok(ManifestGet::Content {
             digest,
             media_type,
-            bytes: content,
+            bytes: body,
         })
     }
 
@@ -2448,6 +2451,47 @@ mod tests {
             manifest.digest, requested,
             "the recomputed digest must use the requested algorithm, not a sha256 default"
         );
+    }
+
+    /// A tag the upstream names by a sha512 digest is cached under that digest,
+    /// so the freshness check recognizes it instead of fetching it again.
+    #[tokio::test]
+    async fn a_tag_named_by_a_sha512_digest_is_fetched_once() {
+        let case = FSRegistryTestCase::new();
+        let namespace = Namespace::try_new("test-repo").unwrap();
+        let (content, _) = create_raw_test_manifest();
+        let digest = Digest::from_bytes(Algorithm::Sha512, &content);
+
+        let upstream = MockServer::start().await;
+        Mock::given(path("/v2/test-repo/manifests/latest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(content)
+                    .insert_header(DOCKER_CONTENT_DIGEST, digest.to_string())
+                    .insert_header(CONTENT_TYPE, IMAGE_MANIFEST_MEDIA_TYPE),
+            )
+            .mount(&upstream)
+            .await;
+        let repository = pull_through_repository(&upstream, "test-repo").await;
+
+        for _ in 0..2 {
+            let manifest = get_manifest(
+                case.registry(),
+                Some(&repository),
+                &[MediaRange::from(MediaType::docker_manifest())],
+                &namespace,
+                latest(),
+                false,
+                &EventActor::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(expect_content(manifest).digest, digest);
+        }
+
+        let requests = upstream.received_requests().await.unwrap();
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, ["GET", "HEAD"]);
     }
 
     /// The upstream is asked for every manifest type whatever the client

@@ -357,7 +357,6 @@ async fn concurrent_same_subject_referrers_merge_without_lost_update() {
     let fallback_tag = subject.referrers_fallback_tag();
     let stored: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let get_stored = stored.clone();
-    let get_digest = subject.to_string();
     Mock::given(method("GET"))
         .and(path(format!("/v2/{NAMESPACE}/manifests/{fallback_tag}")))
         .respond_with(move |_: &Request| {
@@ -365,13 +364,11 @@ async fn concurrent_same_subject_referrers_merge_without_lost_update() {
             if manifests.is_empty() {
                 ResponseTemplate::new(404)
             } else {
-                ResponseTemplate::new(200)
-                    .insert_header(DOCKER_CONTENT_DIGEST, get_digest.as_str())
-                    .set_body_json(json!({
-                        "schemaVersion": 2,
-                        "mediaType": OCI_INDEX_MEDIA_TYPE,
-                        "manifests": manifests.clone(),
-                    }))
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "schemaVersion": 2,
+                    "mediaType": OCI_INDEX_MEDIA_TYPE,
+                    "manifests": manifests.clone(),
+                }))
             }
         })
         .mount(&mock_server)
@@ -1648,14 +1645,7 @@ async fn deleting_last_referrer_removes_the_fallback_tag() {
     });
     Mock::given(method("GET"))
         .and(path(format!("/v2/{NAMESPACE}/manifests/{fallback_tag}")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header(
-                    DOCKER_CONTENT_DIGEST,
-                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                )
-                .set_body_json(index),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(index))
         .mount(&mock_server)
         .await;
     // Emptied: the fallback tag itself must be deleted (expect verifies it ran).
@@ -1715,14 +1705,7 @@ async fn deleting_a_referrer_keeps_its_siblings_in_the_fallback_index() {
     });
     Mock::given(method("GET"))
         .and(path(format!("/v2/{NAMESPACE}/manifests/{fallback_tag}")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header(
-                    DOCKER_CONTENT_DIGEST,
-                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                )
-                .set_body_json(index),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(index))
         .mount(&mock_server)
         .await;
     // Sibling remains, so the index is re-PUT (not deleted).
@@ -1798,14 +1781,7 @@ async fn a_retried_delete_prunes_the_fallback_index_from_the_carried_subject() {
     });
     Mock::given(method("GET"))
         .and(path(format!("/v2/{NAMESPACE}/manifests/{fallback_tag}")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header(
-                    DOCKER_CONTENT_DIGEST,
-                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                )
-                .set_body_json(index),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(index))
         .mount(&mock_server)
         .await;
     Mock::given(method("DELETE"))

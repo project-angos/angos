@@ -202,28 +202,22 @@ fn debug_output_redacts_basic_auth_password() {
 }
 
 /// A registry that redirects blob HEADs to a CDN answers without
-/// `Docker-Content-Digest`; the blob asked for by digest is that digest.
+/// `Docker-Content-Digest`.
 #[tokio::test]
-async fn head_blob_reports_the_digest_and_size() {
-    for with_digest in [true, false] {
-        let mock_server = MockServer::start().await;
-        let mut response = ResponseTemplate::new(200).insert_header("Content-Length", "1234");
-        if with_digest {
-            response = response.insert_header(DOCKER_CONTENT_DIGEST, DIGEST);
-        }
-        Mock::given(method("HEAD"))
-            .and(path(format!("/v2/test/blobs/{DIGEST}")))
-            .respond_with(response)
-            .mount(&mock_server)
-            .await;
+async fn head_blob_reports_the_size_without_a_digest() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/test/blobs/{DIGEST}")))
+        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "1234"))
+        .mount(&mock_server)
+        .await;
 
-        let head = client_for(&mock_server)
-            .head_blob(head_blob_request())
-            .await
-            .unwrap();
+    let size = client_for(&mock_server)
+        .head_blob(head_blob_request())
+        .await
+        .unwrap();
 
-        assert_eq!(head, (Digest::try_from(DIGEST).unwrap(), 1234));
-    }
+    assert_eq!(size, 1234);
 }
 
 /// `BlobUnknown` means absent: an outage read as one would make replication
@@ -317,13 +311,14 @@ async fn head_manifest_reports_media_type_digest_and_size() {
 #[tokio::test]
 async fn get_manifest_returns_the_body_with_or_without_a_digest() {
     let manifest_body = b"{\"schemaVersion\":2}";
+    let digest = Digest::from_bytes(Algorithm::Sha512, manifest_body);
     for with_digest in [true, false] {
         let mock_server = MockServer::start().await;
         let mut response = ResponseTemplate::new(200)
             .set_body_bytes(manifest_body)
             .insert_header("Content-Type", MANIFEST_TYPE);
         if with_digest {
-            response = response.insert_header(DOCKER_CONTENT_DIGEST, DIGEST);
+            response = response.insert_header(DOCKER_CONTENT_DIGEST, digest.to_string());
         }
         Mock::given(method("GET"))
             .and(path("/v2/test/manifests/latest"))
@@ -340,12 +335,31 @@ async fn get_manifest_returns_the_body_with_or_without_a_digest() {
             fetched.media_type,
             Some(MediaType::try_new(MANIFEST_TYPE).unwrap())
         );
-        assert_eq!(
-            fetched.digest,
-            with_digest.then(|| Digest::try_from(DIGEST).unwrap())
-        );
+        assert_eq!(fetched.digest, with_digest.then(|| digest.clone()));
         assert_eq!(fetched.body, manifest_body);
     }
+}
+
+/// The digest an upstream names is what a pull-through answers its client with,
+/// so a body that is something else must not come back under it.
+#[tokio::test]
+async fn get_manifest_refuses_a_body_its_digest_does_not_name() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/manifests/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"{\"schemaVersion\":2}")
+                .insert_header(DOCKER_CONTENT_DIGEST, DIGEST),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let result = client_for(&mock_server)
+        .get_manifest(get_manifest_request())
+        .await;
+
+    assert!(matches!(result, Err(Error::Internal(_))), "got {result:?}");
 }
 
 #[tokio::test]

@@ -441,9 +441,9 @@ impl RegistryClient {
 
     /// # Errors
     ///
-    /// Returns an error when the upstream request fails, rejects access, omits required
-    /// headers, or reports that the blob is unknown.
-    pub async fn head_blob(&self, request: HeadBlobRequest) -> Result<(Digest, u64), Error> {
+    /// Returns an error when the upstream request fails, rejects access, omits the
+    /// size, or reports that the blob is unknown.
+    pub async fn head_blob(&self, request: HeadBlobRequest) -> Result<u64, Error> {
         let location = client::blob_path(&self.url, &request.namespace, &request.digest);
         let response = require_success(
             self.query(&Method::HEAD, &request.accepted_types, &location, None)
@@ -452,16 +452,7 @@ impl RegistryClient {
             Error::BlobUnknown,
         )?;
 
-        // A CDN the registry redirects to answers without the digest header;
-        // the blob asked for by digest is that digest.
-        let digest = if response.headers().contains_key(DOCKER_CONTENT_DIGEST) {
-            parse_header(&response, DOCKER_CONTENT_DIGEST)?
-        } else {
-            request.digest
-        };
-        let size = parse_header(&response, CONTENT_LENGTH)?;
-
-        Ok((digest, size))
+        parse_header(&response, CONTENT_LENGTH)
     }
 
     /// HEAD-probes a blob for presence only: `Ok(true)` on any 2xx, `Ok(false)`
@@ -472,9 +463,6 @@ impl RegistryClient {
     /// Returns an error when the request fails or the downstream returns a
     /// non-success status other than `404`.
     pub async fn blob_exists(&self, request: HeadBlobRequest) -> Result<bool, Error> {
-        // Unlike `head_blob` this never reads `Docker-Content-Digest`, which the
-        // OCI spec makes a SHOULD on blob HEAD: a conformant downstream that
-        // omits it must read as present, not as a probe failure.
         let location = client::blob_path(&self.url, &request.namespace, &request.digest);
         let response = self
             .query(&Method::HEAD, &request.accepted_types, &location, None)
@@ -702,12 +690,14 @@ impl RegistryClient {
     /// Fetches a manifest body from the upstream registry. The digest is absent
     /// when the upstream omits `Docker-Content-Digest`, which the OCI spec
     /// states as optional; the body is authoritative, so the caller recomputes
-    /// it under the algorithm its reference asked for.
+    /// it under the algorithm its reference asked for, and a digest the body
+    /// does not hash to is refused.
     ///
     /// # Errors
     ///
     /// Returns an error when the upstream request fails, rejects access, omits required
-    /// headers, reports that the manifest is unknown, or the response body cannot be read.
+    /// headers, reports that the manifest is unknown, or the response body cannot be read or is
+    /// not what its digest names.
     pub async fn get_manifest(
         &self,
         request: GetManifestRequest,
@@ -721,12 +711,19 @@ impl RegistryClient {
         )?;
 
         let media_type = response_media_type(&response);
-        let digest = parse_header(&response, DOCKER_CONTENT_DIGEST).ok();
+        let digest: Option<Digest> = parse_header(&response, DOCKER_CONTENT_DIGEST).ok();
 
         let limit = self.max_manifest_size_bytes;
         let body = read_capped(response, limit)
             .await?
             .ok_or(Error::ManifestBodyTooLarge { limit })?;
+        if let Some(digest) = &digest
+            && Digest::from_bytes(digest.algorithm(), &body) != *digest
+        {
+            return Err(Error::Internal(format!(
+                "the remote registry sent a manifest that is not the {digest} it names"
+            )));
+        }
 
         Ok(ManifestResponse {
             media_type,

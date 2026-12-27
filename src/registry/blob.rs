@@ -132,31 +132,34 @@ impl Registry {
         // A namespace no `[repository]` entry matches has no upstream, so it
         // serves what it owns and nothing else.
         let repository = self.resolver.resolve(&request.namespace);
-        let (digest, size) = match repository.filter(|repository| repository.is_pull_through()) {
-            Some(upstream) => self.head_cached_blob(upstream, request, has_access).await?,
-            None if has_access => {
-                let size = self.blob_store.size(&request.digest).await?;
-                (request.digest, size)
+        let size = match repository.filter(|repository| repository.is_pull_through()) {
+            Some(upstream) => {
+                self.head_cached_blob(upstream, &request, has_access)
+                    .await?
             }
+            None if has_access => self.blob_store.size(&request.digest).await?,
             None => return Err(Error::BlobUnknown),
         };
 
-        Ok(BlobDescriptor { digest, size })
+        Ok(BlobDescriptor {
+            digest: request.digest,
+            size,
+        })
     }
 
-    /// HEAD on a pull-through namespace: the cached descriptor when the
+    /// HEAD on a pull-through namespace: the cached blob's size when the
     /// namespace owns the blob and the bytes are there, else the upstream's.
     async fn head_cached_blob(
         &self,
         upstream: &Repository,
-        request: HeadBlobRequest,
+        request: &HeadBlobRequest,
         has_access: bool,
-    ) -> Result<(Digest, u64), Error> {
+    ) -> Result<u64, Error> {
         if has_access {
             match self.blob_store.size(&request.digest).await {
                 Ok(size) => {
                     record_pull_through(&upstream.name, "blob", "hit");
-                    return Ok((request.digest, size));
+                    return Ok(size);
                 }
                 // As on GET, a genuine miss re-heads upstream while every
                 // other error propagates instead of masquerading as a 404.
