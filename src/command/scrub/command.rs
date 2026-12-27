@@ -2,8 +2,9 @@
 //!
 //! Every key is streamed, categorized by shape, and validated concurrently:
 //! derivable state is repaired, unreadable content deleted, and unrecognized
-//! keys quarantined (or deleted under `--delete-unknown`). Scrub is purely
-//! structural; config-relative reclamation belongs to `angos prune`.
+//! keys quarantined (or deleted under `--delete-unknown`). Scrub deletes only
+//! what is dead or derivable, unused layer listings and jobs without a target
+//! included; deleting live content by policy belongs to `angos prune`.
 
 use std::sync::Arc;
 

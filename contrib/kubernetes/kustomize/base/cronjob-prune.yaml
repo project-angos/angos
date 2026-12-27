@@ -5,10 +5,10 @@
 #
 # Prune deletes by configuration, not only by age: every namespace no
 # [repository] in config.toml owns is cleared, revisions, tags, uploads and
-# blob grants alike. That is how orphan namespaces are collected and it cannot
-# be switched off, so config.toml decides what survives. The one guard is that
-# prune refuses to run while no repository is configured at all. After any
-# change to [repository] or a retention policy, run it once with -d and read
+# blob grants alike. That is how orphan namespaces are collected, so config.toml
+# decides what survives; [global] prune_orphan_namespaces = false switches it
+# off. Prune also refuses to run while no repository is configured at all. After
+# any change to [repository] or a retention policy, run it once with -d and read
 # the report before the schedule fires again.
 apiVersion: batch/v1
 kind: CronJob
