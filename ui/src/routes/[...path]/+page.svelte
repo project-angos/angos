@@ -116,6 +116,7 @@
 		untrack(() => {
 			const token = ++loadToken;
 			actionError = null;
+			deleteConfirm = null;
 			namespaceOrder = 'asc';
 			manifestSort = 'tag';
 			manifestOrder = 'asc';
