@@ -407,7 +407,7 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::Ordering;
 
     use futures_util::future::try_join_all;
@@ -674,7 +674,10 @@ mod tests {
                 .into_response()
                 .unwrap();
             let cursor = next_cursor(&response);
-            all_collected.extend(json_strings(response, "repositories").await);
+            let body: BTreeMap<String, Vec<String>> =
+                serde_json::from_value(response_json(response).await)
+                    .expect("the body holds the repositories and no cursor");
+            all_collected.extend(body.into_values().flatten());
 
             match cursor {
                 None => break,

@@ -18,9 +18,11 @@ pub struct CatalogRequest {
     pub last: Option<String>,
 }
 
-/// One page of repository names, `next` naming the one to resume after.
+/// One page of repository names, `next` being the path of the following page,
+/// which the `Link` header alone carries.
 #[cfg_attr(feature = "hyper", derive(serde::Serialize))]
 pub struct Catalog {
     pub repositories: Vec<Namespace>,
+    #[cfg_attr(feature = "hyper", serde(skip))]
     pub next: Option<String>,
 }
