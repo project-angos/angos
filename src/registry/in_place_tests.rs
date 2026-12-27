@@ -484,6 +484,14 @@ async fn a_manifest_waits_for_few_calls_in_a_row() {
                     "no pull of {reference} is recorded: {asked:?}"
                 );
             }
+            if *layout == BlobLayout::InPlace {
+                let digest = &Digest::sha256_of_bytes(manifest);
+                let (row, asked, deleted) = calls
+                    .in_a_row(Box::pin(delete_manifest(registry, app, digest)))
+                    .await;
+                deleted.unwrap();
+                assert_eq!(row, 8, "DELETE: {asked:?}");
+            }
         }
     }
 }

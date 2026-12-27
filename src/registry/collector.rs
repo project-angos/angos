@@ -1154,25 +1154,32 @@ impl Collector {
         let blobs = blobs.unwrap_or_default();
         let subject = manifest.and_then(|manifest| manifest.subject);
         let subject = subject.map(|subject| subject.digest);
-        if is_stored && store.switched_or_fail().await? {
-            // Before the record goes, for nothing else would come back to the
-            // blobs.
-            let gone = GcJob::ManifestGone {
-                namespace: namespace.clone(),
-                manifest: digest.clone(),
-                blobs: blobs.clone(),
-            };
-            self.run_after_requests(&gone, now).await?;
-        }
+        let collects = is_stored && store.switched_or_fail().await?;
+        // Before the record goes, for nothing else would come back to the blobs.
+        let queued = async {
+            if collects {
+                let gone = GcJob::ManifestGone {
+                    namespace: namespace.clone(),
+                    manifest: digest.clone(),
+                    blobs: blobs.clone(),
+                };
+                self.run_after_requests(&gone, now).await?;
+            }
+            Ok::<_, Error>(())
+        };
         // Every tombstone first, then the referrer back-link, and the revision
         // record last: a tag must never resolve to a manifest that is already
         // gone.
-        for tag in tags {
-            store.put_tag_tombstone(namespace, tag, source_ts).await?;
-        }
-        if let Some(subject) = &subject {
-            store.delete_referrer(namespace, subject, digest).await?;
-        }
+        let unnamed = async {
+            for tag in tags {
+                store.put_tag_tombstone(namespace, tag, source_ts).await?;
+            }
+            if let Some(subject) = &subject {
+                store.delete_referrer(namespace, subject, digest).await?;
+            }
+            Ok(())
+        };
+        try_join!(queued, unnamed)?;
         store.delete_revision(namespace, digest).await?;
         if let Some(nonce) = nonce {
             let entry = UseEntry {
