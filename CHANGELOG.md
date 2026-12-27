@@ -101,6 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - One JWKS key of a type angos does not support no longer breaks every login of its OIDC provider, and Ed25519 (`EdDSA`) signing keys now work.
 - The server refuses at startup an identity whose `password` no password can match, such as a hash of another algorithm or one cut short.
 - With `retry_backoff_min_ms = 0`, a failed job no longer deletes itself while it reschedules.
+- `angos reconcile scan --force` and `angos reconcile index --force` no longer lose an item that already has an ordinary job pending.
 
 ### Security
 

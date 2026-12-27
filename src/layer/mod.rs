@@ -198,12 +198,18 @@ pub struct IndexLayerPayload {
 }
 
 /// An index job keyed on `index.{digest}`, so every image sharing the layer
-/// coalesces on one job.
+/// coalesces on one job. A forced walk has its own key, or a pending one that
+/// skips a listed layer would swallow it.
 pub fn build_envelope(payload: &IndexLayerPayload) -> Result<JobEnvelope, Error> {
     JobEnvelope::try_new(
         Queue::Index,
         INDEX_LAYER_KIND,
-        &format!("{}.{}", Queue::Index, payload.digest),
+        &format!(
+            "{}.{}{}",
+            Queue::Index,
+            payload.digest,
+            if payload.force { ":force" } else { "" }
+        ),
         payload,
     )
 }

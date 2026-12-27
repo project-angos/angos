@@ -32,14 +32,25 @@ use crate::test_fixtures::client::test_client_config;
 const SARIF: &[u8] = br#"{"version":"2.1.0","runs":[]}"#;
 
 #[test]
-fn scan_jobs_coalesce_on_the_image_digest() {
+fn scan_jobs_coalesce_on_the_image_digest_and_force() {
     let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = Digest::sha256_of_bytes(b"image");
-    let envelope = build_envelope(&payload(&namespace, &digest)).unwrap();
+    let ordinary = payload(&namespace, &digest);
+    let envelope = build_envelope(&ordinary).unwrap();
     assert_eq!(envelope.queue, Queue::Scan);
     assert_eq!(
         envelope.lock_key.as_str(),
         format!("scan.{namespace}:{digest}")
+    );
+
+    let forced = ScanImagePayload {
+        force: true,
+        ..ordinary
+    };
+    assert_ne!(
+        build_envelope(&forced).unwrap().lock_key.as_str(),
+        envelope.lock_key.as_str(),
+        "an ordinary pending job must not swallow a forced one"
     );
 }
 

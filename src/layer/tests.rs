@@ -34,7 +34,7 @@ use crate::jobs::store::{ClaimMode, Error as JobError, JobStore};
 use crate::layer::handler::IndexLayerJobHandler;
 use crate::layer::{
     Checkpoints, IndexAction, IndexLayerPayload, IndexLimits, Indexed, Listing, SecretScanner,
-    classify, elf, extract_gzip, index_stream, mime_type, pem,
+    build_envelope, classify, elf, extract_gzip, index_stream, mime_type, pem,
 };
 use crate::policy::{ImagePolicy, PolicyConfig};
 use crate::registry::blob_store::BlobStore;
@@ -614,6 +614,19 @@ async fn the_job_indexes_a_stored_layer_once() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn a_forced_index_job_does_not_merge_into_an_ordinary_one() {
+    let lock_key = |force| {
+        let payload = IndexLayerPayload {
+            namespace: Namespace::try_new("apps/web").unwrap(),
+            digest: Digest::sha256_of_bytes(b"layer"),
+            force,
+        };
+        build_envelope(&payload).unwrap().lock_key.to_string()
+    };
+    assert_ne!(lock_key(true), lock_key(false));
 }
 
 /// Bytes indexing cannot walk are refused for good: the job fails terminally,

@@ -87,12 +87,19 @@ pub struct ScanImagePayload {
 }
 
 /// A scan job keyed on `scan.{namespace}:{digest}`, so pending scans of one
-/// image coalesce however many pushes name it.
+/// image coalesce however many pushes name it. A forced scan has its own key,
+/// or a pending one that skips a scanned image would swallow it.
 pub fn build_envelope(payload: &ScanImagePayload) -> Result<JobEnvelope, Error> {
     JobEnvelope::try_new(
         Queue::Scan,
         SCAN_IMAGE_KIND,
-        &format!("{}.{}:{}", Queue::Scan, payload.namespace, payload.digest),
+        &format!(
+            "{}.{}:{}{}",
+            Queue::Scan,
+            payload.namespace,
+            payload.digest,
+            if payload.force { ":force" } else { "" }
+        ),
         payload,
     )
 }
