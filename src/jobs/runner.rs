@@ -143,7 +143,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use angos_backoff::Backoff;
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -166,7 +166,8 @@ mod tests {
     }
 
     fn make_store(dir: &TempDir) -> Arc<JobStore> {
-        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let object: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         Arc::new(JobStore::new(
             &metadata_store_over(object),
             "test-worker",
@@ -283,7 +284,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let log = PollLog::default();
         let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
-            Arc::new(StorageFsBackend::new(dir.path(), false)),
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered)),
             log.clone(),
         ));
         if let Some(pending) = pending {

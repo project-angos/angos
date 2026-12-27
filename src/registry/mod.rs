@@ -304,7 +304,7 @@ mod immutable_tag_tests {
 
     use angos_oci::{Digest, Namespace, Reference, Tag};
     use angos_storage::ObjectStore;
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 
     use crate::configuration::RegexPattern;
     use crate::registry::blob_store::BlobStore;
@@ -331,7 +331,8 @@ mod immutable_tag_tests {
         repositories.insert("myrepo".to_string(), repository);
 
         let dir = TempDir::new().expect("temp dir");
-        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let object: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let metadata_store = metadata_store_over(object.clone());
         let registry = Registry::new(
             Arc::new(BlobStore::new(object, None)),

@@ -244,7 +244,7 @@ mod tests {
     use tokio::join;
 
     use angos_storage::ObjectStore;
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 
     use super::*;
     use crate::registry::metadata_store::LinkKind;
@@ -342,7 +342,8 @@ mod tests {
     async fn concurrent_same_tag_pushes_from_two_processes_lose_nothing() {
         let dir = TempDir::new().unwrap();
         let store_for = || {
-            let backend: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+            let backend: Arc<dyn ObjectStore> =
+                Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
             metadata_store_over(backend)
         };
         let a = store_for();

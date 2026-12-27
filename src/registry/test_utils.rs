@@ -35,7 +35,7 @@ use angos_s3_client::test_util::{
     TEST_ACCESS_KEY, TEST_BUCKET, TEST_REGION, TEST_SECRET_KEY, test_endpoint,
 };
 use angos_secret::Secret;
-use angos_storage::fs::Backend as StorageFsBackend;
+use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 use angos_storage::s3::Backend as StorageS3Backend;
 use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 use angos_storage::{Error as StorageError, ObjectStore};
@@ -86,11 +86,17 @@ pub fn fs_test_stack() -> FsTestStack {
     metrics_provider::initialize_metrics();
     let dir = TempDir::new().expect("temp dir for fs test stack");
     let metadata_store = Arc::new(MetadataStore::new(
-        Arc::new(StorageFsBackend::new(&dir.path().join("meta"), false)),
+        Arc::new(StorageFsBackend::new(
+            &dir.path().join("meta"),
+            Durability::Buffered,
+        )),
         Settings::default(),
     ));
     let blob_store = Arc::new(BlobStore::new(
-        Arc::new(StorageFsBackend::new(&dir.path().join("blob"), false)),
+        Arc::new(StorageFsBackend::new(
+            &dir.path().join("blob"),
+            Durability::Buffered,
+        )),
         None,
     ));
     FsTestStack {
@@ -604,7 +610,8 @@ impl FSRegistryTestCase {
         });
         let blob_store = Arc::new(config.build_backend().expect("fs blob backend"));
 
-        let meta_storage: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(&meta_path, false));
+        let meta_storage: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(&meta_path, Durability::Buffered));
         let metadata_store = metadata_store_over(meta_storage);
         let registry = create_test_registry(blob_store.clone(), metadata_store.clone());
 
