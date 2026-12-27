@@ -103,7 +103,9 @@ pub enum UploadArtifact {
     SessionJson,
     /// `staged/{offset}`: an S3 multipart sub-part remainder.
     Staged,
-    /// `chunk/{offset}`: the claim of the chunk written at that offset.
+    /// `chunk/{offset}`: the claim of the chunk written at that offset, or
+    /// `takeover/{offset}.{n}`: that of the `n`th one to take the place of one
+    /// that failed or died.
     ChunkClaim,
 }
 
@@ -385,8 +387,8 @@ fn categorize_repository(rest: &str) -> KeyCategory {
     categorize_upload(segments[..marker_at].join("/"), &segments[marker_at + 1..])
 }
 
-/// `{uuid}/data`, `{uuid}/session.json`, `{uuid}/staged/{offset}`, or
-/// `{uuid}/chunk/{offset}`.
+/// `{uuid}/data`, `{uuid}/session.json`, `{uuid}/staged/{offset}`,
+/// `{uuid}/chunk/{offset}`, or `{uuid}/takeover/{offset}.{n}`.
 fn categorize_upload(namespace: String, tail: &[&str]) -> KeyCategory {
     let (session_id, artifact) = match tail {
         [session_id, "data"] => (session_id, UploadArtifact::Data),
@@ -395,6 +397,13 @@ fn categorize_upload(namespace: String, tail: &[&str]) -> KeyCategory {
             (session_id, UploadArtifact::Staged)
         }
         [session_id, "chunk", offset] if offset.parse::<u64>().is_ok() => {
+            (session_id, UploadArtifact::ChunkClaim)
+        }
+        [session_id, "takeover", claim]
+            if claim.split_once('.').is_some_and(|(offset, number)| {
+                offset.parse::<u64>().is_ok() && number.parse::<u64>().is_ok()
+            }) =>
+        {
             (session_id, UploadArtifact::ChunkClaim)
         }
         _ => return KeyCategory::Unknown,
@@ -678,6 +687,10 @@ mod tests {
             ),
             (
                 format!("v2/repositories/org/app/_uploads/{SESSION}/chunk/7"),
+                UploadArtifact::ChunkClaim,
+            ),
+            (
+                format!("v2/repositories/org/app/_uploads/{SESSION}/takeover/7.1"),
                 UploadArtifact::ChunkClaim,
             ),
         ];

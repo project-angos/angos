@@ -164,6 +164,7 @@ impl From<StorageError> for Error {
         match error {
             StorageError::NotFound => Error::NotFound,
             StorageError::Backend(msg) => Error::Storage(msg),
+            conflict @ StorageError::UploadConflict => Error::Storage(conflict.to_string()),
         }
     }
 }

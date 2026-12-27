@@ -9,6 +9,10 @@ pub enum Error {
     #[error("object not found")]
     NotFound,
 
+    /// Another append already took this offset of the upload.
+    #[error("upload offset already taken")]
+    UploadConflict,
+
     #[error("storage backend error: {0}")]
     Backend(String),
 }

@@ -37,7 +37,7 @@ pub use multipart_cleanup::OrphanMultipartUpload;
 fn blob_error(error: StorageError) -> Error {
     match error {
         StorageError::NotFound => Error::BlobUnknown,
-        backend @ StorageError::Backend(_) => backend.into(),
+        other => other.into(),
     }
 }
 

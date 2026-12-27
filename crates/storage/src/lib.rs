@@ -2,6 +2,7 @@
 //! [`ObjectStore`] on [`fs::Backend`] and [`s3::Backend`], plus
 //! [`PresignedStore`] on S3 alone.
 
+mod claim;
 mod error;
 mod object;
 mod pagination;
@@ -19,6 +20,7 @@ mod tests;
 
 use tokio::io::AsyncRead;
 
+pub use crate::claim::{Claim, IsCurrent};
 pub use crate::error::Error;
 pub use crate::object::{KeyStream, ObjectStore};
 pub use crate::pagination::paginated;
