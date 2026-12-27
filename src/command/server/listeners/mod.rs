@@ -166,6 +166,11 @@ pub async fn accept_loop<C: Connector + 'static>(
         let (tcp, remote_address) = match accepted {
             Ok((tcp, remote_address)) => {
                 consecutive_failures = 0;
+                // Or the end of a response waits until the client acknowledges
+                // what came before it, which it may put off for 40 ms.
+                if let Err(error) = tcp.set_nodelay(true) {
+                    debug!("Failed to set TCP_NODELAY for {remote_address}: {error}");
+                }
                 // A dual-stack bind reports an IPv4 peer as `::ffff:a.b.c.d`,
                 // which matches no IPv4 `trusted_proxies` entry and reads wrong
                 // in the audit log; canonicalise once so every consumer sees
@@ -234,7 +239,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    use tokio::spawn;
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+    use tokio::{join, spawn};
 
     use super::*;
     use crate::command::server::server_context::tests::create_test_server_context;
@@ -290,6 +296,56 @@ mod tests {
             .local_addr()
             .expect("a bound listener has an address");
         (listener, address)
+    }
+
+    /// Reports whether each connection handed to it sends without delay.
+    struct ReportingConnector {
+        nodelay: UnboundedSender<bool>,
+    }
+
+    #[async_trait]
+    impl Connector for ReportingConnector {
+        type Stream = TcpStream;
+
+        async fn handshake(
+            &self,
+            tcp: TcpStream,
+            _remote_address: SocketAddr,
+        ) -> Option<HandshakeResult<TcpStream>> {
+            self.nodelay.send(tcp.nodelay().unwrap()).unwrap();
+            None
+        }
+
+        fn label(&self) -> &'static str {
+            "reporting"
+        }
+
+        fn scheme(&self) -> RequestScheme {
+            RequestScheme::Http
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_does_not_wait_for_acknowledgements() {
+        let (listener, address) = bound_listener().await;
+        let (nodelay, mut reports) = unbounded_channel();
+        let connector = Arc::new(ReportingConnector { nodelay });
+        let context = Arc::new(ArcSwap::from_pointee(create_test_server_context().await));
+        let timeouts =
+            ArcSwap::from_pointee(RequestTimeouts::from_config(&ListenerBaseConfig::default()));
+        let connections = Connections::default();
+
+        let accepting = accept_loop(listener, &connector, &context, &timeouts, &connections);
+        let client = async {
+            let _client = TcpStream::connect(address).await.expect("connect");
+            let nodelay = reports.recv().await;
+            connections.drain(Duration::from_secs(1)).await;
+            nodelay
+        };
+        let (accepted, nodelay) = join!(accepting, client);
+
+        assert!(accepted.is_ok());
+        assert_eq!(nodelay, Some(true));
     }
 
     /// Shutdown waits for the exchanges in flight, up to its grace, rather
