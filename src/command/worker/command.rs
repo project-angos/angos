@@ -168,7 +168,7 @@ impl Command {
 
 /// Single claim-loop task. Claim-error backoff is handled inside the job queue
 /// (`JobStore::claim_one`), so a broken backend is not hammered. Each poll is
-/// a `LIST`, so the wait grows while the queue stays empty.
+/// a `LIST`, so the wait grows while the queue has no ready job.
 async fn worker_loop(
     inner: Arc<ArcSwap<Components>>,
     queue: Queue,
@@ -198,10 +198,9 @@ async fn worker_loop(
                     .await;
                     continue;
                 }
-                Ok(idle) if idle.next_ready.is_some() => idle.idle_sleep(poll_interval),
-                Ok(_) => {
+                Ok(idle) => {
                     empty_polls = empty_polls.saturating_add(1);
-                    idle_backoff.delay(empty_polls - 1)
+                    idle.idle_sleep(poll_interval, idle_backoff.delay(empty_polls - 1))
                 }
             },
         };
