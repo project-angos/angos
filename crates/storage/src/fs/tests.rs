@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::spawn;
 use tokio::sync::oneshot;
 
-use crate::fs::{Backend, Durability};
+use crate::fs::{Backend, Durability, link_if_absent};
 use crate::test_util::frame;
 use crate::tests::object_store_conformance;
 use crate::{ByteStream, Error, ObjectStore};
@@ -248,6 +248,20 @@ async fn writes_round_trip_with_durability_enabled() {
     store.complete_upload("up/synced").await.unwrap();
     assert_eq!(written, 13);
     assert_eq!(store.get("up/synced").await.unwrap(), b"durable bytes");
+}
+
+/// A retransmitted `LINK` finds the name its first attempt created, so linking
+/// the same file again is still a win, unlike linking another one.
+#[test]
+fn a_repeated_link_of_the_same_file_still_wins() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("claim");
+    let winner = NamedTempFile::new_in(dir.path()).unwrap();
+    let loser = NamedTempFile::new_in(dir.path()).unwrap();
+
+    assert!(link_if_absent(&winner, &path).unwrap());
+    assert!(link_if_absent(&winner, &path).unwrap());
+    assert!(!link_if_absent(&loser, &path).unwrap());
 }
 
 #[tokio::test]

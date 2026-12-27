@@ -105,6 +105,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reclaiming unused layer listings spares one that an index job wrote within `gc_grace_secs`, so it no longer breaks a listing under construction.
 - `angos scrub` quarantines a blob reference whose namespace is invalid, which used to keep its blob forever.
 - The server refuses at startup an S3 `presign_ttl_secs` of 0 or above 604,800 (7 days) and a `multipart_copy_threshold` above 5 GiB, which S3 rejects on every request.
+- On NFS, a create that the client had to send twice no longer reports that another writer won.
 
 ### Security
 

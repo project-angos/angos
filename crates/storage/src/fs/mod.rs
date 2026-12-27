@@ -4,6 +4,7 @@
 
 use std::fs::{File, FileType, hard_link};
 use std::io::{self, Error as IoError, ErrorKind, Read, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -155,6 +156,19 @@ fn staged_file(
         temp.as_file().sync_all()?;
     }
     Ok(temp)
+}
+
+/// Links `temp` at `path` unless a file is there: the atomic create-if-absent
+/// that also holds on NFS. A `LINK` retransmitted there after it succeeded says
+/// the name exists, and only a second link on `temp` tells it apart.
+fn link_if_absent(temp: &NamedTempFile, path: &Path) -> Result<bool, IoError> {
+    match hard_link(temp.path(), path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            Ok(temp.as_file().metadata()?.nlink() == 2)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Streams `src` into a temp file renamed onto `dst`. `exact` copies that many
@@ -332,15 +346,10 @@ impl ObjectStore for Backend {
         let target = self.full_path(key);
         let link = target.clone();
         let sync = self.sync_to_disk;
-        // `link(2)` is the atomic create-if-absent that also holds on NFS: the
-        // temp file is fully written before the name appears.
+        // The temp file is fully written before the name appears.
         write_beside(&target, "create_if_absent", move |parent| {
             let temp = staged_file(parent, sync, |file| file.write_all(&data))?;
-            match hard_link(temp.path(), &link) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
-            }
+            link_if_absent(&temp, &link)
         })
         .await
     }
