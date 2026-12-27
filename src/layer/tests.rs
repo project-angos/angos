@@ -669,10 +669,11 @@ async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
     // What this version wrote before stays a refusal.
     let older = Bytes::from_static(br#"{"reason":"not a tar stream"}"#);
     store.put(&key, older).await.unwrap();
-    assert!(matches!(
-        stack.metadata_store.read_listing(&config).await.unwrap(),
-        Some(Indexed::Unindexable { reason, .. }) if reason == "not a tar stream"
-    ));
+    let listed = stack.metadata_store.read_listing(&config).await.unwrap();
+    assert!(
+        matches!(&listed, Some(Indexed::Unindexable { reason, .. }) if reason == "not a tar stream"),
+        "{listed:?}"
+    );
 
     let layer = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     let few = IndexLayerJobHandler::new(
@@ -871,18 +872,20 @@ async fn a_listing_without_its_body_is_served_and_made_again() {
     let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     let handler = indexer(&stack);
-    handler.index(&digest, false).await.unwrap();
+    handler.index(&digest, /* force= */ false).await.unwrap();
     let body = digest.layer_listing_body_path();
     let store = stack.metadata_store.object_store();
     let (registry, job_store) = apps_registry(&stack);
     let entries = async |gzip: bool, if_none_match: Vec<String>| {
-        let entries = registry.handle_list_layer_entries(LayerEntriesRequest {
-            namespace: namespace.clone(),
-            digest: digest.clone(),
-            gzip,
-            if_none_match,
-        });
-        let response = entries.await.unwrap();
+        let response = registry
+            .handle_list_layer_entries(LayerEntriesRequest {
+                namespace: namespace.clone(),
+                digest: digest.clone(),
+                gzip,
+                if_none_match,
+            })
+            .await
+            .unwrap();
         response
             .into_response(registry.blob_stream_frame_size())
             .unwrap()
@@ -891,7 +894,7 @@ async fn a_listing_without_its_body_is_served_and_made_again() {
         let tag = response.headers()["etag"].to_str().unwrap();
         tag.strip_prefix("W/").unwrap().to_string()
     };
-    let whole = tag(&entries(false, Vec::new()).await);
+    let whole = tag(&entries(/* gzip= */ false, Vec::new()).await);
 
     for gzip in [false, true] {
         store.delete(&body).await.unwrap();
@@ -1302,8 +1305,8 @@ async fn describe_reads_an_elf_binary_past_its_head() {
     assert_eq!(details, Some(demo_elf_details()));
     assert_eq!(*reads.borrow(), [(2048, 112), (3073, 63)]);
 
-    let none = elf::describe(b"#!/bin/sh\n", |_, _| async { Ok::<_, ()>(Vec::new()) });
-    assert_eq!(none.await, Ok(None));
+    let none = elf::describe(b"#!/bin/sh\n", |_, _| async { Ok::<_, ()>(Vec::new()) }).await;
+    assert_eq!(none, Ok(None));
 }
 
 /// A forged table repeating every segment a detail is read from costs one
