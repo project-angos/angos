@@ -3,7 +3,7 @@
 //! has none. An upload is an append-mode file at its key.
 
 use std::fs::{File, FileType, hard_link};
-use std::io::{self, ErrorKind, Read, SeekFrom, Write};
+use std::io::{self, Error as IoError, ErrorKind, Read, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -139,7 +139,7 @@ async fn ensure_parent(path: &Path) -> Result<(), Error> {
     }
 }
 
-fn backend_error(op: &str, path: &Path, error: &io::Error) -> Error {
+fn backend_error(op: &str, path: &Path, error: &IoError) -> Error {
     if error.kind() == ErrorKind::NotFound {
         Error::NotFound
     } else {
@@ -150,8 +150,8 @@ fn backend_error(op: &str, path: &Path, error: &io::Error) -> Error {
 fn staged_file(
     parent: &Path,
     sync: bool,
-    fill: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<NamedTempFile> {
+    fill: impl FnOnce(&mut File) -> Result<(), IoError>,
+) -> Result<NamedTempFile, IoError> {
     let mut temp = TempFileBuilder::new()
         .prefix(ATOMIC_WRITE_TMP_PREFIX)
         .tempfile_in(parent)?;
@@ -201,7 +201,7 @@ async fn copy_into_place(
 async fn write_beside<T, F>(target: &Path, op: &str, write: F) -> Result<T, Error>
 where
     T: Send + 'static,
-    F: Fn(&Path) -> io::Result<T> + Clone + Send + 'static,
+    F: Fn(&Path) -> Result<T, IoError> + Clone + Send + 'static,
 {
     let mut attempt = 0;
     loop {
@@ -488,7 +488,7 @@ impl ObjectStore for Backend {
         if len == Some(0) {
             return Ok(current);
         }
-        let mut reader = StreamReader::new(body.map_err(io::Error::other));
+        let mut reader = StreamReader::new(body.map_err(IoError::other));
         let written = async_copy(&mut reader, &mut file).await?;
         check_length(len, written)?;
         file.flush().await?;

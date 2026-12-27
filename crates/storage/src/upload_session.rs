@@ -1,4 +1,4 @@
-use std::io;
+use std::io::Error as IoError;
 use std::pin::Pin;
 
 use bytes::Bytes;
@@ -7,9 +7,9 @@ use futures_util::Stream;
 
 use crate::error::Error;
 
-/// An upload body; the `io::Error` slot lets a reader surface I/O failures
+/// An upload body; the `IoError` slot lets a reader surface I/O failures
 /// inline.
-pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send + 'static>>;
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, IoError>> + Send + 'static>>;
 
 /// An in-flight S3 multipart upload.
 #[derive(Clone, Debug, Eq, PartialEq)]

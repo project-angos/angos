@@ -241,6 +241,7 @@ mod tests {
 
     use chrono::SubsecRound;
     use tempfile::TempDir;
+    use tokio::join;
 
     use angos_storage::ObjectStore;
     use angos_storage::fs::Backend as StorageFsBackend;
@@ -353,7 +354,7 @@ mod tests {
         let digest_a = Digest::sha256_of_bytes(b"writer-a");
         let digest_b = Digest::sha256_of_bytes(b"writer-b");
 
-        let (ra, rb) = tokio::join!(
+        let (ra, rb) = join!(
             a.put_tag_entry(&namespace, &tag, &digest_a, Some(ts)),
             b.put_tag_entry(&namespace, &tag, &digest_b, Some(ts)),
         );

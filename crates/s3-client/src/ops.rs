@@ -1,7 +1,7 @@
 //! Object, multipart, listing and presign operations. Every network operation
 //! runs inside [`Backend::guarded`]; presigning signs locally and stays outside.
 
-use std::io;
+use std::io::Error as IoError;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -132,7 +132,7 @@ impl Backend {
             S3Request::new(Method::HEAD, self.full_key(path)),
             |response| {
                 Ok(ObjectHead {
-                    size: parse_content_length(&response.headers).map_err(io::Error::other)?,
+                    size: parse_content_length(&response.headers).map_err(IoError::other)?,
                     last_modified: last_modified(&response.headers),
                 })
             },
@@ -161,7 +161,7 @@ impl Backend {
 
         let content_length =
             parse_content_length(response.headers()).map_err(|e| Error::Io(e.to_string()))?;
-        let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
+        let reader = StreamReader::new(response.bytes_stream().map_err(IoError::other));
 
         Ok(GetObjectResult {
             body: Box::new(reader),
@@ -524,7 +524,7 @@ impl Backend {
         body: S,
     ) -> Result<String, Error>
     where
-        S: Stream<Item = Result<Bytes, io::Error>> + Send + Unpin + 'static,
+        S: Stream<Item = Result<Bytes, IoError>> + Send + Unpin + 'static,
     {
         let key = self.full_key(path);
         self.guarded(async {
@@ -816,6 +816,7 @@ fn ensure_trailing_slash(mut s: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1033,8 +1034,8 @@ mod tests {
 
         let backend = mock_backend(&server);
         let body = stream::iter([
-            Ok::<Bytes, io::Error>(Bytes::from_static(b"hello ")),
-            Ok::<Bytes, io::Error>(Bytes::from_static(b"world")),
+            Ok::<Bytes, IoError>(Bytes::from_static(b"hello ")),
+            Ok::<Bytes, IoError>(Bytes::from_static(b"world")),
         ]);
 
         let etag = backend
@@ -1064,7 +1065,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let body = stream::iter([Ok::<Bytes, io::Error>(Bytes::from_static(b"hello"))]);
+            let body = stream::iter([Ok::<Bytes, IoError>(Bytes::from_static(b"hello"))]);
             let error = mock_backend(&server)
                 .upload_part_streaming("test/file.txt", "upload-id", 4, 5, body)
                 .await
@@ -1221,7 +1222,7 @@ mod tests {
         }
 
         assert!(backend.create_multipart_upload("object").await.is_err());
-        let body = stream::iter([Ok::<Bytes, io::Error>(Bytes::from_static(b"x"))]);
+        let body = stream::iter([Ok::<Bytes, IoError>(Bytes::from_static(b"x"))]);
         assert!(
             backend
                 .upload_part_streaming("object", "id", 1, 1, body)
@@ -1281,7 +1282,7 @@ mod tests {
             if backend.circuit_breaker.check().is_err() {
                 break;
             }
-            let body = stream::iter([Ok::<Bytes, io::Error>(Bytes::from_static(b"x"))]);
+            let body = stream::iter([Ok::<Bytes, IoError>(Bytes::from_static(b"x"))]);
             let _ = backend
                 .upload_part_streaming("object", "id", 1, 1, body)
                 .await;
@@ -1392,7 +1393,7 @@ mod tests {
             .await
             .expect_err("a stalled body must not hang forever");
 
-        assert_eq!(error.kind(), io::ErrorKind::Other, "got: {error:?}");
+        assert_eq!(error.kind(), ErrorKind::Other, "got: {error:?}");
     }
 
     /// The collected body is bounded by the length the response declares, so
@@ -1579,7 +1580,7 @@ mod tests {
         // over.
         let body = stream::iter(0..4).then(|_| async {
             sleep(Duration::from_millis(600)).await;
-            Ok::<Bytes, io::Error>(Bytes::from_static(b"0123"))
+            Ok::<Bytes, IoError>(Bytes::from_static(b"0123"))
         });
 
         let etag = fast_retry_backend(&server)
@@ -1606,7 +1607,7 @@ mod tests {
             .await;
 
         let started = Instant::now();
-        let body = stream::iter([Ok::<Bytes, io::Error>(Bytes::from_static(b"0123"))]);
+        let body = stream::iter([Ok::<Bytes, IoError>(Bytes::from_static(b"0123"))]);
         let error = fast_retry_backend(&server)
             .upload_part_streaming("late/part", "upload-id", 1, 4, body)
             .await
@@ -1631,7 +1632,7 @@ mod tests {
         for _ in 0..10 {
             let body = stream::iter([
                 Ok(Bytes::from_static(b"01")),
-                Err(io::Error::other("the pushing client went away")),
+                Err(IoError::other("the pushing client went away")),
             ]);
             let error = backend
                 .upload_part_streaming("cut/part", "upload-id", 1, 4, body)

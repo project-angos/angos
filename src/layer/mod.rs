@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Error as IoError, ErrorKind, Read, Write};
 use std::mem;
 use std::path::Path;
 
@@ -235,7 +235,7 @@ struct Fingerprint {
 }
 
 impl Write for Fingerprint {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         let room = SNIFF_LEN.saturating_sub(self.head.len()).min(buf.len());
         self.head.extend_from_slice(&buf[..room]);
         self.sha256.update(buf);
@@ -244,13 +244,13 @@ impl Write for Fingerprint {
         Ok(buf.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
     }
 }
 
 /// Reads a file to its end into its [`FileContent`].
-fn inspect(path: &str, mut data: impl Read) -> io::Result<FileContent> {
+fn inspect(path: &str, mut data: impl Read) -> Result<FileContent, IoError> {
     let mut fingerprint = Fingerprint {
         sha256: Sha256::new(),
         sha512: Sha512::new(),
@@ -590,7 +590,7 @@ fn positions<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = u
 
 /// The capabilities a tar entry's `security.capability` attribute permits, as
 /// its PAX header carries it.
-fn entry_capabilities<R: Read>(entry: &mut Entry<'_, R>) -> io::Result<Vec<String>> {
+fn entry_capabilities<R: Read>(entry: &mut Entry<'_, R>) -> Result<Vec<String>, IoError> {
     let Some(extensions) = entry.pax_extensions()? else {
         return Ok(Vec::new());
     };
@@ -750,7 +750,7 @@ struct Capped<'a, R> {
 }
 
 impl<R: Read> Read for Capped<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         let (taken, ceiling) = (self.budget.taken.get(), self.budget.ceiling.get());
         // One byte past the ceiling tells an overrun from a stream ending there.
         let room =
@@ -769,7 +769,7 @@ impl<R: Read> Read for Capped<'_, R> {
                 self.budget.max_size
             )
         };
-        Err(io::Error::new(io::ErrorKind::FileTooLarge, message))
+        Err(IoError::new(ErrorKind::FileTooLarge, message))
     }
 }
 
@@ -778,7 +778,7 @@ impl<R: Read> Read for Capped<'_, R> {
 enum Source<'a, R: Read> {
     Gzip {
         inflater: Box<Inflater<BufReader<R>>>,
-        sink: &'a mut dyn FnMut(Vec<Checkpoint>) -> io::Result<()>,
+        sink: &'a mut dyn FnMut(Vec<Checkpoint>) -> Result<(), IoError>,
     },
     Plain {
         reader: BufReader<R>,
@@ -787,7 +787,7 @@ enum Source<'a, R: Read> {
 }
 
 impl<R: Read> Read for Source<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         match self {
             Source::Gzip { inflater, sink } => {
                 let n = inflater.read(buf)?;
@@ -845,13 +845,13 @@ fn classify(raw: &str, tar_kind: EntryType) -> Option<(String, EntryKind)> {
 /// Walks one layer's tar stream, from the start, into its listing and its
 /// entries sorted by path, handing `store_chunk` each numbered chunk of the
 /// checkpoints taken along the way, and failing with
-/// [`io::ErrorKind::FileTooLarge`] past `limits`. Blocking: run it off the
+/// [`ErrorKind::FileTooLarge`] past `limits`. Blocking: run it off the
 /// async threads.
 pub fn index_stream<R: Read>(
     input: R,
     limits: IndexLimits,
-    mut store_chunk: impl FnMut(usize, Vec<Checkpoint>) -> io::Result<()>,
-) -> io::Result<(Listing, Vec<LayerEntry>)> {
+    mut store_chunk: impl FnMut(usize, Vec<Checkpoint>) -> Result<(), IoError>,
+) -> Result<(Listing, Vec<LayerEntry>), IoError> {
     let mut reader = BufReader::new(input);
     let compressed = reader.fill_buf()?.starts_with(&GZIP_MAGIC);
     let mut starts = Vec::new();
@@ -895,7 +895,7 @@ pub fn index_stream<R: Read>(
             let link_len = entry.link_name_bytes().map_or(0, |link| link.len());
             if entry.path_bytes().len().max(link_len) > NAME_LIMIT {
                 let message = format!("a path or link name runs past {NAME_LIMIT} bytes");
-                return Err(io::Error::new(io::ErrorKind::FileTooLarge, message));
+                return Err(IoError::new(ErrorKind::FileTooLarge, message));
             }
             let header = entry.header();
             let raw = entry.path()?.to_string_lossy().into_owned();
@@ -925,8 +925,8 @@ pub fn index_stream<R: Read>(
                 item.content = Some(inspect(&item.path, &mut entry)?);
             }
             if entries.len() == limits.max_entries {
-                return Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
+                return Err(IoError::new(
+                    ErrorKind::FileTooLarge,
                     format!("the layer holds more than {} entries", limits.max_entries),
                 ));
             }
@@ -967,8 +967,8 @@ pub fn extract_gzip<R: Read>(
     checkpoint: Option<&Checkpoint>,
     offset: u64,
     size: u64,
-    mut sink: impl FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
+    mut sink: impl FnMut(&[u8]) -> Result<(), IoError>,
+) -> Result<(), IoError> {
     let mut inflater = match checkpoint {
         Some(checkpoint) => Inflater::resume(BufReader::new(input), checkpoint)?,
         None => Inflater::try_new(BufReader::new(input), u64::MAX)?,
@@ -980,8 +980,8 @@ pub fn extract_gzip<R: Read>(
         let want = usize::try_from(remaining).map_or(chunk.len(), |n| n.min(chunk.len()));
         let read = inflater.read(&mut chunk[..want])?;
         if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
+            return Err(IoError::new(
+                ErrorKind::UnexpectedEof,
                 "layer ends before the file does",
             ));
         }

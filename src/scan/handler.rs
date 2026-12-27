@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use reqwest::Client;
+use serde_json::json;
 use tracing::{debug, info};
 
 use angos_mtls_client::build_client;
@@ -104,7 +105,7 @@ impl ScanJobHandler {
             .client
             .post(format!("{}/scan", self.url))
             .bearer_auth(self.token.expose())
-            .json(&serde_json::json!({ "namespace": namespace, "digest": digest }))
+            .json(&json!({ "namespace": namespace, "digest": digest }))
             .send()
             .await
             .map_err(|e| Error::Execution(format!("scanner service: {e}")))?;

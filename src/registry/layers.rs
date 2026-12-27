@@ -3,7 +3,7 @@
 //! a file holds once decoded. All read under the blob's ownership check, since
 //! a listing tells what the bytes hold.
 
-use std::io::{self, Cursor, Read, Write};
+use std::io::{Cursor, Error as IoError, ErrorKind, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -384,15 +384,15 @@ impl Registry {
         // The inflater is blocking; its output crosses to the response
         // through a bounded channel, so a slow client holds the decode back
         // rather than filling memory, and a gone or stalled client ends it.
-        let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(4);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(4);
         let runtime = Handle::current();
         spawn_blocking(move || {
             // Held here so a dropped request keeps its permit until the decode ends.
             let _permit = permit;
             let send = |chunk| match runtime.block_on(timeout(DECODE_STALL, tx.send(chunk))) {
-                Ok(sent) => sent.map_err(|_| io::Error::other("the client went away")),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
+                Ok(sent) => sent.map_err(|_| IoError::other("the client went away")),
+                Err(_) => Err(IoError::new(
+                    ErrorKind::TimedOut,
                     "the client stopped reading",
                 )),
             };

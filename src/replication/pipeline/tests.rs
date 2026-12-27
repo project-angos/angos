@@ -4,6 +4,7 @@ use std::time::{Duration as StdDuration, Instant};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
+use tokio::join;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -392,7 +393,7 @@ async fn concurrent_same_subject_referrers_merge_without_lost_update() {
     let namespace = Namespace::try_new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let (v1, v2) = (Tag::try_new("v1").unwrap(), Tag::try_new("v2").unwrap());
-    let (a, b) = tokio::join!(
+    let (a, b) = join!(
         push_manifest(&ctx, &digest_a, Some(&v1), bytes_a),
         push_manifest(&ctx, &digest_b, Some(&v2), bytes_b),
     );

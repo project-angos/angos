@@ -1,4 +1,4 @@
-use std::io;
+use std::io::Error as IoError;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -198,7 +198,7 @@ where
 {
     let frames = stream::unfold(incoming.into_data_stream(), |mut frames| async {
         let frame = match timeout(MAX_SILENCE, frames.next()).await {
-            Ok(frame) => frame?.map_err(io::Error::other),
+            Ok(frame) => frame?.map_err(IoError::other),
             Err(silence) => Err(silence.into()),
         };
         Some((frame, frames))

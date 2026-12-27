@@ -4,6 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
 use tempfile::TempDir;
+use tokio::spawn;
 use tokio::sync::oneshot;
 
 use crate::fs::Backend;
@@ -80,7 +81,7 @@ async fn promote_upload_publishes_only_verified_bytes() {
         let _ = release_rx.await;
         Ok(Bytes::from_static(b"late"))
     }));
-    let writer = tokio::spawn({
+    let writer = spawn({
         let store = store.clone();
         async move { store.write_upload("up/data", body, Some(4)).await }
     });
@@ -279,7 +280,7 @@ async fn concurrent_writes_under_shared_parent_all_succeed() {
     let mut handles = Vec::with_capacity(TASKS);
     for i in 0..TASKS {
         let store = store.clone();
-        handles.push(tokio::spawn(async move {
+        handles.push(spawn(async move {
             store
                 .put(&format!("shard/file-{i}"), Bytes::from(format!("body-{i}")))
                 .await
