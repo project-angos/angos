@@ -235,12 +235,14 @@ pub async fn any_grant(
 }
 
 /// Make what upload `id` wrote, which its caller found to be `blob`, a blob of
-/// the namespace.
+/// the namespace. `shared` is what [`any_grant`] said since the request began:
+/// its bytes are held rather than those uploaded, which go at once.
 ///
 /// Of the requests that close it only one goes on, or grants under two digests
 /// could name bytes that the collector takes when either has no use any more. The
-/// session names the digest before any grant exists: it is what tells the
-/// sweeper to have the grant evaluated, for no manifest may ever follow.
+/// session names the digest before any grant on its bytes exists: it is what
+/// tells the sweeper to have the grant evaluated, for no manifest may ever
+/// follow.
 pub async fn finish_upload(
     collector: &Collector,
     blob: (&Namespace, &Digest),
@@ -249,8 +251,20 @@ pub async fn finish_upload(
     shared: Option<(Namespace, Grant)>,
     now: DateTime<Utc>,
 ) -> Result<GrantKey, Error> {
-    let (_, digest) = blob;
+    let (namespace, digest) = blob;
     let blob_store = &collector.blob_store;
+    let size = session.progress.size;
+    if let Some(shared) = &shared
+        && let Mounted::Grant(grant) = hold_shared(collector, blob, size, shared, now).await?
+    {
+        // Not before: a request that finds the upload cancelled looks whether the
+        // namespace holds the blob. The sweeper takes what this leaves.
+        if let Err(e) = blob_store.cancel_in_place(id, &session).await {
+            warn!("Failed to delete surplus upload '{}': {e}", id.upload_dir());
+        }
+        return Ok(grant);
+    }
+
     session.last_activity = now;
     session.digest = Some(digest.clone());
     let closed = blob_store.close_in_place(id, &session).await?;
@@ -259,22 +273,22 @@ pub async fn finish_upload(
         blob_store.finish_in_place(id, &session.progress, closed),
     );
     finished.and(named)?;
-    let (uploaded, size) = (Placement::Id(id), session.progress.size);
     let (key, object) = (id.closed_path(), blob_store.object_store());
-    let (held, marked) = join!(
-        hold_upload(collector, blob, uploaded, size, shared, now),
+    let store = &collector.metadata_store;
+    let (granted, marked) = join!(
+        store.put_grant(namespace, digest, Placement::Id(id), size),
         object.put_volatile(&key, Bytes::new()),
     );
     // It only spares the listings of open uploads a read.
     if let Err(e) = marked {
         warn!("Failed to mark upload '{key}': {e}");
     }
-    held
+    granted
 }
 
-/// Move the `size` bytes that a session of the former layout staged for `blob`
-/// to where the in-place one keeps them, and have its namespace hold them. The
-/// copy is the last one such an upload costs.
+/// Have the namespace of `blob` hold the `size` bytes that a session of the
+/// former layout staged, or those of a grant there already. The former are moved
+/// to where the in-place layout keeps them, the last copy such an upload costs.
 pub async fn finish_staged(
     collector: &Collector,
     blob: (&Namespace, &Digest),
@@ -282,7 +296,17 @@ pub async fn finish_staged(
     size: u64,
 ) -> Result<(), Error> {
     let (namespace, digest) = blob;
-    let blob_store = &collector.blob_store;
+    let (blob_store, store) = (&collector.blob_store, &collector.metadata_store);
+    let shared = any_grant(store, Some(namespace), digest).await?;
+    if let Some(shared) = &shared
+        && let Mounted::Grant(_) = hold_shared(collector, blob, size, shared, Utc::now()).await?
+    {
+        if let Err(e) = blob_store.delete_upload(namespace, session_id).await {
+            warn!("Failed to delete a surplus upload session: {e}");
+        }
+        return Ok(());
+    }
+
     let id = BlobId::from(UniqueId::generate());
     let mut session = InPlaceSession::try_new(namespace, Some(digest.algorithm()))?;
     session.progress.size = size;
@@ -293,53 +317,53 @@ pub async fn finish_staged(
     blob_store
         .complete_upload(namespace, session_id, digest, size, placement)
         .await?;
-    let shared = any_grant(&collector.metadata_store, Some(namespace), digest).await?;
-    hold_upload(collector, blob, placement, size, shared, Utc::now()).await?;
+    store.put_grant(namespace, digest, placement, size).await?;
     Ok(())
 }
 
-/// Hold `blob`, whose `size` bytes an upload into its namespace just wrote at
-/// `uploaded`, under a session that already names it.
+/// Hold the `size` bytes of `blob` that `shared` names, for a client that proved
+/// to have them.
 ///
-/// `shared` is what [`any_grant`] said since the request began. Its bytes are
-/// held rather than those uploaded, which the sweeper of the sessions then
-/// deletes, but not before they are seen to be there: a grant without bytes is
-/// what a store restored from an incomplete backup has, and only an upload
-/// repairs it.
-pub async fn hold_upload(
+/// Not before they are seen to be there: a grant without bytes is what a store
+/// restored from an incomplete backup has, and only an upload repairs it.
+pub async fn hold_shared(
     collector: &Collector,
     blob: (&Namespace, &Digest),
-    uploaded: Placement,
     size: u64,
-    shared: Option<(Namespace, Grant)>,
+    (holder, shared): &(Namespace, Grant),
     now: DateTime<Utc>,
-) -> Result<GrantKey, Error> {
+) -> Result<Mounted, Error> {
     let store = &collector.metadata_store;
-    let (namespace, digest) = blob;
-    if let Some((holder, shared)) = shared {
+    let ((namespace, digest), placement) = (blob, shared.key.placement());
+    if holder == namespace {
         // Listed again, for the client is about to be told of it.
-        let (there, own) = try_join!(
-            holds_bytes(&collector.blob_store, digest, shared.key.placement(), size),
+        let (own, there) = try_join!(
             store.list_own(namespace, digest),
+            holds_bytes(&collector.blob_store, digest, placement, size),
         )?;
-        if there {
-            if let Some(open) = open_grant(&own) {
-                return Ok(open);
-            }
-            let source = Hold::Grant(shared.key);
-            let mounted = hold(collector, blob, &holder, source, now).await?;
-            if let Some(grant) = granted(mounted) {
-                return Ok(grant);
-            }
-        } else {
-            error!("Deleting the grant of '{holder}' on {digest}: it names no such bytes");
-            store.delete_grant(&holder, digest, shared.key).await?;
-            store
-                .delete_markers(&holder, digest, shared.key.id(), &shared.condemned)
-                .await?;
+        if there && let Some(open) = open_grant(&own) {
+            return Ok(Mounted::Grant(open));
         }
     }
-    store.put_grant(namespace, digest, uploaded, size).await
+    // Whoever proved to have the bytes needs no grant to go on, only the bytes.
+    let mut missing = false;
+    let there = async {
+        let there = holds_bytes(&collector.blob_store, digest, placement, size).await?;
+        missing = !there;
+        Ok(there)
+    };
+    let mounted = collector
+        .mount_bytes(blob, placement, size, now, there)
+        .await?;
+    // The collector deletes a grant before its bytes.
+    if missing && store.grant_exists(holder, digest, shared.key).await? {
+        error!("Deleting the grant of '{holder}' on {digest}: it names no such bytes");
+        store.delete_grant(holder, digest, shared.key).await?;
+        store
+            .delete_markers(holder, digest, shared.key.id(), &shared.condemned)
+            .await?;
+    }
+    Ok(mounted)
 }
 
 /// Give the namespace of `blob` a grant on the bytes by which `source` can read
@@ -426,6 +450,7 @@ pub async fn grant_again(
     Ok(granted(mounted))
 }
 
+/// Whether the bytes of `digest` at `placement` are there, all `size` of them.
 async fn holds_bytes(
     blob_store: &BlobStore,
     digest: &Digest,
@@ -537,6 +562,24 @@ mod tests {
                 .put_grant(&self.namespace, &self.digest, placement, SIZE)
                 .await
                 .unwrap()
+        }
+
+        /// Upload the layer: the grant it ends with, and where it wrote.
+        async fn upload(&self) -> (GrantKey, Placement) {
+            let (namespace, digest) = self.blob();
+            let id = BlobId::from(UniqueId::generate());
+            let session = InPlaceSession::try_new(namespace, None).unwrap();
+            let appended = self
+                .blobs
+                .append_in_place(id, session, Box::new(LAYER), Some(SIZE), None)
+                .await
+                .unwrap();
+            let shared = any_grant(&self.store, Some(namespace), digest)
+                .await
+                .unwrap();
+            let (blob, session) = (self.blob(), appended.session);
+            let grant = finish_upload(&self.collector, blob, id, session, shared, self.now);
+            (grant.await.unwrap(), Placement::Id(id))
         }
 
         /// Hold the layer as 1.14 does when only a manifest names it.
@@ -933,16 +976,6 @@ mod tests {
         for_each_backend_in(&[BlobLayout::InPlace], async |case| {
             let holder = Holder::new(case, "uploader");
             let new_placement = || Placement::Id(BlobId::from(UniqueId::generate()));
-            // What the closing request of an upload does.
-            let upload = async || {
-                let (store, blob, uploaded) = (&holder.store, holder.blob(), new_placement());
-                let shared = any_grant(store, Some(blob.0), blob.1).await.unwrap();
-                holder.write(uploaded).await;
-                let held = hold_upload(&holder.collector, blob, uploaded, SIZE, shared, holder.now)
-                    .await
-                    .unwrap();
-                (held, uploaded)
-            };
             let own_dir = holder.digest.own_dir();
             for (namespace, stored, elsewhere) in [
                 ("uploader", None, false),
@@ -970,7 +1003,7 @@ mod tests {
                     broken.put_own(OwnEntry::Condemned { id, nonce }).await;
                 }
 
-                let (held, uploaded) = upload().await;
+                let (held, uploaded) = holder.upload().await;
                 assert_eq!(held.placement(), uploaded, "{namespace} {stored:?}");
                 assert_eq!(holder.states().await, [(held, GrantState::Open)]);
                 let left = store.object_store().list(&own_dir, LIST_PAGE, None).await;
@@ -978,17 +1011,16 @@ mod tests {
                 let kept = if elsewhere { 2 } else { 1 };
                 assert_eq!(left.len(), kept, "{left:?}");
 
-                // Now that they are there, no other upload adds a grant.
-                assert_eq!(upload().await.0, held);
-                let other = Holder::new(case, "sharer");
-                let shared = any_grant(store, Some(&other.namespace), digest)
-                    .await
-                    .unwrap();
-                let (blob, unused) = (other.blob(), new_placement());
-                let grant = hold_upload(&other.collector, blob, unused, SIZE, shared, other.now)
-                    .await
-                    .unwrap();
-                assert_ne!(grant.placement(), unused);
+                // Now that they are there, no other upload adds a grant, or keeps
+                // its bytes.
+                let sharer = Holder::new(case, "sharer");
+                for (other, adds) in [(&holder, false), (&sharer, true)] {
+                    let (grant, unused) = other.upload().await;
+                    assert_ne!(grant.placement(), unused);
+                    assert_eq!(grant != held, adds);
+                    let there = other.blobs.size_at(digest, unused).await;
+                    assert!(matches!(there, Err(Error::BlobUnknown)), "{there:?}");
+                }
                 store.object_store().delete_prefix(&own_dir).await.unwrap();
             }
         })

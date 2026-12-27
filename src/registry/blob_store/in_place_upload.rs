@@ -285,22 +285,24 @@ impl BlobStore {
 
     /// Delete the bytes of upload `id`, unless it went on or was finished
     /// meanwhile: whatever this leaves is the sweeper's.
+    ///
+    /// The session says so first, so that whoever finds the upload closed by this
+    /// can tell. Where another request was first, what it stored says more.
     #[instrument(skip(self, session))]
     pub async fn cancel_in_place(&self, id: BlobId, session: &InPlaceSession) -> Result<(), Error> {
+        let cancelled = InPlaceSession {
+            cancelled: true,
+            ..session.clone()
+        };
+        self.put_in_place_session(id, &cancelled).await?;
         let (key, scratch) = (id.data_path(), id.scratch_dir());
         let target = UploadTarget {
             key: &key,
             scratch: &scratch,
         };
         match self.object.cancel_upload(target, &session.progress).await {
-            Ok(()) => {}
-            Err(StorageError::UploadConflict) => return Ok(()),
-            Err(e) => return Err(e.into()),
+            Ok(()) | Err(StorageError::UploadConflict) => Ok(()),
+            Err(e) => Err(e.into()),
         }
-        let cancelled = InPlaceSession {
-            cancelled: true,
-            ..session.clone()
-        };
-        self.put_in_place_session(id, &cancelled).await
     }
 }

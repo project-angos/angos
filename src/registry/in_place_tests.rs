@@ -1006,6 +1006,55 @@ impl StoreHook for Dies {
     }
 }
 
+/// What an upload brought of a blob that the store has already goes at once.
+#[tokio::test]
+async fn a_blob_the_store_has_is_not_kept_twice() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let (app, content) = (&repo("app"), b"a layer");
+        let digest = &upload_blob(case.registry(), app, content).await;
+        let object = case.blob_store().object_store().clone();
+        let copies = async || {
+            let mut copies = 0;
+            for root in [DATA_ROOT, UP_ROOT] {
+                for key in keys(&object, root).await {
+                    let held = object.get(&format!("{root}/{key}")).await.unwrap();
+                    copies += usize::from(held == content);
+                }
+            }
+            copies
+        };
+        let (registry, blob_store) = (case.registry(), case.blob_store());
+
+        for namespace in [app, &repo("other")] {
+            let whole = &start_upload(registry, namespace).await;
+            close(registry, namespace, whole, digest, content)
+                .await
+                .unwrap();
+            assert_eq!(copies().await, 1);
+
+            let chunked = &start_upload(registry, namespace).await;
+            patch(registry, namespace, chunked, content).await.unwrap();
+            assert_eq!(copies().await, 2);
+            close(registry, namespace, chunked, digest, b"")
+                .await
+                .unwrap();
+            assert_eq!(copies().await, 1);
+
+            assert_eq!(stored(registry, namespace, digest).await.unwrap(), content);
+            for session_id in [whole, chunked] {
+                assert_unknown(&received(registry, namespace, session_id).await);
+                // The answer to the first request was lost.
+                close(registry, namespace, session_id, digest, b"")
+                    .await
+                    .unwrap();
+            }
+        }
+        let open = blob_store.open_in_place_uploads().await.unwrap();
+        assert!(open.is_empty(), "{open:?}");
+    })
+    .await;
+}
+
 /// The server dies once it closed the upload and before the namespace holds the
 /// bytes, when only the claim may tell what they are. The client sends the end
 /// of its blob to another one again, or asks for the lost answer without.
@@ -1017,7 +1066,7 @@ async fn a_closing_request_cut_off_before_its_grant_can_be_repeated() {
                 for sent_again in [true, false] {
                     let context = format!("{at}, '{sent}' and '{end}', again: {sent_again}");
                     let app = &repo(&format!("cut{cut}/0{sent}{end}-{sent_again}"));
-                    // Not the same blob twice, or a later one takes these bytes.
+                    // Not the same blob twice, or a later one finds it stored.
                     let sent = sent.replace("sent", &context);
                     let end = end.replace("end", &context);
                     let whole = [&sent[..], &end].concat();
@@ -1055,6 +1104,9 @@ async fn a_closing_request_cut_off_before_its_grant_can_be_repeated() {
                         .unwrap_or_else(|e| panic!("{context}: {e}"));
                     let stored = stored(registry, app, digest).await.unwrap();
                     assert_eq!(stored, whole.as_bytes(), "{context}");
+                    // The empty blob comes again.
+                    let metadata = registry.metadata_store.object_store();
+                    metadata.delete_prefix(&digest.own_dir()).await.unwrap();
                 }
             }
         }
@@ -1144,12 +1196,13 @@ async fn an_upload_open_when_the_store_switches_can_be_finished() {
             matches!(grants[..], [Placement::Id(a), Placement::Id(b)] if a == b),
             "{grants:?}"
         );
-        // Until their sweeper comes, the sessions name what each of them wrote.
+        // The second found the blob stored. The session of the first names what
+        // it wrote until the sweeper comes.
         let left = keys(case.blob_store().object_store(), "").await;
         let below = |root: &str| left.iter().filter(|key| key.starts_with(root)).count();
         assert_eq!(
             (below(DATA_ROOT), below(UP_ROOT), left.len()),
-            (2, 2, 4),
+            (1, 1, 2),
             "{left:?}"
         );
     })

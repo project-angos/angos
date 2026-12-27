@@ -590,19 +590,30 @@ impl Registry {
         ) {
             return closed;
         }
+        let (record, stored) = try_join!(
+            self.blob_store.closed_session(id),
+            self.blob_store.in_place_session(id),
+        )?;
         // The server of the first request may have died after it closed the
         // upload and before the session told so.
-        match self.blob_store.closed_session(id).await? {
-            Some(session) if session.digest.as_ref() == Some(digest) => {
-                self.blob_store.put_in_place_session(id, &session).await?;
-                self.complete_again(id, blob, &session).await
-            }
-            _ => closed,
+        if let Some(session) = record
+            && session.digest.as_ref() == Some(digest)
+        {
+            self.blob_store.put_in_place_session(id, &session).await?;
+            return self.complete_again(id, blob, &session).await;
         }
+        // Another request found the blob stored already.
+        if matches!(closed, Err(Error::RangeNotSatisfiable))
+            && stored.is_some_and(|session| session.cancelled)
+            && self.is_uploaded(namespace, digest).await?
+        {
+            return Ok(());
+        }
+        closed
     }
 
     /// Close upload `id`, whose `session` names no digest yet. `shared` is as in
-    /// [`hold_upload`](crate::registry::holding::hold_upload).
+    /// [`finish_upload`].
     async fn complete_open<S>(
         &self,
         id: BlobId,

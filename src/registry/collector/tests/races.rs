@@ -541,6 +541,55 @@ async fn a_finished_upload_races_the_deletion_of_the_bytes_it_would_share() {
     }
 }
 
+/// Another namespace gets the layer meanwhile, so one of two requests that close
+/// the same upload may find it stored and give up what the upload wrote, while
+/// the other makes just that the blob. The one that comes too late answers that
+/// the layer is there, unless the other is still sending it.
+#[tokio::test(start_paused = true)]
+async fn two_closing_requests_of_one_upload_race_a_grant_on_its_blob() {
+    for (chunk, rest, max_preemptions) in [(LAYER, &b""[..], 2), (b"", LAYER, 1)] {
+        let scenario = format!("two closes after {} bytes and a grant", chunk.len());
+        let step = ListingStep::Directory;
+        explore_by(step, &scenario, max_preemptions, async |site| {
+            let [owner, guest] = ["test-repo/owner", "test-repo/guest"]
+                .map(|name| Namespace::try_new(name).unwrap());
+            for namespace in [&owner, &guest] {
+                site.metadata_store.set_uses_known(namespace).await.unwrap();
+            }
+            let stored = Placement::Id(BlobId::from(UniqueId::at(site.long_ago())));
+            site.write_layer(stored).await.unwrap();
+            site.leave_to_sweeper(&guest).await;
+            let registry = site.registry();
+            let session_id = open(&registry, &owner, chunk).await;
+            let close = async move |site: Site| match close(
+                &registry,
+                &owner,
+                &session_id,
+                &LAYER_DIGEST,
+                rest,
+            )
+            .await
+            {
+                Err(Error::RangeNotSatisfiable) if !rest.is_empty() => Ok(()),
+                Ok(()) if !site.readable(&owner).await? => {
+                    Err(Error::Internal("the layer is not found".to_string()))
+                }
+                closed => closed,
+            };
+            let (first, second) = (close.clone(), site.moment_later());
+            vec![
+                task("close", async move { first(site).await }),
+                task("grant, then close", async move {
+                    let (store, size) = (&second.metadata_store, LAYER.len() as u64);
+                    store.put_grant(&guest, &LAYER_DIGEST, stored, size).await?;
+                    close(second).await
+                }),
+            ]
+        })
+        .await;
+    }
+}
+
 /// The mount may answer with the grant there already, but only if that lasts.
 #[tokio::test(start_paused = true)]
 async fn a_mount_races_the_close_of_the_grant_it_may_answer_with() {
