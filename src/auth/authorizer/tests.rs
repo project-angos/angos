@@ -22,23 +22,43 @@ use crate::test_fixtures::configuration::load_config;
 use crate::test_fixtures::logging::LogCapture;
 use crate::test_fixtures::requests::parts_with_uri;
 
+/// A repository inherits the global webhook unless it names its own, and an
+/// empty name opts it out.
 #[test]
-fn empty_repository_webhook_reference_builds_without_a_webhook() {
-    // A blank `authorization_webhook` is unset, matching config validation, so
-    // construction resolves it to no repository webhook rather than failing the
-    // authorizer lookup for an empty name.
+fn a_repository_webhook_reference_overrides_the_global_one() {
     let config = load_config(
         r#"
-            [repository.myrepo]
+            authorization_webhook = "global-hook"
+
+            [repository.inherits]
+
+            [repository.opted-out]
             authorization_webhook = ""
+
+            [repository.own]
+            authorization_webhook = "own-hook"
+
+            [auth.webhook.global-hook]
+            url = "http://localhost:1/global"
+            timeout_ms = 1000
+
+            [auth.webhook.own-hook]
+            url = "http://localhost:1/own"
+            timeout_ms = 1000
         "#,
     );
-    let authorizer = Authorizer::try_new(&config).expect("blank webhook ref must build");
-    let repo = authorizer
-        .repositories
-        .get("myrepo")
-        .expect("repository present");
-    assert!(repo.authorization_webhook.is_none());
+    let authorizer = Authorizer::try_new(&config).unwrap();
+
+    let global = authorizer.global_authorization_webhook.as_ref().unwrap();
+    let asks_global = |repository: &str| {
+        authorizer.repositories[repository]
+            .authorization_webhook
+            .as_ref()
+            .map(|webhook| Arc::ptr_eq(webhook, global))
+    };
+    assert_eq!(asks_global("inherits"), Some(true));
+    assert_eq!(asks_global("opted-out"), None);
+    assert_eq!(asks_global("own"), Some(false));
 }
 
 #[test]

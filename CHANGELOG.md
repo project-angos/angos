@@ -132,6 +132,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The web UI links a vulnerability finding to its help page only when the report gives an `http` or `https` address.
 - The scanner service closes a connection whose request head takes longer than 30 seconds, so a client without the token can no longer hold one open forever.
 - Replication offers a downstream as a blob mount source only a namespace of the pushing repository that the downstream replicates, so a bare-host downstream no longer learns the names of other repositories' namespaces.
+- `authorization_webhook = ""` on a repository now disables the global webhook there, as the documentation states: until now the global webhook still applied. Remove the empty value from a repository that must keep the global webhook.
 
 ## 1.14.0
 

@@ -160,6 +160,8 @@ pub struct Config {
     pub immutable_tags: bool,
     #[serde(default)]
     pub immutable_tags_exclusions: Vec<RegexPattern>,
+    /// The webhook to ask in place of the global one: absent inherits it, and
+    /// an empty name asks none.
     pub authorization_webhook: Option<String>,
     #[serde(default)]
     pub event_webhooks: Vec<String>,
@@ -169,18 +171,6 @@ pub struct Config {
     /// Which of the images pushed here have their filesystem indexed as they
     /// land rather than when first browsed; in place of `[global.index]`.
     pub index: Option<PolicyConfig<IndexAction>>,
-}
-
-impl Config {
-    /// The repository's authorization-webhook reference, treating a blank string
-    /// as unset. Configuration validation and authorizer construction share this
-    /// so `authorization_webhook = ""` resolves to no webhook in both, instead of
-    /// passing validation and then missing the authorizer lookup.
-    pub fn authorization_webhook_ref(&self) -> Option<&str> {
-        self.authorization_webhook
-            .as_deref()
-            .filter(|name| !name.is_empty())
-    }
 }
 
 pub struct Repository {
