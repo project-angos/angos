@@ -289,7 +289,7 @@ mod tests {
     const AUTH: &str = r#"
         [identity.ci]
         username = "ci-bot"
-        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ"
+        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ$dGVzdGhhc2h0ZXN0aGFzaHRlc3RoYXNodGVzdGhhc2g"
 
         [oidc.github-actions]
         issuer = "https://token.actions.githubusercontent.com"

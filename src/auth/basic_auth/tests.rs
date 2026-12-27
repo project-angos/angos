@@ -202,15 +202,16 @@ async fn valid_credentials_set_the_identity() {
 
 #[test]
 fn test_invalid_password_hash_fails_at_deserialize() {
-    let toml = r#"
-[identity.id_1]
-username = "user1"
-password = "not-a-valid-argon2-hash"
-"#;
-
-    let result: Result<TestConfig, _> = toml::from_str(toml);
-    assert!(
-        result.is_err(),
-        "invalid Argon2 hash must fail at deserialization"
-    );
+    for password in [
+        "not-a-valid-argon2-hash",
+        "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ",
+        "$argon2id$v=19$m=1,t=2,p=1$dGVzdHNhbHQ$dGVzdGhhc2h0ZXN0aGFzaHRlc3RoYXNodGVzdGhhc2g",
+        "$argon2id$v=1$m=19456,t=2,p=1$dGVzdHNhbHQ$dGVzdGhhc2h0ZXN0aGFzaHRlc3RoYXNodGVzdGhhc2g",
+        "$pbkdf2-sha256$i=600000$dGVzdHNhbHQ$dGVzdGhhc2h0ZXN0aGFzaHRlc3RoYXNodGVzdGhhc2g",
+    ] {
+        let result: Result<TestConfig, _> = toml::from_str(&format!(
+            "[identity.id_1]\nusername = \"user1\"\npassword = \"{password}\"\n"
+        ));
+        assert!(result.is_err(), "{password} must fail at deserialization");
+    }
 }

@@ -241,7 +241,7 @@ async fn a_reload_refused_by_the_server_context_starts_no_loops() {
         r#"
         [auth.identity.ci]
         username = "github-actions"
-        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ"
+        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ$dGVzdGhhc2h0ZXN0aGFzaHRlc3RoYXNodGVzdGhhc2g"
 
         [auth.oidc.github-actions]
         issuer = "https://token.actions.githubusercontent.com"

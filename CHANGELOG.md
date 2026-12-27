@@ -99,6 +99,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A blob upload that lands while garbage collection runs over the same digest answers a retryable error instead of reporting a blob the collector may delete.
 - OIDC discovery works for an issuer configured with a trailing slash, as Auth0 uses.
 - One JWKS key of a type angos does not support no longer breaks every login of its OIDC provider, and Ed25519 (`EdDSA`) signing keys now work.
+- The server refuses at startup an identity whose `password` no password can match, such as a hash of another algorithm or one cut short.
 
 ### Security
 

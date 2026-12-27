@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
-use argon2::{Argon2, PasswordHash as Argon2PasswordHash, PasswordVerifier};
+use argon2::{
+    Algorithm, Argon2, Params, PasswordHash as Argon2PasswordHash, PasswordVerifier, Version,
+};
 use hmac::{Hmac, KeyInit, Mac};
 use http::request::Parts;
 use serde::{Deserialize, Deserializer, de};
@@ -42,9 +44,22 @@ impl PasswordHash {
 impl<'de> Deserialize<'de> for PasswordHash {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let source = String::deserialize(deserializer)?;
-        Argon2PasswordHash::new(&source)
-            .map(Self)
-            .map_err(|e| de::Error::custom(format!("invalid Argon2 password hash: {e}")))
+        let hash = Argon2PasswordHash::new(&source)
+            .map_err(|e| de::Error::custom(format!("invalid Argon2 password hash: {e}")))?;
+        // A PHC string can name another algorithm or carry no hash, and no
+        // password would ever match it.
+        let verifiable = Algorithm::try_from(hash.algorithm.as_str()).is_ok()
+            && hash
+                .version
+                .is_none_or(|version| Version::try_from(version).is_ok())
+            && Params::try_from(&hash).is_ok()
+            && hash.hash.is_some();
+        if !verifiable {
+            return Err(de::Error::custom(
+                "invalid Argon2 password hash: it needs an Argon2 variant, valid parameters and a hash",
+            ));
+        }
+        Ok(Self(hash))
     }
 }
 
