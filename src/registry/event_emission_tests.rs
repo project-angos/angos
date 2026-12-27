@@ -20,7 +20,7 @@ use angos_mtls_client::ClientTls;
 use angos_oci::request::{
     BlobMount, GetBlobRequest, GetManifestRequest, MountBlobRequest, PutManifestRequest,
 };
-use angos_oci::{Digest, MediaRange, MediaType, Namespace, Reference, Tag};
+use angos_oci::{Algorithm, Digest, MediaRange, MediaType, Namespace, Reference, Tag};
 use angos_oci_service::ManifestWritten;
 
 use crate::event_webhook::config::{DeliveryPolicy, EventWebhookConfig};
@@ -438,6 +438,39 @@ async fn mount_emits_blob_push_event_even_when_it_falls_back() {
 
 /// Intent-first emission gates the action on a `required` webhook: when the
 /// delivery fails, the push is rejected before anything is stored.
+/// The events of a push by digest name that digest whatever its algorithm, and
+/// a push whose bytes are not what it names emits none.
+#[tokio::test]
+async fn digest_push_events_name_the_pushed_digest_or_nothing() {
+    let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
+    let namespace = Namespace::try_new("test-repo").unwrap();
+    let (bytes, _) = test_manifest_bytes(&fixture.registry, &namespace).await;
+    let tags = vec![Tag::try_new("stable").unwrap()];
+
+    let other = Reference::Digest(Digest::sha256_of_bytes(b"other bytes"));
+    let refused = push_manifest(&fixture.registry, &namespace, other, tags.clone()).await;
+    assert!(
+        matches!(refused, Err(Error::ManifestInvalid(_))),
+        "got {refused:?}"
+    );
+    assert_eq!(
+        kinds_of(&fixture.events().await),
+        [""; 0],
+        "a refused push emitted events"
+    );
+
+    let digest = Digest::from_bytes(Algorithm::Sha512, &bytes);
+    let reference = Reference::Digest(digest.clone());
+    push_manifest(&fixture.registry, &namespace, reference, tags)
+        .await
+        .expect("push by sha512 digest");
+    let events = fixture.events().await;
+    assert_eq!(events.len(), 2, "got {events:?}");
+    for event in &events {
+        assert_eq!(event["digest"], digest.to_string(), "{event}");
+    }
+}
+
 #[tokio::test]
 async fn failing_required_webhook_blocks_the_write() {
     let fixture = FsRegistryFixture::new(500, manifest_and_tag_kinds()).await;

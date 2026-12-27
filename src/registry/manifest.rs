@@ -1277,7 +1277,7 @@ impl Registry {
         // content digest, the LWW tie-break compares it on equal timestamps,
         // and the immutability check below needs it to tell an overwrite from
         // a re-push of what the tag already holds.
-        let digest = Digest::sha256_of_bytes(&request_body);
+        let digest = pushed_digest(&reference, &request_body)?;
 
         // A by-tag push writes the path tag; a by-digest push writes only the
         // `?tag=` params. Checked before the events, so a refused push emits
@@ -5503,35 +5503,40 @@ mod tests {
     /// immutable tag, and may not point it somewhere else afterwards.
     #[tokio::test]
     async fn a_by_digest_push_may_create_an_immutable_tag_but_not_move_it() {
-        let test_case = FSRegistryTestCase::with_immutable_tags();
-        let registry = test_case.registry();
-        let namespace = Namespace::try_new("test-repo/app").unwrap();
+        for algorithm in [Algorithm::Sha256, Algorithm::Sha512] {
+            let test_case = FSRegistryTestCase::with_immutable_tags();
+            let registry = test_case.registry();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
-        let push = async |body: &'static [u8]| {
-            registry
-                .handle_put_manifest(
-                    None,
-                    PutManifestRequest {
-                        namespace: namespace.clone(),
-                        reference: Reference::Digest(Digest::sha256_of_bytes(body)),
-                        content_type: Some(MediaType::oci_manifest()),
-                        tags: vec![Tag::try_new("v1.0.0").unwrap()],
-                        source_ts: None,
-                    },
-                    Cursor::new(body.to_vec()),
-                )
+            let push = async |body: &'static [u8]| {
+                registry
+                    .handle_put_manifest(
+                        None,
+                        PutManifestRequest {
+                            namespace: namespace.clone(),
+                            reference: Reference::Digest(Digest::from_bytes(algorithm, body)),
+                            content_type: Some(MediaType::oci_manifest()),
+                            tags: vec![Tag::try_new("v1.0.0").unwrap()],
+                            source_ts: None,
+                        },
+                        Cursor::new(body.to_vec()),
+                    )
+                    .await
+            };
+
+            push(RELEASE)
                 .await
-        };
+                .expect("a `?tag=` creating an immutable tag must succeed");
+            push(RELEASE)
+                .await
+                .expect("a re-push of what the tag already holds moves nothing");
 
-        push(RELEASE)
-            .await
-            .expect("a `?tag=` creating an immutable tag must succeed");
-
-        let result = push(REBUILD).await;
-        assert!(
-            matches!(result, Err(Error::Conflict(_))),
-            "a `?tag=` moving an immutable tag must be refused, got: {result:?}"
-        );
+            let result = push(REBUILD).await;
+            assert!(
+                matches!(result, Err(Error::Conflict(_))),
+                "a `?tag=` moving an immutable tag must be refused, got: {result:?}"
+            );
+        }
     }
 
     /// Of first pushes racing on an immutable tag, the claim admits one. With

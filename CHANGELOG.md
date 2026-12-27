@@ -90,6 +90,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Deleting a manifest page keeps its "Could not delete N of M manifests" banner when it returns to the namespace.
 - A failed "Load more" shows its error above the repositories or pull history already loaded instead of replacing them.
 - A `GET` of a manifest whose stored body is gone answers `MANIFEST_UNKNOWN`, as its `HEAD` does, instead of `BLOB_UNKNOWN`.
+- A manifest push by sha512 digest names that digest in its webhook events, and re-pushing it onto the immutable tag that already holds it succeeds instead of answering `409`.
+- A manifest push whose body does not match its digest fails before Angos sends its webhook events.
 
 ### Security
 
