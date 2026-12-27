@@ -51,28 +51,60 @@ pub fn record_reconcile_outcome(outcome: &str) {
 /// only coalesces not-yet-claimed jobs, so a write landing mid-push enqueues its
 /// own job instead of being dropped.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "ReplicationTargetFields", into = "ReplicationTargetFields")]
 pub struct ReplicationTarget {
     /// Local identifier of the target downstream (selects the `RegistryClient`).
     pub downstream: String,
     pub namespace: Namespace,
-    /// Tag bound to the digest, when the change is tag-scoped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag: Option<Tag>,
-    /// Informational for a tag-scoped job, authoritative for a tag-less one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<Digest>,
+    pub reference: Reference,
     /// Event instant carried for receiver-side last-writer-wins.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ts: Option<DateTime<Utc>>,
 }
 
-impl ReplicationTarget {
-    /// The tag when set, else the digest.
-    pub fn reference(&self) -> Option<Reference> {
-        match (&self.tag, &self.digest) {
-            (Some(tag), _) => Some(Reference::Tag(tag.clone())),
-            (None, Some(digest)) => Some(Reference::Digest(digest.clone())),
-            (None, None) => None,
+/// The fields the durable queue stores for a [`ReplicationTarget`].
+#[derive(Serialize, Deserialize)]
+struct ReplicationTargetFields {
+    downstream: String,
+    namespace: Namespace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<Tag>,
+    /// Read only without a `tag`: older versions store both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_ts: Option<DateTime<Utc>>,
+}
+
+impl TryFrom<ReplicationTargetFields> for ReplicationTarget {
+    type Error = String;
+
+    fn try_from(fields: ReplicationTargetFields) -> Result<Self, Self::Error> {
+        let reference = match (fields.tag, fields.digest) {
+            (Some(tag), _) => Reference::Tag(tag),
+            (None, Some(digest)) => Reference::Digest(digest),
+            (None, None) => return Err("a replication target needs a tag or a digest".to_string()),
+        };
+        Ok(Self {
+            downstream: fields.downstream,
+            namespace: fields.namespace,
+            reference,
+            source_ts: fields.source_ts,
+        })
+    }
+}
+
+impl From<ReplicationTarget> for ReplicationTargetFields {
+    fn from(target: ReplicationTarget) -> Self {
+        let (tag, digest) = match target.reference {
+            Reference::Tag(tag) => (Some(tag), None),
+            Reference::Digest(digest) => (None, Some(digest)),
+        };
+        Self {
+            downstream: target.downstream,
+            namespace: target.namespace,
+            tag,
+            digest,
+            source_ts: target.source_ts,
         }
     }
 }
@@ -118,14 +150,12 @@ impl ReplicationJob {
 /// event-path delete appends `@{source_ts}` to this key, the scrub prune delete
 /// keys on it bare.
 fn lock_key_base(op: &str, target: &ReplicationTarget) -> String {
-    let reference = target
-        .reference()
-        .map_or_default(|reference| reference.to_string());
     format!(
-        "{}.{op}.{}:{}:{reference}",
+        "{}.{op}.{}:{}:{}",
         Queue::Replication,
         target.downstream,
         target.namespace,
+        target.reference,
     )
 }
 
@@ -247,20 +277,16 @@ impl ReplicationJobHandler {
         namespace: &Namespace,
         target: &ReplicationTarget,
     ) -> Result<Option<(Digest, Option<DateTime<Utc>>)>, Error> {
-        let reference = target.reference().ok_or_else(|| {
-            Error::Execution(format!(
-                "tag-less push for '{namespace}' has no digest to resolve"
-            ))
-        })?;
+        let reference = &target.reference;
         match self
             .metadata_store
-            .read_link(namespace, &LinkKind::from(&reference))
+            .read_link(namespace, &LinkKind::from(reference))
             .await
         {
             // A content-addressed digest carries no local version timestamp.
             Ok(link) => Ok(Some(match reference {
                 Reference::Tag(_) => (link.target, link.created_at),
-                Reference::Digest(digest) => (digest, None),
+                Reference::Digest(digest) => (digest.clone(), None),
             })),
             Err(MetadataStoreError::NotFound) => Ok(None),
             Err(e) => Err(Error::Execution(format!(
@@ -300,11 +326,7 @@ impl ReplicationJobHandler {
         downstream_namespace: &Namespace,
     ) -> Result<(), Error> {
         let namespace = &target.namespace;
-        let reference = target.reference().ok_or_else(|| {
-            Error::Execution(format!(
-                "tag-less delete for '{namespace}' has no digest reference"
-            ))
-        })?;
+        let reference = &target.reference;
         // The push and delete jobs of one tag do not serialise, so a delete
         // retried after a re-push must not undo it.
         if self
@@ -323,7 +345,7 @@ impl ReplicationJobHandler {
             &downstream.registry_client,
             namespace,
             downstream_namespace,
-            &reference,
+            reference,
             subject,
             target.source_ts,
         )
@@ -344,8 +366,7 @@ impl ReplicationJobHandler {
         else {
             debug!(
                 namespace = %namespace,
-                tag = ?target.tag,
-                digest = ?target.digest,
+                reference = %target.reference,
                 "Push target no longer exists locally; treating as converged no-op"
             );
             return Ok(());
@@ -366,7 +387,7 @@ impl ReplicationJobHandler {
             source_ts,
             index_depth: 0,
         };
-        let outcome = pipeline::push_manifest(&ctx, &digest, target.tag.as_ref(), body)
+        let outcome = pipeline::push_manifest(&ctx, &digest, target.reference.as_tag(), body)
             .await
             .map_err(job_error)?;
         Self::record_success(&target.downstream, outcome);

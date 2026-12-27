@@ -578,7 +578,7 @@ async fn fresh_local_tag_push_enqueues_replication_job() {
     let target = payload.target();
     assert_eq!(target.downstream, "eu-region");
     assert_eq!(target.namespace, REPLICATION_REPO);
-    assert_eq!(target.tag.as_deref(), Some("latest"));
+    assert_eq!(target.reference.to_string(), "latest");
     assert_eq!(payload.kind(), REPLICATION_PUSH_MANIFEST_KIND);
     assert!(
         target.source_ts.is_some(),
@@ -631,7 +631,7 @@ async fn tag_delete_enqueues_replication_delete_job() {
 
     let payload = sole_pending_payload(&fixture.job_store).await;
     assert_eq!(payload.kind(), REPLICATION_DELETE_MANIFEST_KIND);
-    assert_eq!(payload.target().tag.as_deref(), Some("doomed"));
+    assert_eq!(payload.target().reference.to_string(), "doomed");
     assert_eq!(payload.target().namespace, REPLICATION_REPO);
 }
 
@@ -679,7 +679,7 @@ async fn retention_delete_mirrors_only_to_prune_downstreams() {
     let payload = sole_pending_payload(&fixture.job_store).await;
     assert_eq!(payload.target().downstream, "mirror");
     assert_eq!(payload.kind(), REPLICATION_DELETE_MANIFEST_KIND);
-    assert_eq!(payload.target().tag.as_deref(), Some("expired"));
+    assert_eq!(payload.target().reference.to_string(), "expired");
 }
 
 #[tokio::test]

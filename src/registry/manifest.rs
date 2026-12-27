@@ -1404,11 +1404,16 @@ impl Registry {
         // propagates verbatim: re-stamping `now()` would let the bounced delete
         // outrank (and destroy) a recreate that landed in between.
         let source_ts = source_ts.unwrap_or_else(Utc::now);
-        let (is_push, tag, digest, subject) = match target {
-            DispatchTarget::Push { tag, digest } => (true, tag, Some(digest), None),
-            DispatchTarget::TagDelete { tag } => (false, Some(tag), None, None),
+        let (is_push, reference, subject) = match target {
+            DispatchTarget::Push { tag: None, digest } => {
+                (true, Reference::Digest(digest.clone()), None)
+            }
+            DispatchTarget::Push { tag: Some(tag), .. } => {
+                (true, Reference::Tag(tag.clone()), None)
+            }
+            DispatchTarget::TagDelete { tag } => (false, Reference::Tag(tag.clone()), None),
             DispatchTarget::DigestDelete { digest, subject } => {
-                (false, None, Some(digest), subject)
+                (false, Reference::Digest(digest.clone()), subject)
             }
         };
 
@@ -1421,8 +1426,7 @@ impl Registry {
                 let job_target = ReplicationTarget {
                     downstream: downstream.name.clone(),
                     namespace: namespace.clone(),
-                    tag: tag.cloned(),
-                    digest: digest.cloned(),
+                    reference: reference.clone(),
                     source_ts: Some(source_ts),
                 };
                 let payload = if is_push {
@@ -5184,7 +5188,7 @@ mod tests {
                 .await;
         }
 
-        /// The payload carries the correct downstream/namespace/tag/digest/kind and
+        /// The payload carries the correct downstream/namespace/tag/kind and
         /// a populated `source_ts`.
         #[tokio::test]
         async fn dispatch_replication_payload_is_well_formed() {
@@ -5197,11 +5201,7 @@ mod tests {
             let target = payload.target();
             assert_eq!(target.downstream, DOWNSTREAM);
             assert_eq!(target.namespace, NAMESPACE);
-            assert_eq!(target.tag.as_deref(), Some("v1"));
-            assert_eq!(
-                target.digest.as_ref().map(ToString::to_string).as_deref(),
-                Some(SAMPLE_DIGEST)
-            );
+            assert_eq!(target.reference.to_string(), "v1");
             assert_eq!(payload.kind(), REPLICATION_PUSH_MANIFEST_KIND);
             assert!(
                 target.source_ts.is_some(),

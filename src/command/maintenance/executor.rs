@@ -481,14 +481,13 @@ impl Executor {
                 downstream,
                 namespace,
                 tag,
-                digest,
+                ..
             } => {
                 let job = ReplicationJob::Push {
                     target: ReplicationTarget {
                         downstream,
                         namespace,
-                        tag: Some(tag),
-                        digest: Some(digest),
+                        reference: Reference::Tag(tag),
                         source_ts: None,
                     },
                 };
@@ -507,8 +506,7 @@ impl Executor {
                     target: ReplicationTarget {
                         downstream,
                         namespace,
-                        tag: Some(tag),
-                        digest: None,
+                        reference: Reference::Tag(tag),
                         source_ts: Some(Utc::now()),
                     },
                     subject: None,
@@ -1695,8 +1693,7 @@ mod tests {
             target: ReplicationTarget {
                 downstream: "removed".to_string(),
                 namespace: Namespace::try_new("ns/app").unwrap(),
-                tag: Some(Tag::try_new("v1").unwrap()),
-                digest: None,
+                reference: Reference::Tag(Tag::try_new("v1").unwrap()),
                 source_ts: None,
             },
         };

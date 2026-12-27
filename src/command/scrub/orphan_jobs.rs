@@ -242,7 +242,7 @@ mod tests {
 
     use serde_json::json;
 
-    use angos_oci::{Namespace, Tag};
+    use angos_oci::{Namespace, Reference, Tag};
     use angos_oci_client::RegistryClient;
 
     use crate::cache_fill::{CACHE_FETCH_BLOB_KIND, CacheFetchBlobPayload};
@@ -345,8 +345,7 @@ mod tests {
             target: ReplicationTarget {
                 downstream: downstream.to_string(),
                 namespace: Namespace::try_new(namespace).unwrap(),
-                tag: Some(Tag::try_new("v1").unwrap()),
-                digest: None,
+                reference: Reference::Tag(Tag::try_new("v1").unwrap()),
                 source_ts: None,
             },
         }
