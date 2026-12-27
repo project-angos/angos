@@ -95,6 +95,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A pull-through cache refuses an upstream manifest whose body does not match its `Docker-Content-Digest`, and answers a blob `HEAD` with the digest the client asked for.
 - A pull-through cache stores a tag under the digest its upstream names, so it no longer fetches the tag again on every pull from an upstream that uses sha512.
 - The revision listing shows manifests that refer to each other, such as an index whose `subject` is one of its own children.
+- A single-request blob upload (`POST ?digest=`) that fails no longer leaves its upload session behind.
 
 ### Security
 

@@ -212,20 +212,25 @@ impl Registry {
             return Ok(StartUpload::Session(session));
         };
 
-        Ok(StartUpload::Completed(Box::new(
-            self.handle_complete_upload(
+        let completed = self
+            .handle_complete_upload(
                 actor,
                 CompleteUploadRequest {
-                    namespace: request.namespace,
-                    session_id: session.session_id,
+                    namespace: request.namespace.clone(),
+                    session_id: session.session_id.clone(),
                     digest,
                     content_range: None,
                     content_length: Some(content_length),
                 },
                 stream,
             )
-            .await?,
-        )))
+            .await;
+        if completed.is_err() {
+            // The client never learns this session's id, so it cannot resume it.
+            self.abort_upload_quietly(&request.namespace, &session.session_id)
+                .await;
+        }
+        Ok(StartUpload::Completed(Box::new(completed?)))
     }
 
     /// Starts a cross-repository blob mount from `source`, the namespace the
@@ -583,15 +588,18 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Cursor;
+    use std::io::{Cursor, Error as IoError, ErrorKind};
     use std::str::FromStr;
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures_util::{TryStreamExt, stream};
     use http::StatusCode;
     use http::header::{LOCATION, RANGE};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::join;
+    use tokio_util::io::StreamReader;
 
     use angos_oci::header::OCI_CHUNK_MIN_LENGTH;
     use angos_oci::http_range::ByteWindow;
@@ -1790,6 +1798,45 @@ mod tests {
                 "a body that hashes to something else must be refused, got {result:?}"
             );
             assert!(registry.blob_store.read(&claimed).await.is_err());
+        })
+        .await;
+    }
+
+    /// The client of a single POST never learns the session behind it, so a
+    /// body cut short must not leave one.
+    #[tokio::test]
+    async fn a_failed_single_post_upload_leaves_no_session() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let body = StreamReader::new(stream::iter([
+                Ok(Bytes::from_static(b"half of")),
+                Err(IoError::from(ErrorKind::ConnectionReset)),
+            ]));
+
+            let result = registry
+                .handle_start_upload(
+                    None,
+                    StartUploadRequest {
+                        namespace: namespace.clone(),
+                        digest_algorithm: None,
+                        target: Some(StartUploadTarget {
+                            digest: Digest::sha256_of_bytes(b"half of the body"),
+                            content_length: Some(16),
+                        }),
+                    },
+                    body,
+                )
+                .await;
+
+            assert!(result.is_err(), "a body cut short must fail the upload");
+            let sessions: Vec<UploadSessionId> = registry
+                .blob_store
+                .stream_uploads(namespace)
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(sessions.is_empty(), "left behind: {sessions:?}");
         })
         .await;
     }
