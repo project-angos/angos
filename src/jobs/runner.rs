@@ -16,11 +16,12 @@ use crate::jobs::store::{
 /// Floor on the wait for a backed-off job due at a known instant.
 const IDLE_POLL: Duration = Duration::from_secs(1);
 
-/// Ceiling on the wait between polls of an empty queue, before jitter.
+/// Ceiling on the wait between polls of a queue with no ready job, before
+/// jitter.
 pub const IDLE_POLL_CEILING: Duration = Duration::from_secs(15);
 
-/// Wait between polls of an empty queue. Each poll is a `LIST`, so the wait
-/// grows while the queue stays empty; this process's enqueues cut it short.
+/// Wait between polls of a queue with no ready job. Each poll is a `LIST`, so
+/// the wait grows while that lasts; this process's enqueues cut it short.
 const IDLE_BACKOFF: Backoff =
     Backoff::exponential(Duration::from_secs(1), IDLE_POLL_CEILING).with_jitter();
 
@@ -45,10 +46,9 @@ pub async fn claim_loop(
                     execute_one(consumer.as_ref(), handler.as_ref(), claimed).await;
                     continue;
                 }
-                Ok(idle) if idle.next_ready.is_some() => idle.idle_sleep(IDLE_POLL),
-                Ok(_) => {
+                Ok(idle) => {
                     empty_polls = empty_polls.saturating_add(1);
-                    IDLE_BACKOFF.delay(empty_polls - 1)
+                    idle.idle_sleep(IDLE_POLL, IDLE_BACKOFF.delay(empty_polls - 1))
                 }
             },
         };
@@ -135,7 +135,7 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use chrono::{TimeDelta, Utc};
+    use chrono::{DateTime, TimeDelta, Utc};
     use tempfile::TempDir;
     use tokio::spawn;
     use tokio::sync::Barrier;
@@ -308,9 +308,17 @@ mod tests {
         stop(&shutdown, tasks).await;
     }
 
+    /// Whether the queue is empty or its only job is due tomorrow.
     #[tokio::test(start_paused = true)]
     async fn idle_polls_back_off_find_a_peer_job_and_reset_on_a_claim() {
         metrics_provider::initialize_metrics();
+        for later in [None, Some(Utc::now() + TimeDelta::days(1))] {
+            find_a_peer_job(later).await;
+        }
+    }
+
+    /// The scenario over a queue that holds a job due at `later`, if any.
+    async fn find_a_peer_job(later: Option<DateTime<Utc>>) {
         let dir = TempDir::new().expect("temp dir");
         let log = PollLog::default();
         let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
@@ -325,6 +333,13 @@ mod tests {
         // A second store over the same backend stands in for another replica,
         // whose enqueue wakes nothing here.
         let peer = make_store(&dir);
+        if let Some(later) = later {
+            let envelope =
+                JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:later", &());
+            peer.enqueue_at(envelope.expect("envelope"), later)
+                .await
+                .expect("enqueue");
+        }
         let (ran, mut reports) = unbounded_channel();
         let handler = Arc::new(ReportingHandler { ran, barrier: None });
         let (shutdown, tasks) = spawn_loops(&store, &handler, 1);

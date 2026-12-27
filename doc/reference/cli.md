@@ -280,7 +280,7 @@ finish on the components they started with.
 | Option | Default | Description |
 |---|---|---|
 | `--queue <name>` | every configured queue | Queue to drain: `cache`, `replication` or `scan`. Repeatable; each queue runs its own worker pool sized by `max_concurrent_cache_jobs`, `max_concurrent_replication_jobs` or `max_concurrent_scan_jobs`. |
-| `--poll-interval <duration>` | `1s` | Minimum idle sleep between claim attempts. While the queue stays empty, the sleep doubles up to 15 seconds (or `--poll-interval` if it is larger), plus jitter. When the queue contains only backed-off envelopes, the worker extends the wait up to the soonest `not_before` (capped at 1 minute, or `--poll-interval` if it is larger). |
+| `--poll-interval <duration>` | `1s` | Minimum idle sleep between claim attempts. While the queue has no ready job, the sleep doubles up to 15 seconds (or `--poll-interval` if it is larger), plus jitter. A backed-off job that becomes ready sooner cuts the sleep short. |
 
 **Example:**
 

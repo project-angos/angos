@@ -73,6 +73,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `angos reconcile replication` with `prune = true` keeps the referrers fallback tags that replication writes on OCI 1.0 downstreams.
 - A hung downstream no longer stalls replication to the others: the server and each worker run at most half of `max_concurrent_replication_jobs` against one downstream, and a job finding its downstream at that limit waits a second without spending a run.
 - An idle `angos worker` backs off from `--poll-interval` to 15 seconds between polls of an empty queue, and stops at shutdown without finishing its wait.
+- A server or worker whose queue holds only jobs due later polls it as often as an empty one instead of waiting up to a minute, so a job that another process queues starts sooner.
 - A pull-through repository asks the upstream for every manifest type, whatever the client's `Accept` lists, so a client that accepts no index no longer caches a single-platform manifest under a multi-platform tag for everyone.
 - A pull-through cache miss records its pull, `GET` and `HEAD` alike, so `last_pulled_at` and `top_pulled` retention no longer delete an image pulled only once.
 - A pull of a cached mutable tag serves the cached copy when the upstream does not answer its check within 10 seconds, instead of waiting out the connect or read timeout.

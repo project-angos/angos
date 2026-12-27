@@ -572,16 +572,15 @@ pub struct ClaimOutcome {
 }
 
 impl ClaimOutcome {
-    /// How long to idle before the next `claim_one`: the soonest `not_before`,
-    /// clamped to `[poll_interval, max(poll_interval, 1 min)]` so the worker
-    /// still picks up newly-enqueued ready jobs promptly.
-    pub fn idle_sleep(&self, poll_interval: Duration) -> Duration {
-        let max_sleep = poll_interval.max(Duration::from_mins(1));
-        self.next_ready.map_or(poll_interval, |t| {
+    /// How long to idle before the next `claim_one`: until the soonest
+    /// `not_before`, from `poll_interval` to `empty`, the wait after a poll of an
+    /// empty queue, since another process may enqueue a ready job meanwhile.
+    pub fn idle_sleep(&self, poll_interval: Duration, empty: Duration) -> Duration {
+        self.next_ready.map_or(empty, |t| {
             (t - Utc::now())
                 .to_std()
                 .unwrap_or_default()
-                .clamp(poll_interval, max_sleep)
+                .clamp(poll_interval, empty)
         })
     }
 }
