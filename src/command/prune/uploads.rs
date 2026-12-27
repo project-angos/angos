@@ -161,16 +161,13 @@ async fn sweep_one_ref(
     ctx: &RefSweep<'_>,
     key: &str,
     blob: &Digest,
-    namespace_raw: &str,
+    namespace: &Namespace,
 ) -> Result<(), Error> {
     match ctx.blob_store.size(blob).await {
         Ok(_) => return Ok(()),
         Err(RegistryError::BlobUnknown | RegistryError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
-    let Ok(namespace) = Namespace::try_new(namespace_raw) else {
-        return Ok(());
-    };
     // A key with no timestamp is kept rather than raced against an upload that
     // granted before its bytes landed; a gone key is already revoked.
     let store = ctx.metadata_store.object_store().as_ref();
@@ -185,13 +182,13 @@ async fn sweep_one_ref(
     warn!("prune: purging index entries for byteless blob '{blob}' in '{namespace}'");
     let links = ctx
         .metadata_store
-        .read_blob_index_namespace(&namespace, blob)
+        .read_blob_index_namespace(namespace, blob)
         .await?;
     for link in links {
         // The walked key's age gate does not cover its siblings: a fresh
         // `own` granted before its bytes land is normal, so each entry is
         // gated on its own reference key, a gone one reading as old.
-        let entry_key = blob.blob_ref_path(&namespace, &link);
+        let entry_key = blob.blob_ref_path(namespace, &link);
         if object_younger_than_grace(store, &entry_key, ctx.window_secs)
             .await
             .map_err(RegistryError::from)?
@@ -437,7 +434,7 @@ mod tests {
                 sink: &sink,
             };
             let walked = ghost.blob_ref_path(&namespace, &stale);
-            sweep_one_ref(&ctx, &walked, &ghost, namespace.as_ref())
+            sweep_one_ref(&ctx, &walked, &ghost, &namespace)
                 .await
                 .unwrap();
 

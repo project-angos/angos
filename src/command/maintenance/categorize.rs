@@ -28,11 +28,10 @@ pub enum KeyCategory {
     /// store): a layer's filesystem listing, derived from its blob.
     LayerListing,
     /// `v2/ref/{alg}/{prefix}/{hash}/{ns}!own` or `.../{ns}!r/{entry}`
-    /// (metadata store); the namespace is raw, its validity being a validation
-    /// concern.
+    /// (metadata store).
     BlobRef {
         digest: Digest,
-        namespace: String,
+        namespace: Namespace,
         link: LinkKind,
     },
     /// `v2/ns/{ns}!tag/{tag}!/{ord}.{kind}.{alg}.{hash}` (metadata store): one
@@ -233,13 +232,16 @@ fn categorize_ref(rest: &str) -> KeyCategory {
     let Some(digest) = parse_sharded(algorithm, prefix, hash) else {
         return KeyCategory::Unknown;
     };
-    match digest.parse_blob_ref(tail) {
-        Some((namespace, link)) => KeyCategory::BlobRef {
-            digest,
-            namespace,
-            link,
-        },
-        None => KeyCategory::Unknown,
+    let Some((namespace, link)) = digest.parse_blob_ref(tail) else {
+        return KeyCategory::Unknown;
+    };
+    let Ok(namespace) = Namespace::try_new(&namespace) else {
+        return KeyCategory::Unknown;
+    };
+    KeyCategory::BlobRef {
+        digest,
+        namespace,
+        link,
     }
 }
 
@@ -489,7 +491,7 @@ mod tests {
                 categorize(&digest_a().blob_ref_path(&namespace(), &link)),
                 KeyCategory::BlobRef {
                     digest: digest_a(),
-                    namespace: "org/app".to_string(),
+                    namespace: namespace(),
                     link: link.clone(),
                 },
                 "reference key for {link:?} must round-trip"
@@ -499,7 +501,7 @@ mod tests {
             categorize(&digest_a().blob_ref_own_path(&namespace())),
             KeyCategory::BlobRef {
                 digest: digest_a(),
-                namespace: "org/app".to_string(),
+                namespace: namespace(),
                 link: LinkKind::Blob(digest_a()),
             }
         );

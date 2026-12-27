@@ -589,6 +589,32 @@ async fn a_blob_whose_only_reference_dangles_is_reclaimed_in_one_run() {
     .await;
 }
 
+/// No namespace can hold a reference whose key names an invalid one, so it is
+/// quarantined and stops pinning its blob.
+#[tokio::test]
+async fn a_reference_naming_an_invalid_namespace_does_not_pin_its_blob() {
+    for_each_backend(async |test_case| {
+        let blob_store = test_case.blob_store();
+        let blob = put_blob_direct(&blob_store, b"pinned by an invalid name").await;
+        let key = format!("{}/UPPER-CASE!own", blob.blob_ref_dir());
+        test_case
+            .metadata_store()
+            .object_store()
+            .put(&key, Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+
+        scrub_apply(test_case).await;
+        scrub_apply(test_case).await;
+
+        assert!(
+            blob_store.size(&blob).await.is_err(),
+            "the blob must be reclaimed"
+        );
+    })
+    .await;
+}
+
 /// Blob GC reads one listing of the blob's reference directory, while the
 /// reference walk reaches those same keys through a whole-store scan. When the
 /// two disagree the listing must not win: a backend that drops a key from a

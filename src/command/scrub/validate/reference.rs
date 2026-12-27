@@ -4,7 +4,7 @@
 
 use std::hash::BuildHasher;
 
-use tracing::{debug, warn};
+use tracing::debug;
 
 use angos_oci::{Digest, Namespace};
 
@@ -21,14 +21,10 @@ impl Validator {
         &self,
         key: &str,
         digest: &Digest,
-        namespace_raw: &str,
+        namespace: &Namespace,
         link: LinkKind,
     ) -> Result<(), Error> {
-        let Ok(namespace) = Namespace::try_new(namespace_raw) else {
-            warn!("scrub: reference key '{key}' names invalid namespace '{namespace_raw}'");
-            return Ok(());
-        };
-        let dangling = self.ref_dangling(key, digest, &namespace, &link).await;
+        let dangling = self.ref_dangling(key, digest, namespace, &link).await;
         // Witness for blob GC, an enumeration independent of the per-blob
         // listing, of every key this walk leaves in place.
         if !matches!(dangling, Ok(true)) {
@@ -37,7 +33,7 @@ impl Validator {
             return dangling.map(|_| ());
         }
         self.emit(Action::RemoveBlobIndexLink {
-            namespace,
+            namespace: namespace.clone(),
             blob: digest.clone(),
             link,
         })
