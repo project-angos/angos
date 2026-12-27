@@ -36,7 +36,7 @@ Before applying a cross-key repair, scrub confirms the inconsistency is settled 
 | Dangling references | Removes tags and revisions whose manifest neither store holds any more, and orphan referrer records |
 | Emptied namespaces | Removes the catalog index key of a namespace holding no revision or tag, so it leaves the admin listings; a namespace that gains content again is re-indexed by the push |
 | Invalid names | Deletes upload directories whose namespace violates the OCI grammar (nothing can address them) |
-| Corrupt content | Deletes job records and access entries whose content does not parse |
+| Corrupt content | Deletes job records, access entries and upload sessions whose content does not parse |
 | Orphan blobs | Reclaims blobs with no live references, past a grace period and fenced by a `v2/gc/` run marker at apply time |
 | Filesystem listings | Reclaims the listings of layers no image an index policy applies to uses, as `reconcile index` does; an image opened outside those repositories indexes again, except in a pull-through repository without an index policy |
 | Orphan jobs | Deletes queued jobs, pending or dead-lettered, whose downstream or repository is no longer configured; `reconcile` re-issues the work if the configuration returns |
@@ -93,7 +93,7 @@ These need an age threshold because a structural check cannot distinguish an in-
 On a store that keeps [blobs in place](../reference/configuration.md#in_place_blobs), the servers reclaim unused layers and end idle uploads while they serve, so storage no longer grows between two runs. The bytes of a layer go once no manifest has used it for `gc_window_secs` plus four times the longest request: about 28 hours with the defaults. Keep both commands scheduled. They keep the duties above, with these differences:
 
 - **Scrub audits what the servers rely on.** It removes what crashes and incomplete backups leave: holds whose bytes are gone, marks and announcements nobody came back to, records of manifests that no longer exist. It also records again what a stored manifest uses.
-- **Scrub hands to the servers what may go.** It queues a job for each layer that no manifest uses and for bytes that nothing holds, and a server checks them again before it deletes anything. `--dry-run` lists them as `have the collector release` and `have the collector delete the bytes`. The bytes go once a server has run the jobs, so a second scrub right after the first can list some of them again.
+- **Scrub hands to the servers what may go.** It queues a job for each layer that no manifest uses and for bytes that nothing holds, and a server checks them again before it deletes anything. `--dry-run` lists each of them on a line that starts with `have the collector`. The bytes go once a server has run the jobs, so a second scrub right after the first can list some of them again.
 - **Run scrub once after the switch.** It finds the layers of manifests that an earlier version deleted, which no server looks at by itself.
 - **Prune leaves unused layers alone.** [`gc_window_secs`](../reference/configuration.md#global-options-global) decides how long they stay, whatever `-u` and the retention policies say. Retention policies still delete tags and manifests, whose layers the servers then free.
 - **Prune leaves the uploads that began after the switch to the servers.** It still deletes those that began before, and aborts the S3 multipart uploads that no session names any more.
@@ -271,8 +271,8 @@ See [Configure Retention Policies](configure-retention-policies.md) for detailed
 | Blob | `scrub`: not referenced by any manifest |
 | Upload | `prune`: broken session or older than the `-u` window |
 | Grant-only blob | `prune`: no manifest reference, past the `-u` window, and no retention rule keeps it |
-| Queued job | `prune`: downstream or repository not configured |
-| Corrupt object | `scrub`: content does not parse (job record, access entry) |
+| Queued job | `scrub`: downstream or repository not configured |
+| Corrupt object | `scrub`: content does not parse (job record, access entry, upload session) |
 | Unrecognized key | `scrub`: quarantined to `_lost_and_found/` |
 | Whole namespace | `prune`: not owned by any configured `[repository]` (revisions, tags, in-flight uploads, plus the namespace's blob-ownership grants) |
 

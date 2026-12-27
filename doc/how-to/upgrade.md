@@ -1094,7 +1094,10 @@ Angos now also stores the body of each manifest it receives in the metadata
 store, and answers a download by digest from there, in one request fewer for the
 client. `enable_manifest_redirect` has no effect on these manifests: it only
 allows a redirect to the ones that older versions stored. The metadata store
-grows by the size of each manifest, a few kilobytes. No action is required.
+grows by the size of each manifest, a few kilobytes. A pull by tag of a manifest
+that an older version stored makes three storage calls in a row, one more than
+before, until you push the manifest again: with an S3 store that takes 100 ms a
+call, 0.3 s instead of 0.2 s. No action is required.
 
 ### Scanner Tokens Are Required (Breaking Change)
 
