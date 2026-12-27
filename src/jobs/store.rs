@@ -592,7 +592,7 @@ impl JobStore {
     /// structured-log tag (empty for producer-only instances) and `claim_mode`
     /// comes from [`ensure_claim_support`].
     pub fn new(metadata_store: &MetadataStore, worker_id: &str, claim_mode: ClaimMode) -> Self {
-        Self::with_retry_policy(
+        Self::new_with_config(
             metadata_store,
             worker_id,
             claim_mode,
@@ -602,7 +602,7 @@ impl JobStore {
 
     /// [`Self::new`] with the operator-configured retry budget, backoff bounds
     /// and claim lease.
-    pub fn with_retry_policy(
+    pub fn new_with_config(
         metadata_store: &MetadataStore,
         worker_id: &str,
         claim_mode: ClaimMode,

@@ -1382,7 +1382,7 @@ async fn a_job_whose_worker_keeps_dying_dead_letters() {
                 retry_backoff_max_ms: 0,
                 ..JobQueueConfig::default()
             };
-            let store = JobStore::with_retry_policy(&metadata_store, "test-worker", mode, &retry);
+            let store = JobStore::new_with_config(&metadata_store, "test-worker", mode, &retry);
             store
                 .enqueue(dummy_envelope("cache.ns:sha256:crash"))
                 .await
@@ -1761,7 +1761,7 @@ async fn complete_cleanup_failure_fails_over_to_retry() {
 async fn claim_ttl_knob_stamps_the_claim_lease() {
     metrics_provider::initialize_metrics();
     let (raw, _dir) = fs_store();
-    let store = Arc::new(JobStore::with_retry_policy(
+    let store = Arc::new(JobStore::new_with_config(
         &metadata_store_over(raw.clone()),
         "test-worker",
         ClaimMode::Atomic,

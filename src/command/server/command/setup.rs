@@ -177,7 +177,7 @@ pub async fn build_registry(
     let (job_store, depth_refresh, mut claim_pools) =
         if let Some(jq_config) = &config.global.job_queue {
             let claim_mode = ensure_claim_support(&metadata_store).await?;
-            let job_store = Arc::new(JobStore::with_retry_policy(
+            let job_store = Arc::new(JobStore::new_with_config(
                 &metadata_store,
                 "server",
                 claim_mode,
