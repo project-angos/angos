@@ -262,6 +262,7 @@ impl MetadataStore {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -750,6 +751,44 @@ mod tests {
                 .is_some_and(|links| links.contains(&link)),
             "the keys the run swept must be written again"
         );
+    }
+
+    /// A collector that judged the digest before its bytes landed may still
+    /// delete them, so a fresh upload must not report them stored.
+    #[tokio::test]
+    async fn a_fresh_promotion_fails_closed_while_a_run_covers_it() {
+        let case = FSRegistryTestCase::new();
+        let store = case.metadata_store();
+        let blob_store = case.blob_store();
+        let namespace = Namespace::try_new("gc-fresh").unwrap();
+        let content = b"fresh bytes under a collector run";
+        let digest = Digest::sha256_of_bytes(content);
+        let session_id = UploadSessionId::generate();
+        let session = blob_store
+            .create_upload(&namespace, &session_id, None)
+            .await
+            .unwrap();
+        let (_, size) = blob_store
+            .write_upload(
+                &namespace,
+                &session_id,
+                session,
+                Box::new(Cursor::new(content.to_vec())),
+                Some(content.len() as u64),
+                Algorithm::Sha256,
+            )
+            .await
+            .unwrap();
+        let claim = store.gc_claim(&digest, &digest).await.unwrap();
+
+        let result =
+            promote_and_grant(&blob_store, &store, &namespace, &session_id, &digest, size).await;
+
+        assert!(
+            matches!(result, Err(Error::ReclamationInProgress(_))),
+            "got: {result:?}"
+        );
+        store.gc_release(claim).await.unwrap();
     }
 
     /// The marker's TTL is clamped, so a grace period no chrono duration can hold

@@ -11,9 +11,9 @@ use crate::registry::blob_store::BlobStore;
 use crate::registry::metadata_store::MetadataStore;
 
 /// Promote the upload session's staged bytes to the canonical blob path and
-/// grant `namespace` its reference. No lock is needed: fresh bytes and a fresh
-/// `own` key sit inside the collector's grace period, and both steps are
-/// idempotent. A success leaves no session behind: its bytes are promoted, or
+/// grant `namespace` its reference. No lock is needed: both steps are
+/// idempotent, and the guarded grant sees a collector that judged the digest
+/// before the bytes landed. A success leaves no session behind: its bytes are promoted, or
 /// discarded when the blob is already stored.
 pub async fn promote_and_grant(
     blob_store: &BlobStore,
@@ -23,6 +23,8 @@ pub async fn promote_and_grant(
     digest: &Digest,
     hashed_size: u64,
 ) -> Result<(), Error> {
+    let reclaimed =
+        || Error::ReclamationInProgress("blob reclamation in progress; retry".to_string());
     match blob_store.size(digest).await {
         Ok(_) => {
             // The bytes may be old, so the guarded grant catches a mid-flight
@@ -35,11 +37,7 @@ pub async fn promote_and_grant(
                     return Ok(());
                 }
                 GrantOutcome::BytesAbsent => {}
-                GrantOutcome::ReclaimBlocked => {
-                    return Err(Error::ReclamationInProgress(
-                        "blob reclamation in progress; retry".to_string(),
-                    ));
-                }
+                GrantOutcome::ReclaimBlocked => return Err(reclaimed()),
             }
         }
         Err(Error::BlobUnknown | Error::NotFound) => {}
@@ -48,7 +46,10 @@ pub async fn promote_and_grant(
     blob_store
         .complete_upload(namespace, session_key, digest, hashed_size)
         .await?;
-    metadata_store.grant(namespace, digest).await
+    match grant_existing(blob_store, metadata_store, namespace, digest).await? {
+        GrantOutcome::Granted => Ok(()),
+        GrantOutcome::BytesAbsent | GrantOutcome::ReclaimBlocked => Err(reclaimed()),
+    }
 }
 
 /// Outcome of a guarded grant against pre-existing bytes.
