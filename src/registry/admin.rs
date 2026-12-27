@@ -285,6 +285,19 @@ fn page_range(total: usize, page: PageRequest) -> (Range<usize>, Option<u32>) {
     (start..end, next)
 }
 
+/// `top` and the revisions it holds that `seen` lacks, in serving order.
+fn reach(holds: &[Vec<usize>], top: usize, seen: &mut HashSet<usize>) -> Vec<usize> {
+    let mut reached = Vec::new();
+    let mut pending = vec![top];
+    while let Some(index) = pending.pop() {
+        if seen.insert(index) {
+            reached.push(index);
+            pending.extend(holds[index].iter().rev());
+        }
+    }
+    reached
+}
+
 /// Which of `inputs.revisions` a listing serves, in order, with the top-level
 /// count and the next page's offset. A top-level revision is one no other
 /// holds, as the web UI nests them: each selected one is followed by what it
@@ -341,6 +354,18 @@ fn select_revisions(
             let mut tops: Vec<usize> = (0..revisions.len())
                 .filter(|index| !held.contains(index))
                 .collect();
+            // Revisions holding each other in a cycle are all held, so the
+            // first of a cycle no top-level revision reaches stands for it.
+            let mut seen = HashSet::new();
+            for &top in &tops {
+                reach(&holds, top, &mut seen);
+            }
+            for index in 0..revisions.len() {
+                if !reach(&holds, index, &mut seen).is_empty() {
+                    tops.push(index);
+                }
+            }
+            tops.sort_unstable();
             let first_tag = |index: usize| {
                 inputs
                     .digest_to_tags
@@ -366,13 +391,7 @@ fn select_revisions(
     let mut served = Vec::new();
     let mut seen = HashSet::new();
     for top in tops {
-        let mut pending = vec![top];
-        while let Some(index) = pending.pop() {
-            if seen.insert(index) {
-                served.push(index);
-                pending.extend(holds[index].iter().rev());
-            }
-        }
+        served.extend(reach(&holds, top, &mut seen));
     }
     (served, total, next)
 }
@@ -1735,6 +1754,37 @@ mod tests {
             select_revisions(&inputs, &RevisionSelection::Digest(child)),
             (vec![1, 2], 1, None),
             "a held revision is served on its own, with what it holds"
+        );
+    }
+
+    /// An index whose subject is its own child holds the child and is held by
+    /// it, and both must still be listed.
+    #[test]
+    fn select_revisions_lists_revisions_holding_each_other() {
+        let (top, child, index) = (digest("1"), digest("2"), digest("3"));
+        let inputs = ListingInputs {
+            revisions: vec![top, child.clone(), index.clone()],
+            digest_to_tags: HashMap::new(),
+            referrers_by_subject: HashMap::from([(child.clone(), vec![index.clone()])]),
+            analyses: HashMap::from([(
+                index,
+                Arc::new(ManifestAnalysis {
+                    parent_links: vec![(child, None)],
+                    referrer_candidates: Vec::new(),
+                    in_toto_predicate: None,
+                    body_len: 0,
+                }),
+            )]),
+        };
+        let selection = RevisionSelection::Page {
+            sort: RevisionSort::Digest,
+            order: SortOrder::Asc,
+            page: PageRequest::default(),
+        };
+
+        assert_eq!(
+            select_revisions(&inputs, &selection),
+            (vec![0, 1, 2], 2, None)
         );
     }
 

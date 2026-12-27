@@ -94,6 +94,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A manifest push whose body does not match its digest fails before Angos sends its webhook events.
 - A pull-through cache refuses an upstream manifest whose body does not match its `Docker-Content-Digest`, and answers a blob `HEAD` with the digest the client asked for.
 - A pull-through cache stores a tag under the digest its upstream names, so it no longer fetches the tag again on every pull from an upstream that uses sha512.
+- The revision listing shows manifests that refer to each other, such as an index whose `subject` is one of its own children.
 
 ### Security
 
