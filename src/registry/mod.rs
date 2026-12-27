@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{instrument, warn};
 
 pub mod admin;
@@ -11,22 +11,15 @@ mod angos_extension;
 pub mod blob;
 pub mod blob_ownership;
 pub mod blob_store;
-pub mod collector;
 pub mod content_discovery;
 mod error;
 #[cfg(test)]
 mod event_emission_tests;
-pub mod holding;
-#[cfg(test)]
-mod in_place_tests;
-#[cfg(test)]
-mod interrupted_upload_tests;
 pub mod keys;
 pub mod layers;
 pub mod manifest;
 pub mod metadata_store;
 pub mod pagination;
-pub mod push;
 pub mod repository;
 pub mod repository_resolver;
 pub mod s3_connection;
@@ -46,7 +39,6 @@ use crate::jobs::store::{Error as JobError, JobEnvelope, JobStore};
 use crate::metrics_provider::metrics_provider;
 use crate::registry::admin::ManifestAnalysis;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::collector::Collector;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
 pub use error::Error;
@@ -68,8 +60,7 @@ pub struct RegistryConfig {
     /// push. `subject` references and pull-through cache-fill writes are exempt
     /// either way.
     pub validate_manifest_references: bool,
-    /// Concurrent reads an admin listing, or a scan job finding an image's
-    /// reports, keeps in flight.
+    /// Concurrent reads an admin listing keeps in flight per request.
     pub listing_read_concurrency: NonZeroUsize,
     /// Manifests whose analysis the revision listing keeps in memory.
     pub revision_cache_entries: NonZeroUsize,
@@ -110,16 +101,13 @@ impl RegistryConfig {
 }
 
 /// One lock per manifest a pull-through miss or refresh is fetching.
-type ManifestFetches = Mutex<HashMap<(Namespace, Reference), Weak<Mutex<()>>>>;
+type ManifestFetches = AsyncMutex<HashMap<(Namespace, Reference), Weak<AsyncMutex<()>>>>;
 
 pub struct Registry {
     blob_store: Arc<BlobStore>,
     metadata_store: Arc<MetadataStore>,
     resolver: Arc<RepositoryResolver>,
     config: RegistryConfig,
-    /// What gives and takes back the grants of the in-place layout. Requests
-    /// queue its steps, whoever runs them.
-    collector: Collector,
     /// The revision listing's manifest analyses, keyed by digest.
     manifest_analyses: Mutex<HashMap<Digest, Arc<ManifestAnalysis>>>,
     /// Where a flood of gzipped-layer reads queues instead of taking every
@@ -185,11 +173,6 @@ impl Registry {
         self.config.blob_stream_frame_size
     }
 
-    #[must_use]
-    pub fn listing_read_concurrency(&self) -> NonZeroUsize {
-        self.config.listing_read_concurrency
-    }
-
     #[instrument(skip(blob_store, metadata_store, resolver, config))]
     pub fn new(
         blob_store: Arc<BlobStore>,
@@ -197,20 +180,14 @@ impl Registry {
         resolver: Arc<RepositoryResolver>,
         config: RegistryConfig,
     ) -> Arc<Self> {
-        let collector = Collector::new(
-            blob_store.clone(),
-            metadata_store.clone(),
-            config.job_queue.clone(),
-        );
         Arc::new(Self {
             blob_store,
             metadata_store,
             resolver,
             config,
-            collector,
             manifest_analyses: Mutex::new(HashMap::new()),
             decodes: Arc::new(Semaphore::new(layers::CONCURRENT_DECODES)),
-            manifest_fetches: Mutex::default(),
+            manifest_fetches: AsyncMutex::default(),
         })
     }
 
@@ -325,7 +302,7 @@ mod immutable_tag_tests {
 
     use angos_oci::{Digest, Namespace, Reference, Tag};
     use angos_storage::ObjectStore;
-    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
+    use angos_storage::fs::Backend as StorageFsBackend;
 
     use crate::configuration::RegexPattern;
     use crate::registry::blob_store::BlobStore;
@@ -352,13 +329,12 @@ mod immutable_tag_tests {
         repositories.insert("myrepo".to_string(), repository);
 
         let dir = TempDir::new().expect("temp dir");
-        let object: Arc<dyn ObjectStore> =
-            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
+        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
         let metadata_store = metadata_store_over(object.clone());
         let registry = Registry::new(
             Arc::new(BlobStore::new(object, None)),
             metadata_store.clone(),
-            Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).expect("test resolver")),
+            Arc::new(RepositoryResolver::new(Arc::new(repositories)).expect("test resolver")),
             RegistryConfig {
                 global_immutable_tags,
                 global_immutable_tags_exclusions: patterns(global_exclusions),
@@ -376,11 +352,11 @@ mod immutable_tag_tests {
     }
 
     fn repository_of(registry: &Registry) -> Option<&Repository> {
-        registry.repository_for_namespace(&Namespace::try_new("myrepo/app").unwrap())
+        registry.repository_for_namespace(&Namespace::new("myrepo/app").unwrap())
     }
 
     fn tag(name: &str) -> Tag {
-        Tag::try_new(name).unwrap()
+        Tag::new(name).unwrap()
     }
 
     #[tokio::test]

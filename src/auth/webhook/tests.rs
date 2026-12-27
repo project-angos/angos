@@ -106,8 +106,8 @@ fn test_build_headers() {
     let (parts, ()) = request.into_parts();
 
     let action = Action::GetManifest {
-        namespace: Namespace::try_new("test-namespace").unwrap(),
-        reference: Reference::Tag(Tag::try_new("latest").unwrap()),
+        namespace: Namespace::new("test-namespace").unwrap(),
+        reference: Reference::Tag(Tag::new("latest").unwrap()),
     };
 
     let mut identity = ClientIdentity::new(None);
@@ -149,7 +149,7 @@ fn test_build_headers_optional_and_multi_valued_fields() {
     let (parts, ()) = request.into_parts();
 
     let action = Action::GetBlob {
-        namespace: Namespace::try_new("ns").unwrap(),
+        namespace: Namespace::new("ns").unwrap(),
         digest: "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             .parse()
             .unwrap(),
@@ -192,20 +192,17 @@ fn a_manifest_push_names_every_tag_it_creates() {
         .parse()
         .unwrap();
     for (target, expected) in [
-        (
-            ManifestPutTarget::Tag(Tag::try_new("v1").unwrap()),
-            vec!["v1"],
-        ),
+        (ManifestPutTarget::Tag(Tag::new("v1").unwrap()), vec!["v1"]),
         (
             ManifestPutTarget::Digest {
                 digest,
-                tags: vec![Tag::try_new("prod").unwrap(), Tag::try_new("v1").unwrap()],
+                tags: vec![Tag::new("prod").unwrap(), Tag::new("v1").unwrap()],
             },
             vec!["prod", "v1"],
         ),
     ] {
         let action = Action::PutManifest {
-            namespace: Namespace::try_new("ns").unwrap(),
+            namespace: Namespace::new("ns").unwrap(),
             target,
         };
         let parts = parts_with_uri("https://example.com/v2/ns/manifests/v1");

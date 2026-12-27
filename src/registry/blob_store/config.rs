@@ -12,7 +12,7 @@ use serde::Deserialize;
 use angos_s3_client::{
     Backend as S3HttpBackend, BackendConfig as S3TransportConfig, Error as S3ClientError,
 };
-use angos_storage::fs::{Backend as StorageFsBackend, Durability};
+use angos_storage::fs::Backend as StorageFsBackend;
 use angos_storage::s3::{Backend as StorageS3Backend, DEFAULT_RANGE_CONCURRENCY};
 use angos_storage::{ObjectStore, PresignedStore};
 
@@ -25,18 +25,6 @@ pub struct FsBackendConfig {
     pub root_dir: PathBuf,
     #[serde(default)]
     pub sync_to_disk: bool,
-}
-
-impl FsBackendConfig {
-    /// The object store these settings describe, for blobs or metadata.
-    pub fn build(&self) -> StorageFsBackend {
-        let durability = if self.sync_to_disk {
-            Durability::Fsync
-        } else {
-            Durability::Buffered
-        };
-        StorageFsBackend::new(&self.root_dir, durability)
-    }
 }
 
 /// An S3-backed store, for blobs or metadata. Connection fields are required
@@ -65,7 +53,7 @@ impl S3BackendConfig {
             circuit_breaker_cooldown_secs: self.transport.circuit_breaker_cooldown_secs,
             ..self.connection.to_client_config()
         };
-        let http = S3HttpBackend::try_new(&transport)?;
+        let http = S3HttpBackend::new(&transport)?;
         Ok(StorageS3Backend::builder(Arc::new(http))
             .part_size(self.transport.multipart_part_size.as_u64())
             .uniform_parts(self.transport.multipart_uniform_parts)
@@ -130,7 +118,8 @@ impl BlobStoreConfig {
     pub fn build_backend(&self) -> Result<BlobStore, Error> {
         match self {
             BlobStoreConfig::FS(config) => {
-                let object: Arc<dyn ObjectStore> = Arc::new(config.build());
+                let object: Arc<dyn ObjectStore> =
+                    Arc::new(StorageFsBackend::new(&config.root_dir, config.sync_to_disk));
                 Ok(BlobStore::new(object, None))
             }
             BlobStoreConfig::S3(config) => {
@@ -151,8 +140,6 @@ mod tests {
     use angos_oci::Digest;
     use angos_secret::Secret;
 
-    use crate::registry::keys::Placement;
-
     use super::*;
 
     #[tokio::test]
@@ -165,7 +152,7 @@ mod tests {
         let backend = config.build_backend().unwrap();
         assert_eq!(
             backend
-                .presigned_url_at(&Digest::sha256_of_bytes(b"blob"), Placement::Digest, None)
+                .presigned_url(&Digest::sha256_of_bytes(b"blob"), None)
                 .await
                 .unwrap(),
             None,
@@ -189,7 +176,7 @@ mod tests {
         let backend = config.build_backend().unwrap();
         assert!(
             backend
-                .presigned_url_at(&Digest::sha256_of_bytes(b"blob"), Placement::Digest, None)
+                .presigned_url(&Digest::sha256_of_bytes(b"blob"), None)
                 .await
                 .unwrap()
                 .is_some(),

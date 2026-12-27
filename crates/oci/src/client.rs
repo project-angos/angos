@@ -107,7 +107,7 @@ mod tests {
     const BASE: &str = "https://example.com";
 
     fn namespace() -> Namespace {
-        Namespace::try_new("repo").unwrap()
+        Namespace::new("repo").unwrap()
     }
 
     #[test]
@@ -117,7 +117,7 @@ mod tests {
             manifest_path(
                 BASE,
                 &namespace(),
-                &Reference::Tag(Tag::try_new("latest").unwrap())
+                &Reference::Tag(Tag::new("latest").unwrap())
             ),
             "https://example.com/v2/repo/manifests/latest"
         );
@@ -167,7 +167,7 @@ mod tests {
                 namespace: namespace(),
                 digest: digest.clone(),
                 artifact_type: Some(
-                    MediaType::try_new("application/vnd.example.sbom.v1+json").unwrap(),
+                    MediaType::new("application/vnd.example.sbom.v1+json").unwrap(),
                 ),
                 last: Some("sha256:beef".to_string()),
             },

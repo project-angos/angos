@@ -10,7 +10,7 @@ pub use config::ScannerConfig;
 pub use tool::Scanner;
 
 use std::convert::Infallible;
-use std::io::Error as IoError;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,6 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::spawn;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
@@ -52,7 +51,7 @@ pub enum Error {
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
-    Io(#[from] IoError),
+    Io(#[from] io::Error),
     #[error("scanner '{scanner}' failed: {message}")]
     Scanner {
         scanner: &'static str,
@@ -128,7 +127,7 @@ pub async fn run(options: &Options, config: Option<ScannerConfig>) -> Result<(),
     });
     if service.scanner.owns_database() {
         update_database(&service).await?;
-        spawn(refresh_database(service.clone()));
+        tokio::spawn(refresh_database(service.clone()));
     }
     let address = format!("{}:{}", config.bind_address, config.port);
     let address: SocketAddr = address
@@ -151,7 +150,7 @@ async fn serve(address: SocketAddr, service: Arc<Service>) -> Result<(), Error> 
                 continue;
             }
         };
-        spawn(serve_connection(stream, service.clone()));
+        tokio::spawn(serve_connection(stream, service.clone()));
     }
 }
 
@@ -278,7 +277,6 @@ mod tests {
 
     use hyper::header::HeaderValue;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-    use tokio::spawn;
     use tokio::sync::{RwLock, Semaphore};
     use tokio::time::timeout;
 
@@ -301,7 +299,7 @@ mod tests {
             database: RwLock::new(()),
         });
         let (mut client, server) = duplex(1024);
-        spawn(serve_connection(server, service));
+        tokio::spawn(serve_connection(server, service));
         client
             .write_all(b"POST /scan HTTP/1.1\r\nHost:")
             .await

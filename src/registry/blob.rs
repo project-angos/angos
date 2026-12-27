@@ -1,9 +1,4 @@
-use std::pin::pin;
-use std::time::Duration;
-
-use chrono::Utc;
 use tokio::io::AsyncReadExt;
-use tokio::time::timeout;
 use tracing::{debug, info, instrument, warn};
 
 use angos_oci::http_range::RequestRange;
@@ -16,13 +11,8 @@ use crate::cache_fill::build_envelope;
 use crate::event_webhook::event::{Event, EventActor, EventSubject};
 use crate::jobs::Queue;
 use crate::registry::blob_ownership::promote_and_grant;
-use crate::registry::blob_store::in_place_upload::InPlaceSession;
-use crate::registry::collector::Collector;
-use crate::registry::holding::{
-    Access, Hold, advertised, any_grant, finish_staged, finish_upload, readable,
-};
-use crate::registry::keys::{BlobId, UniqueId};
-use crate::registry::metadata_store::LinkKind;
+use crate::registry::blob_store::BlobStore;
+use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::{Error, Registry, Repository, record_pull_through, repository_name};
 
 /// Default read buffer each frame of a streamed blob response is filled from.
@@ -44,49 +34,22 @@ fn whole_blob_response(
     }
 }
 
-/// Cache a pull-through blob for `namespace`, in the layout the store uses.
+/// Cache a pull-through blob: stage and finalize its bytes through the blob
+/// store, then grant `namespace` a reference through the metadata store.
+///
+/// The two stores may be separate backends, so each write stands alone. Byte
+/// presence is the dedup gate and the grant is idempotent, so a retry after a
+/// partial fill re-grants without storing the bytes twice; a crash before the
+/// grant leaves the bytes for scrub to reclaim.
 pub async fn cache_blob(
-    collector: &Collector,
+    blob_store: &BlobStore,
+    metadata_store: &MetadataStore,
     namespace: &Namespace,
     digest: &Digest,
     stream: BoxedReader,
     content_length: u64,
 ) -> Result<(), Error> {
     debug!("Fetching blob: {digest}");
-    if collector.metadata_store.switched_or_fail().await? {
-        cache_in_place(collector, namespace, digest, stream, content_length).await?;
-    } else {
-        cache_staged(collector, namespace, digest, stream, content_length).await?;
-    }
-    info!("Caching of {digest} completed");
-    Ok(())
-}
-
-/// A compromised or man-in-the-middle upstream must not poison the cache under
-/// a trusted digest, so mismatched bytes never become the blob.
-fn check_fetched(digest: &Digest, computed: &Digest) -> Result<(), Error> {
-    if computed == digest {
-        return Ok(());
-    }
-    warn!("Pull-through blob digest mismatch: expected {digest}, got {computed}");
-    Err(Error::DigestInvalid)
-}
-
-/// Stage and finalize the bytes through the blob store, then grant `namespace`
-/// a reference through the metadata store.
-///
-/// The two stores may be separate backends, so each write stands alone. Byte
-/// presence is the dedup gate and the grant is idempotent, so a retry after a
-/// partial fill re-grants without storing the bytes twice; a crash before the
-/// grant leaves the bytes for scrub to reclaim.
-async fn cache_staged(
-    collector: &Collector,
-    namespace: &Namespace,
-    digest: &Digest,
-    stream: BoxedReader,
-    content_length: u64,
-) -> Result<(), Error> {
-    let (blob_store, metadata_store) = (&collector.blob_store, &collector.metadata_store);
     let session_id = UploadSessionId::generate();
     let result = async {
         // A single-shot copy of a known blob: hash only the target algorithm.
@@ -103,11 +66,11 @@ async fn cache_staged(
                 digest.algorithm(),
             )
             .await?;
-        check_fetched(digest, &computed_digest)?;
-        // No request bounds how long the upstream took.
-        if metadata_store.switched_or_fail().await? {
-            let blob = (namespace, digest);
-            return finish_staged(collector, blob, &session_id, hashed_size).await;
+        // A compromised or man-in-the-middle upstream must not poison the cache
+        // under a trusted digest, so mismatched bytes are never promoted.
+        if &computed_digest != digest {
+            warn!("Pull-through blob digest mismatch: expected {digest}, got {computed_digest}");
+            return Err(Error::DigestInvalid);
         }
         // Bytes land before the grant, mirroring the manifest path's
         // bytes-then-link order; both are fresh and inside the grace period.
@@ -131,111 +94,29 @@ async fn cache_staged(
     {
         warn!("Failed to delete cache-fill upload state: {error}");
     }
-    result
-}
+    result?;
 
-/// Upload the bytes where they stay, then have `namespace` hold them.
-async fn cache_in_place(
-    collector: &Collector,
-    namespace: &Namespace,
-    digest: &Digest,
-    stream: BoxedReader,
-    content_length: u64,
-) -> Result<(), Error> {
-    let blob_store = &collector.blob_store;
-    let id = BlobId::from(UniqueId::generate());
-    let mut session = InPlaceSession::try_new(namespace, Some(digest.algorithm()))?;
-    blob_store.put_in_place_session(id, &session).await?;
-
-    let window = Duration::from_secs(collector.metadata_store.settings.request_window_secs.get());
-    let fetch = async {
-        let algorithm = Some(digest.algorithm());
-        let append = blob_store.append_in_place(
-            id,
-            session.clone(),
-            stream,
-            Some(content_length),
-            algorithm,
-        );
-        let mut append = pin!(append);
-        // No request bounds how long the upstream takes, and a session that
-        // says nothing for long is swept.
-        let appended = loop {
-            if let Ok(appended) = timeout(window / 2, &mut append).await {
-                break appended?;
-            }
-            session.last_activity = Utc::now();
-            blob_store.put_in_place_session(id, &session).await?;
-        };
-        session = appended.session;
-        check_fetched(digest, &appended.hasher.digest(digest.algorithm())?)
-    };
-    if let Err(e) = fetch.await {
-        if let Err(error) = blob_store.cancel_in_place(id, &session).await {
-            warn!("Failed to delete cache-fill upload state: {error}");
-        }
-        return Err(e);
-    }
-    let shared = any_grant(&collector.metadata_store, Some(namespace), digest).await?;
-    let blob = (namespace, digest);
-    finish_upload(collector, blob, id, session, shared, Utc::now()).await?;
+    info!("Caching of {digest} completed");
     Ok(())
 }
 
 impl Registry {
-    /// What gives `namespace` its local copy of a blob. A pull-through one
-    /// needs the grant of a verified cache fill, since its manifest fills also
-    /// reference digests nobody fetched for it.
-    pub fn local_access(&self, namespace: &Namespace) -> Access {
-        if self
-            .resolver
-            .resolve(namespace)
-            .is_some_and(Repository::is_pull_through)
-        {
-            Access::Granted
-        } else {
-            Access::Referenced
-        }
-    }
-
-    /// How `namespace` may read its local copy of `digest`.
-    pub async fn local_hold(
-        &self,
-        namespace: &Namespace,
-        digest: &Digest,
-    ) -> Result<Option<Hold>, Error> {
-        let access = self.local_access(namespace);
-        readable(&self.metadata_store, namespace, digest, access).await
-    }
-
-    /// Whether `namespace` may read its local copy of `digest`.
+    /// Whether `namespace` may read its local copy of `digest`. A pull-through
+    /// namespace needs the `own` key a verified cache fill grants, since its
+    /// manifest fills also reference digests nobody fetched for it.
     pub async fn can_read_local(
         &self,
         namespace: &Namespace,
         digest: &Digest,
     ) -> Result<bool, Error> {
-        Ok(self.local_hold(namespace, digest).await?.is_some())
-    }
-
-    /// The size of a blob that a client may be told `namespace` has, as `access`
-    /// gives it; `None` also when its bytes are gone.
-    pub async fn advertised_size(
-        &self,
-        namespace: &Namespace,
-        digest: &Digest,
-        access: Access,
-    ) -> Result<Option<u64>, Error> {
-        let hold = advertised(&self.collector, namespace, digest, access, Utc::now()).await?;
-        let Some(hold) = hold else {
-            return Ok(None);
-        };
-        if let Some(size) = hold.size() {
-            return Ok(Some(size));
-        }
-        match self.blob_store.size_at(digest, hold.placement()).await {
-            Ok(size) => Ok(Some(size)),
-            Err(Error::BlobUnknown) => Ok(None),
-            Err(error) => Err(error),
+        if self
+            .resolver
+            .resolve(namespace)
+            .is_some_and(Repository::is_pull_through)
+        {
+            self.metadata_store.owns(namespace, digest).await
+        } else {
+            self.metadata_store.can_read(namespace, digest).await
         }
     }
 
@@ -245,33 +126,43 @@ impl Registry {
         &self,
         request: HeadBlobRequest,
     ) -> Result<BlobDescriptor, Error> {
-        let access = self.local_access(&request.namespace);
-        let held = self
-            .advertised_size(&request.namespace, &request.digest, access)
+        let has_access = self
+            .can_read_local(&request.namespace, &request.digest)
             .await?;
         // A namespace no `[repository]` entry matches has no upstream, so it
         // serves what it owns and nothing else.
         let repository = self.resolver.resolve(&request.namespace);
-        let (digest, size) = match (repository.filter(|r| r.is_pull_through()), held) {
-            (Some(upstream), held) => self.head_cached_blob(upstream, request, held).await?,
-            (None, Some(size)) => (request.digest, size),
-            (None, None) => return Err(Error::BlobUnknown),
+        let (digest, size) = match repository.filter(|repository| repository.is_pull_through()) {
+            Some(upstream) => self.head_cached_blob(upstream, request, has_access).await?,
+            None if has_access => {
+                let size = self.blob_store.size(&request.digest).await?;
+                (request.digest, size)
+            }
+            None => return Err(Error::BlobUnknown),
         };
 
         Ok(BlobDescriptor { digest, size })
     }
 
     /// HEAD on a pull-through namespace: the cached descriptor when the
-    /// namespace owns the blob, `held` being its size, else the upstream's.
+    /// namespace owns the blob and the bytes are there, else the upstream's.
     async fn head_cached_blob(
         &self,
         upstream: &Repository,
         request: HeadBlobRequest,
-        held: Option<u64>,
+        has_access: bool,
     ) -> Result<(Digest, u64), Error> {
-        if let Some(size) = held {
-            record_pull_through(&upstream.name, "blob", "hit");
-            return Ok((request.digest, size));
+        if has_access {
+            match self.blob_store.size(&request.digest).await {
+                Ok(size) => {
+                    record_pull_through(&upstream.name, "blob", "hit");
+                    return Ok((request.digest, size));
+                }
+                // As on GET, a genuine miss re-heads upstream while every
+                // other error propagates instead of masquerading as a 404.
+                Err(Error::BlobUnknown) => {}
+                Err(error) => return Err(error),
+            }
         }
         record_pull_through(&upstream.name, "blob", "miss");
         upstream
@@ -281,17 +172,17 @@ impl Registry {
 
     /// GET on a pull-through namespace: the cached copy when the namespace
     /// owns the blob and the bytes are there, else the upstream's, which a
-    /// cache-fill job then stores. The caller resolves `hold` once, so the hot
-    /// path does not pay for the blob-index read twice.
+    /// cache-fill job then stores. The caller resolves `has_access` once, so
+    /// the hot path does not pay for the blob-index read twice.
     pub async fn get_cached_blob(
         &self,
         upstream: &Repository,
         request: &GetBlobRequest,
-        hold: Option<Hold>,
+        has_access: bool,
         allow_redirect: bool,
     ) -> Result<BlobGet<BoxedReader>, Error> {
-        if let Some(hold) = hold {
-            match self.serve_local_blob(request, hold, allow_redirect).await {
+        if has_access {
+            match self.serve_local_blob(request, allow_redirect).await {
                 Ok(served) => {
                     record_pull_through(&upstream.name, "blob", "hit");
                     return Ok(served);
@@ -330,19 +221,13 @@ impl Registry {
     pub async fn serve_local_blob(
         &self,
         request: &GetBlobRequest,
-        hold: Hold,
         allow_redirect: bool,
     ) -> Result<BlobGet<BoxedReader>, Error> {
-        let (digest, placement) = (&request.digest, hold.placement());
         if request.range.is_none()
             && allow_redirect
             && self.config.redirect.blob
-            // A grant that records the size answers for the bytes.
-            && (hold.size().is_some() || self.blob_store.size_at(digest, placement).await.is_ok())
-            && let Ok(Some(location)) = self
-                .blob_store
-                .presigned_url_at(digest, placement, None)
-                .await
+            && self.blob_store.size(&request.digest).await.is_ok()
+            && let Ok(Some(location)) = self.blob_store.presigned_url(&request.digest, None).await
         {
             return Ok(BlobGet::Redirect {
                 digest: request.digest.clone(),
@@ -350,7 +235,7 @@ impl Registry {
             });
         }
         Ok(BlobGet::Content(
-            self.get_local_blob(digest, hold, request.range).await?,
+            self.get_local_blob(&request.digest, request.range).await?,
         ))
     }
 
@@ -369,27 +254,19 @@ impl Registry {
     async fn get_local_blob(
         &self,
         digest: &Digest,
-        hold: Hold,
         range: Option<RequestRange>,
     ) -> Result<BlobStream<BoxedReader>, Error> {
-        let read = |start| {
-            self.blob_store
-                .reader_at(digest, hold.placement(), hold.size(), start)
-        };
         let Some(requested_range) = range else {
-            let (reader, total_length) = read(None).await?;
+            let (reader, total_length) = self.blob_store.reader(digest, None).await?;
             return Ok(whole_blob_response(digest, total_length, reader));
         };
 
-        let total_length = match hold.size() {
-            Some(size) => size,
-            None => self.blob_store.size_at(digest, hold.placement()).await?,
-        };
+        let total_length = self.blob_store.size(digest).await?;
         let Some(served) = requested_range.resolve(total_length)? else {
-            let (reader, _) = read(None).await?;
+            let (reader, _) = self.blob_store.reader(digest, None).await?;
             return Ok(whole_blob_response(digest, total_length, reader));
         };
-        let (reader, _) = read(Some(served.start())).await?;
+        let (reader, _) = self.blob_store.reader(digest, Some(served.start)).await?;
         let reader: BoxedReader = Box::new(reader.take(served.length()));
 
         Ok(BlobStream {
@@ -400,35 +277,13 @@ impl Registry {
         })
     }
 
-    /// `DELETE /v2/<name>/blobs/<digest>`: the namespace no longer holds the
-    /// blob; the collector reclaims the bytes once nobody does.
+    /// `DELETE /v2/<name>/blobs/<digest>`: revokes ownership; the collector
+    /// reclaims the bytes once every reference is stale.
     #[instrument]
     pub async fn handle_delete_blob(&self, request: DeleteBlobRequest) -> Result<Accepted, Error> {
-        let (store, namespace, digest) =
-            (&self.metadata_store, &request.namespace, &request.digest);
-        if !store.switched_or_fail().await? {
-            match self.revoke_blob(namespace, digest).await {
-                Err(Error::BlobUnknown) => {}
-                revoked => return revoked.map(|()| Accepted),
-            }
-            // Another process may know that the store has switched.
-            if store.list_own(namespace, digest).await?.grants().is_empty() {
-                return Err(Error::BlobUnknown);
-            }
-            store.met_in_place_layout();
-        }
-        self.collector
-            .delete_blob(namespace, digest, Utc::now())
-            .await?;
-        Ok(Accepted)
-    }
-
-    /// Delete a blob the way of 1.14: revoke the namespace's ownership, and the
-    /// collector reclaims the bytes once every reference is stale.
-    async fn revoke_blob(&self, namespace: &Namespace, digest: &Digest) -> Result<(), Error> {
         let links = match self
             .metadata_store
-            .read_blob_index_namespace(namespace, digest)
+            .read_blob_index_namespace(&request.namespace, &request.digest)
             .await
         {
             Ok(links) => links,
@@ -440,12 +295,12 @@ impl Registry {
         // backing link still resolves counts: a stale one must not block the
         // client's delete-manifest-then-blobs flow.
         for link in &links {
-            if matches!(link, LinkKind::Blob(link_digest) if link_digest == digest) {
+            if matches!(link, LinkKind::Blob(link_digest) if link_digest == &request.digest) {
                 continue;
             }
             if self
                 .metadata_store
-                .reference_backed(namespace, link, digest)
+                .reference_backed(&request.namespace, link, &request.digest)
                 .await?
             {
                 return Err(Error::BlobReferenced);
@@ -455,8 +310,10 @@ impl Registry {
         // One delete of the `own` key; the bytes are the collector's to
         // reclaim once every reference is stale.
         self.metadata_store
-            .revoke_blob_ownership(namespace, digest)
-            .await
+            .revoke_blob_ownership(&request.namespace, &request.digest)
+            .await?;
+
+        Ok(Accepted)
     }
 
     /// Resolves a blob GET to either a presigned redirect URL or a stream,
@@ -473,18 +330,17 @@ impl Registry {
         let repository = self.resolver.resolve(&request.namespace);
         let repository_name = repository_name(repository);
 
-        let hold = self.local_hold(&request.namespace, &request.digest).await?;
+        let has_access = self
+            .can_read_local(&request.namespace, &request.digest)
+            .await?;
 
-        let response = match (repository.filter(|r| r.is_pull_through()), hold) {
-            (Some(upstream), hold) => {
-                self.get_cached_blob(upstream, &request, hold, allow_redirect)
+        let response = match repository.filter(|repository| repository.is_pull_through()) {
+            Some(upstream) => {
+                self.get_cached_blob(upstream, &request, has_access, allow_redirect)
                     .await?
             }
-            (None, Some(hold)) => {
-                self.serve_local_blob(&request, hold, allow_redirect)
-                    .await?
-            }
-            (None, None) => return Err(Error::BlobUnknown),
+            None if has_access => self.serve_local_blob(&request, allow_redirect).await?,
+            None => return Err(Error::BlobUnknown),
         };
 
         let event = Event::new(
@@ -510,7 +366,6 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use futures_util::TryStreamExt;
     use http::StatusCode;
     use http::header::{CONTENT_LENGTH, CONTENT_RANGE};
     use tempfile::TempDir;
@@ -521,65 +376,48 @@ mod tests {
     use angos_cache::Config as CacheConfig;
     use angos_oci::http_range::ByteWindow;
     use angos_oci::{Namespace, Tag};
-    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
+    use angos_storage::fs::Backend as StorageFsBackend;
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
-    use angos_storage::{Error as StorageError, ObjectStore};
+    use angos_storage::{Error as StorageError, ObjectStore, PresignedStore};
 
     use crate::metrics_provider::metrics_provider;
-    use crate::registry::blob_store::BlobStore;
-    use crate::registry::keys::{DATA_ROOT, DigestExt, REPOS_ROOT};
+    use crate::registry::keys::{DigestExt, NamespaceExt};
     use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
     use crate::registry::repository::Config;
     use crate::registry::test_utils::{
-        BlobLayout, FixedPresigner, RegistryTestCase, create_test_blob, create_test_registry,
-        drop_links, for_each_backend, for_each_backend_in, get_blob, metadata_store_over,
-        put_blob_direct, response_body, response_digest, response_header, seed_links,
-        single_repo_resolver, test_job_store, upload_blob,
+        RegistryTestCase, create_test_blob, create_test_registry, drop_links, for_each_backend,
+        get_blob, metadata_store_over, put_blob_direct, response_body, response_digest,
+        response_header, seed_links, single_repo_resolver, test_job_store, upload_blob,
     };
     use crate::registry::{Registry, RegistryConfig};
     use crate::test_fixtures::client::test_client_config;
 
     use super::*;
 
-    /// Runs `check` on `content` held by a manifest alone, as 1.14 may have
-    /// left it, and once more when it was uploaded too.
-    async fn held_either_way(
-        test_case: &dyn RegistryTestCase,
-        content: &[u8],
-        check: impl AsyncFn(&Registry, &Repository, &Namespace, &Digest),
-    ) {
-        let registry = test_case.registry();
-        let namespace = Namespace::try_new("test-repo").unwrap();
-        let (digest, repository) = create_test_blob(registry, &namespace, content).await;
-        check(registry, &repository, &namespace, &digest).await;
-        upload_blob(registry, &namespace, content).await;
-        check(registry, &repository, &namespace, &digest).await;
-    }
-
     #[tokio::test]
     async fn test_head_blob() {
         for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let content = b"test blob content";
-            let head =
-                async |registry: &Registry, _: &_, namespace: &Namespace, digest: &Digest| {
-                    let response = registry
-                        .handle_head_blob(HeadBlobRequest {
-                            namespace: namespace.clone(),
-                            digest: digest.clone(),
-                            accepted_types: Vec::new(),
-                        })
-                        .await
-                        .unwrap()
-                        .into_response()
-                        .unwrap();
 
-                    assert_eq!(response_digest(&response), *digest);
-                    assert_eq!(
-                        *response_header(&response, &CONTENT_LENGTH),
-                        content.len().to_string()
-                    );
-                };
-            held_either_way(test_case, content, head).await;
+            let (digest, _) = create_test_blob(registry, namespace, content).await;
+            let response = registry
+                .handle_head_blob(HeadBlobRequest {
+                    namespace: namespace.clone(),
+                    digest: digest.clone(),
+                    accepted_types: Vec::new(),
+                })
+                .await
+                .unwrap()
+                .into_response()
+                .unwrap();
+
+            assert_eq!(response_digest(&response), digest);
+            assert_eq!(
+                *response_header(&response, &CONTENT_LENGTH),
+                content.len().to_string()
+            );
         })
         .await;
     }
@@ -603,14 +441,13 @@ mod tests {
 
     #[tokio::test]
     async fn head_blob_propagates_transient_error_instead_of_404() {
-        let namespace = &Namespace::try_new("test-repo").unwrap();
+        let namespace = &Namespace::new("test-repo").unwrap();
         let digest = Digest::sha256_of_bytes(b"transient-head-blob");
 
         // Only the blob-size `head` fails, so the request still reaches the
         // size probe with access.
         let dir = TempDir::new().unwrap();
-        let inner: Arc<dyn ObjectStore> =
-            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
+        let inner: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
         let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
             inner,
             FailHeadOf {
@@ -642,25 +479,22 @@ mod tests {
     #[tokio::test]
     async fn test_get_blob() {
         for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let content = b"test blob content";
-            held_either_way(
-                test_case,
-                content,
-                async |registry, repository, namespace, digest| {
-                    let response = get_blob(registry, repository, &[], namespace, digest, None)
-                        .await
-                        .unwrap();
 
-                    assert_eq!(response.status(), StatusCode::OK);
-                    assert_eq!(response_digest(&response), *digest);
-                    assert_eq!(
-                        *response_header(&response, &CONTENT_LENGTH),
-                        content.len().to_string()
-                    );
-                    assert_eq!(response_body(response).await, content);
-                },
-            )
-            .await;
+            let (digest, repository) = create_test_blob(registry, namespace, content).await;
+            let response = get_blob(registry, &repository, &[], namespace, &digest, None)
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response_digest(&response), digest);
+            assert_eq!(
+                *response_header(&response, &CONTENT_LENGTH),
+                content.len().to_string()
+            );
+            assert_eq!(response_body(response).await, content);
         })
         .await;
     }
@@ -669,7 +503,7 @@ mod tests {
     async fn get_blob_rejects_local_blob_without_namespace_ownership() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let content = b"unowned blob content";
             let digest = put_blob_direct(&registry.blob_store, content).await;
             let repository = registry.repository_for_namespace(namespace).unwrap();
@@ -692,30 +526,27 @@ mod tests {
     #[tokio::test]
     async fn test_get_blob_with_range() {
         for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let content = b"test blob content";
-            held_either_way(
-                test_case,
-                content,
-                async |registry, repository, namespace, digest| {
-                    let range = Some(RequestRange::FromTo(ByteWindow {
-                        start: 5,
-                        end: Some(10),
-                    }));
-                    let response = get_blob(registry, repository, &[], namespace, digest, range)
-                        .await
-                        .unwrap();
 
-                    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-                    assert_eq!(response_digest(&response), *digest);
-                    assert_eq!(
-                        *response_header(&response, &CONTENT_RANGE),
-                        format!("bytes 5-10/{}", content.len())
-                    );
-                    assert_eq!(*response_header(&response, &CONTENT_LENGTH), "6");
-                    assert_eq!(response_body(response).await, &content[5..=10]);
-                },
-            )
-            .await;
+            let (digest, repository) = create_test_blob(registry, namespace, content).await;
+            let range = Some(RequestRange::FromTo(ByteWindow {
+                start: 5,
+                end: Some(10),
+            }));
+            let response = get_blob(registry, &repository, &[], namespace, &digest, range)
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response_digest(&response), digest);
+            assert_eq!(
+                *response_header(&response, &CONTENT_RANGE),
+                format!("bytes 5-10/{}", content.len())
+            );
+            assert_eq!(*response_header(&response, &CONTENT_LENGTH), "6");
+            assert_eq!(response_body(response).await, &content[5..=10]);
         })
         .await;
     }
@@ -724,7 +555,7 @@ mod tests {
     async fn delete_blob_rejects_manifest_referenced_blob() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let content = b"referenced blob content";
             let digest = put_blob_direct(&registry.blob_store, content).await;
 
@@ -771,13 +602,12 @@ mod tests {
 
     /// The conformance delete flow: a manifest, then its layer blob. The stale
     /// manifest entry writers leave behind must grant neither the delete gate
-    /// nor read access. In place, a reference this young may be a push whose
-    /// manifest is on its way, and refuses the deletion.
+    /// nor read access.
     #[tokio::test]
     async fn deleted_blob_is_unreadable_despite_stale_manifest_reference() {
-        for_each_backend_in(&[BlobLayout::Former], async |test_case| {
+        for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let content = b"stale referenced blob";
             let digest = put_blob_direct(&registry.blob_store, content).await;
             let ownership = &registry.metadata_store;
@@ -824,7 +654,7 @@ mod tests {
     async fn delete_blob_rejects_all_metadata_references() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let parent = put_blob_direct(&registry.blob_store, b"index manifest").await;
             // Every kind is backed only while a referring manifest's revision
             // resolves, so each case names `parent`.
@@ -839,7 +669,7 @@ mod tests {
 
             let cases = [
                 LinkKind::Digest(Digest::sha256_of_bytes(b"digest reference")),
-                LinkKind::Tag(Tag::try_new("latest").unwrap()),
+                LinkKind::Tag(Tag::new("latest").unwrap()),
                 LinkKind::ReferencedBy(parent.clone()),
                 LinkKind::Referrer {
                     subject,
@@ -910,8 +740,8 @@ mod tests {
     async fn delete_blob_keeps_data_owned_by_other_namespace() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let first = &Namespace::try_new("test-repo/first").unwrap();
-            let second = &Namespace::try_new("test-repo/second").unwrap();
+            let first = &Namespace::new("test-repo/first").unwrap();
+            let second = &Namespace::new("test-repo/second").unwrap();
             let content = b"shared blob content";
             let digest = put_blob_direct(&registry.blob_store, content).await;
             let ownership = &registry.metadata_store;
@@ -950,7 +780,7 @@ mod tests {
     async fn delete_blob_rejects_unowned_blob() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let content = b"unowned delete content";
             let digest = put_blob_direct(&registry.blob_store, content).await;
 
@@ -969,16 +799,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_blob_grants_the_namespace_what_it_fetched() {
+    async fn cache_blob_updates_namespace_blob_index() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::try_new("test-repo").unwrap();
+            let namespace = Namespace::new("test-repo").unwrap();
             let content = b"cached pull-through blob content";
             let digest = Digest::sha256_of_bytes(content);
             let stream = Box::new(Cursor::new(content.to_vec()));
 
             cache_blob(
-                &registry.collector,
+                &registry.blob_store,
+                &registry.metadata_store,
                 &namespace,
                 &digest,
                 stream,
@@ -987,9 +818,13 @@ mod tests {
             .await
             .unwrap();
 
-            let store = &registry.metadata_store;
-            let hold = readable(store, &namespace, &digest, Access::Granted).await;
-            assert!(hold.unwrap().is_some());
+            let blob_index = registry
+                .metadata_store
+                .read_blob_index(&digest)
+                .await
+                .unwrap();
+            let namespace_links = blob_index.get(&namespace).unwrap();
+            assert!(namespace_links.contains(&LinkKind::Blob(digest.clone())));
 
             let repository = registry.repository_for_namespace(&namespace).unwrap();
             let response = get_blob(registry, repository, &[], &namespace, &digest, None)
@@ -1027,7 +862,7 @@ mod tests {
             ..Default::default()
         };
         let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-        let repository = Repository::try_new(
+        let repository = Repository::new(
             "local",
             &config,
             &cache_backend,
@@ -1037,13 +872,12 @@ mod tests {
         .unwrap();
 
         let dir = TempDir::new().unwrap();
-        let object: Arc<dyn ObjectStore> =
-            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
+        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
         let registry = create_test_registry(
             Arc::new(BlobStore::new(object.clone(), None)),
             metadata_store_over(object),
         );
-        let namespace = &Namespace::try_new("local/repo").unwrap();
+        let namespace = &Namespace::new("local/repo").unwrap();
         let range = Some(RequestRange::FromTo(ByteWindow {
             start: 5,
             end: Some(10),
@@ -1066,6 +900,21 @@ mod tests {
         );
     }
 
+    /// Hands out a fixed URL so the redirect fast path runs over the fs store.
+    struct FixedPresigner;
+
+    #[async_trait]
+    impl PresignedStore for FixedPresigner {
+        async fn presign_get(
+            &self,
+            key: &str,
+            _ttl: Duration,
+            _content_type: Option<&str>,
+        ) -> Result<String, StorageError> {
+            Ok(format!("https://presigned.test/{key}"))
+        }
+    }
+
     #[tokio::test]
     async fn redirected_get_of_a_cached_blob_counts_a_pull_through_hit() {
         let mock_server = MockServer::start().await;
@@ -1074,7 +923,7 @@ mod tests {
             ..Default::default()
         };
         let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-        let repository = Repository::try_new(
+        let repository = Repository::new(
             "redirect-cache",
             &config,
             &cache_backend,
@@ -1084,8 +933,7 @@ mod tests {
         .unwrap();
 
         let dir = TempDir::new().unwrap();
-        let object: Arc<dyn ObjectStore> =
-            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
+        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
         let metadata_store = metadata_store_over(object.clone());
         let blob_store = Arc::new(BlobStore::new(
             object,
@@ -1097,7 +945,7 @@ mod tests {
             single_repo_resolver("redirect-cache", repository),
             RegistryConfig::new(test_job_store(&metadata_store)),
         );
-        let namespace = Namespace::try_new("redirect-cache/alpine").unwrap();
+        let namespace = Namespace::new("redirect-cache/alpine").unwrap();
         let digest = upload_blob(&registry, &namespace, b"cached blob").await;
         let hits = || {
             metrics_provider()
@@ -1142,7 +990,7 @@ mod tests {
             ..Default::default()
         };
         let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-        let repository = Repository::try_new(
+        let repository = Repository::new(
             "mirror",
             &config,
             &cache_backend,
@@ -1160,7 +1008,7 @@ mod tests {
                 resolver.clone(),
                 RegistryConfig::new(test_job_store(&metadata_store)),
             );
-            let namespace = Namespace::try_new("mirror/app").unwrap();
+            let namespace = Namespace::new("mirror/app").unwrap();
             let manifest = Digest::sha256_of_bytes(b"upstream manifest");
             let content = b"a layer another namespace pushed";
             let digest = Digest::sha256_of_bytes(content);
@@ -1172,7 +1020,7 @@ mod tests {
                 .await
                 .unwrap();
             metadata_store
-                .put_revision(&namespace, &manifest, None, None, None)
+                .put_revision(&namespace, &manifest, None, None)
                 .await
                 .unwrap();
             put_blob_direct(&test_case.blob_store(), content).await;
@@ -1206,21 +1054,19 @@ mod tests {
         .await;
     }
 
-    /// What the blob store holds once the sessions were swept long after.
-    async fn left_in_store(test_case: &dyn RegistryTestCase) -> Vec<String> {
-        let collector = &test_case.registry().collector;
-        let window = collector.metadata_store.settings.request_window();
-        collector
-            .sweep_sessions(Utc::now() + window * 4)
+    /// Upload-session directories still staged under `namespace`.
+    async fn staged_session_count(
+        test_case: &dyn RegistryTestCase,
+        namespace: &Namespace,
+    ) -> usize {
+        test_case
+            .blob_store()
+            .object_store()
+            .list_all_children(&namespace.uploads_root_dir())
             .await
-            .unwrap();
-        keys_below(test_case, "").await
-    }
-
-    async fn keys_below(test_case: &dyn RegistryTestCase, prefix: &str) -> Vec<String> {
-        let blob_store = test_case.blob_store();
-        let object = blob_store.object_store();
-        object.list_all(prefix).try_collect().await.unwrap()
+            .expect("list upload sessions")
+            .sub_prefixes
+            .len()
     }
 
     /// A reader that fails on its first poll, standing in for an upstream
@@ -1244,11 +1090,12 @@ mod tests {
     async fn cache_blob_reclaims_its_session_when_the_fill_fails() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::try_new("test-repo").unwrap();
+            let namespace = Namespace::new("test-repo").unwrap();
             let digest = Digest::sha256_of_bytes(b"bytes that never arrive");
 
             let result = cache_blob(
-                &registry.collector,
+                &registry.blob_store,
+                &registry.metadata_store,
                 &namespace,
                 &digest,
                 Box::new(FailingReader),
@@ -1258,11 +1105,10 @@ mod tests {
 
             assert!(result.is_err(), "a fill whose upstream drops must fail");
             assert_eq!(
-                keys_below(test_case, REPOS_ROOT).await,
-                Vec::<String>::new(),
+                staged_session_count(test_case, &namespace).await,
+                0,
                 "a failed fill must not strand its staged upload session"
             );
-            assert_eq!(left_in_store(test_case).await, Vec::<String>::new());
         })
         .await;
     }
@@ -1273,12 +1119,13 @@ mod tests {
     async fn cache_blob_rejects_content_not_matching_requested_digest() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::try_new("test-repo").unwrap();
+            let namespace = Namespace::new("test-repo").unwrap();
             let poisoned = b"bytes an upstream served for the wrong digest";
             let requested = Digest::sha256_of_bytes(b"what the client actually asked for");
 
             let result = cache_blob(
-                &registry.collector,
+                &registry.blob_store,
+                &registry.metadata_store,
                 &namespace,
                 &requested,
                 Box::new(Cursor::new(poisoned.to_vec())),
@@ -1294,64 +1141,62 @@ mod tests {
                 registry.blob_store.read(&requested).await.is_err(),
                 "poisoned bytes must not be cached under the requested digest"
             );
-            for root in [REPOS_ROOT, DATA_ROOT] {
-                assert_eq!(
-                    keys_below(test_case, root).await,
-                    Vec::<String>::new(),
-                    "the rejected fill must not leave its bytes behind"
-                );
-            }
-            assert_eq!(left_in_store(test_case).await, Vec::<String>::new());
+            assert_eq!(
+                staged_session_count(test_case, &namespace).await,
+                0,
+                "the rejected fill must not leave its staged bytes behind"
+            );
         })
         .await;
     }
 
     #[tokio::test]
-    async fn get_blob_rejects_range_start_at_blob_length() {
+    async fn get_local_blob_rejects_range_start_at_blob_length() {
         for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
             let content = b"range boundary";
-            held_either_way(
-                test_case,
-                content,
-                async |registry, repository, namespace, digest| {
-                    let range = Some(RequestRange::FromTo(ByteWindow {
+
+            let (digest, _) = create_test_blob(registry, namespace, content).await;
+            let result = registry
+                .get_local_blob(
+                    &digest,
+                    Some(RequestRange::FromTo(ByteWindow {
                         start: content.len() as u64,
                         end: None,
-                    }));
-                    let result =
-                        get_blob(registry, repository, &[], namespace, digest, range).await;
+                    })),
+                )
+                .await;
 
-                    assert!(matches!(result, Err(Error::RangeNotSatisfiable)));
-                },
-            )
-            .await;
+            assert!(matches!(result, Err(Error::RangeNotSatisfiable)));
         })
         .await;
     }
 
     #[tokio::test]
-    async fn get_blob_ignores_ranges_for_empty_blobs() {
+    async fn get_local_blob_ignores_ranges_for_empty_blobs() {
         for_each_backend(async |test_case| {
-            held_either_way(
-                test_case,
-                b"",
-                async |registry, repository, namespace, digest| {
-                    let range = Some(RequestRange::FromTo(ByteWindow {
+            let registry = test_case.registry();
+            let namespace = &Namespace::new("test-repo").unwrap();
+
+            let (digest, _) = create_test_blob(registry, namespace, b"").await;
+            let response = registry
+                .get_local_blob(
+                    &digest,
+                    Some(RequestRange::FromTo(ByteWindow {
                         start: 0,
                         end: None,
-                    }));
-                    let response = get_blob(registry, repository, &[], namespace, digest, range)
-                        .await
-                        .unwrap();
+                    })),
+                )
+                .await
+                .unwrap()
+                .into_response(DEFAULT_BLOB_STREAM_FRAME_SIZE_BYTES)
+                .unwrap();
 
-                    // An empty blob has no satisfiable window, so the range is
-                    // ignored.
-                    assert_eq!(response.status(), StatusCode::OK);
-                    let body = response_body(response).await;
-                    assert!(body.is_empty(), "{body:?}");
-                },
-            )
-            .await;
+            // An empty blob has no satisfiable window, so the range is ignored.
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response_body(response).await;
+            assert!(body.is_empty(), "{body:?}");
         })
         .await;
     }

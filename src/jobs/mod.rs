@@ -21,13 +21,11 @@ pub enum Queue {
     Replication,
     Scan,
     Index,
-    /// Reclamation of the blobs no manifest uses any more.
-    Gc,
 }
 
 impl Queue {
-    /// The on-disk / metric-label name (`"cache"`, `"replication"`, `"scan"`,
-    /// `"index"` or `"gc"`).
+    /// The on-disk / metric-label name (`"cache"`, `"replication"`, `"scan"`
+    /// or `"index"`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -35,7 +33,6 @@ impl Queue {
             Queue::Replication => "replication",
             Queue::Scan => "scan",
             Queue::Index => "index",
-            Queue::Gc => "gc",
         }
     }
 }
@@ -55,9 +52,8 @@ impl FromStr for Queue {
             "replication" => Ok(Queue::Replication),
             "scan" => Ok(Queue::Scan),
             "index" => Ok(Queue::Index),
-            "gc" => Ok(Queue::Gc),
             other => Err(format!(
-                "unknown queue '{other}'; expected 'cache', 'replication', 'scan', 'index' or 'gc'"
+                "unknown queue '{other}'; expected 'cache', 'replication', 'scan' or 'index'"
             )),
         }
     }

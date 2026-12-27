@@ -6,7 +6,6 @@
 //! `angos reconcile scan` scans again the images the scan policy finds due.
 
 use std::cmp::Reverse;
-use std::num::NonZeroUsize;
 
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
@@ -90,13 +89,16 @@ pub struct ScanImagePayload {
 /// A scan job keyed on `scan.{namespace}:{digest}`, so pending scans of one
 /// image coalesce however many pushes name it.
 pub fn build_envelope(payload: &ScanImagePayload) -> Result<JobEnvelope, Error> {
-    JobEnvelope::try_new(
+    JobEnvelope::new(
         Queue::Scan,
         SCAN_IMAGE_KIND,
         &format!("{}.{}:{}", Queue::Scan, payload.namespace, payload.digest),
         payload,
     )
 }
+
+/// Fan-out for the referrer record reads listing an image's reports.
+const REFERRER_READ_CONCURRENCY: usize = 16;
 
 /// A report angos attached to an image: the SARIF referrer and the time its
 /// `created` annotation states.
@@ -114,7 +116,6 @@ pub async fn scan_reports(
     metadata_store: &MetadataStore,
     namespace: &Namespace,
     digest: &Digest,
-    read_concurrency: NonZeroUsize,
 ) -> Result<Vec<ScanReport>, RegistryError> {
     let mut reports: Vec<ScanReport> = metadata_store
         .stream_referrer_digests(namespace, digest, None)
@@ -139,7 +140,7 @@ pub async fn scan_reports(
                         .map(|created| created.with_timezone(&Utc)),
                 }))
         })
-        .try_buffered(read_concurrency.get())
+        .try_buffered(REFERRER_READ_CONCURRENCY)
         .try_filter_map(|report| async move { Ok(report) })
         .try_collect()
         .await?;

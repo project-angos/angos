@@ -1,4 +1,4 @@
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
 
 use bytesize::ByteSize;
 use serde::Deserialize;
@@ -8,10 +8,8 @@ use crate::jobs::store::JobQueueConfig;
 use crate::layer::{IndexAction, IndexLimits};
 use crate::policy::{AccessMode, PolicyConfig, RetentionPolicyConfig};
 use crate::registry::admin::DEFAULT_REVISION_CACHE_ENTRIES;
-use crate::registry::metadata_store::layout::LayoutAccess;
 use crate::registry::metadata_store::{
-    DEFAULT_GC_GRACE_SECS, DEFAULT_GC_WINDOW_SECS, DEFAULT_REFERENCE_WRITE_CONCURRENCY,
-    PullHistoryConfig,
+    DEFAULT_GC_GRACE_SECS, DEFAULT_REFERENCE_WRITE_CONCURRENCY, PullHistoryConfig,
 };
 use crate::registry::pagination::{LISTING_READ_CONCURRENCY, NAMESPACE_WALK_CONCURRENCY};
 use crate::scan::ScanConfig;
@@ -87,8 +85,7 @@ pub struct GlobalConfig {
     #[serde(default = "default_namespace_walk_concurrency")]
     pub namespace_walk_concurrency: NonZeroUsize,
     /// Concurrent reads an admin listing behind the web UI keeps in flight
-    /// per request: revision records, referrer descriptors, job records. Also
-    /// bounds the referrer reads finding an image's scan reports.
+    /// per request: revision records, referrer descriptors, job records.
     #[serde(default = "default_listing_read_concurrency")]
     pub listing_read_concurrency: NonZeroUsize,
     /// Reference keys a manifest push or pull-through fill writes at once.
@@ -111,16 +108,6 @@ pub struct GlobalConfig {
     /// maintenance against a store with no live traffic.
     #[serde(default = "default_gc_grace_secs")]
     pub gc_grace_secs: u64,
-    /// Seconds a blob no manifest uses is kept in a store with in-place blobs
-    /// after a client was last told that it is there, and so the most a push may
-    /// take from its first layer to its manifest. Raised to the longest a
-    /// request may run.
-    #[serde(default = "default_gc_window_secs")]
-    pub gc_window_secs: NonZeroU64,
-    /// Whether to switch the store to in-place blobs, for good: every process
-    /// follows a store that has switched, and no version before 1.15 reads it.
-    #[serde(default)]
-    pub in_place_blobs: LayoutAccess,
     /// How each tag's and revision's pull history is kept and compacted.
     #[serde(default)]
     pub pull_history: PullHistoryConfig,
@@ -211,10 +198,6 @@ fn default_gc_grace_secs() -> u64 {
     DEFAULT_GC_GRACE_SECS
 }
 
-fn default_gc_window_secs() -> NonZeroU64 {
-    DEFAULT_GC_WINDOW_SECS
-}
-
 /// Default Tokio worker-thread count.
 fn default_max_concurrent_requests() -> NonZeroUsize {
     NonZeroUsize::MIN.saturating_add(64 - 1)
@@ -301,8 +284,6 @@ impl Default for GlobalConfig {
             namespace_counts: NamespaceCounts::default(),
             prune_orphan_namespaces: OrphanNamespaces::default(),
             gc_grace_secs: default_gc_grace_secs(),
-            gc_window_secs: default_gc_window_secs(),
-            in_place_blobs: LayoutAccess::default(),
             pull_history: PullHistoryConfig::default(),
             trusted_proxies: Vec::new(),
         }

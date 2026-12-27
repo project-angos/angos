@@ -5,6 +5,7 @@ use tracing::info;
 
 use angos_cache::{Cache, Error as CacheError};
 use angos_s3_client::Error as S3Error;
+use angos_storage::fs::Backend as StorageFsBackend;
 use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::configuration::{Configuration, GlobalConfig};
@@ -13,7 +14,6 @@ use crate::event_webhook::dispatcher::EventDispatcher;
 use crate::jobs::store::{Error as JobStoreError, JobStore};
 use crate::policy::ImagePolicy;
 use crate::registry::blob_store::{BlobStore, BlobStoreConfig};
-use crate::registry::metadata_store::layout::LayoutAccess;
 use crate::registry::metadata_store::{MetadataStore, Settings};
 use crate::registry::repository_resolver::{OverlapError, RepositoryResolver};
 use crate::registry::{
@@ -58,7 +58,7 @@ pub fn build_object_store(config: &BlobStoreConfig) -> Result<Arc<dyn ObjectStor
     Ok(match config {
         BlobStoreConfig::FS(config) => {
             info!("Using filesystem storage backend");
-            Arc::new(config.build())
+            Arc::new(StorageFsBackend::new(&config.root_dir, config.sync_to_disk))
         }
         BlobStoreConfig::S3(config) => {
             info!("Using S3 storage backend");
@@ -76,16 +76,8 @@ pub struct StoreContext {
 
 /// Build the auth cache, blob backend, metadata store and repositories a
 /// maintenance command shares.
-pub async fn maintenance_context(
-    config: &Configuration,
-    dry_run: bool,
-) -> Result<StoreContext, Error> {
-    let layout = if dry_run {
-        LayoutAccess::Read
-    } else {
-        config.global.in_place_blobs
-    };
-    build_context(config, &config.cache.to_backend()?, layout).await
+pub async fn maintenance_context(config: &Configuration) -> Result<StoreContext, Error> {
+    build_context(config, &config.cache.to_backend()?).await
 }
 
 /// Build the blob backend, metadata store and repositories, the latter over the
@@ -93,7 +85,6 @@ pub async fn maintenance_context(
 pub async fn build_context(
     config: &Configuration,
     auth_cache: &Arc<Cache>,
-    layout: LayoutAccess,
 ) -> Result<StoreContext, Error> {
     let global = &config.global;
     let blob_store = Arc::new(
@@ -110,9 +101,6 @@ pub async fn build_context(
             reference_write_concurrency: global.reference_write_concurrency,
             gc_grace_secs: global.gc_grace_secs,
             pull_history: global.pull_history,
-            request_window_secs: config.request_window_secs(),
-            gc_window_secs: config.gc_window_secs(),
-            layout,
             // No configuration knob: the linger is bounded by the writer
             // backoff the store itself defines.
             ..Settings::default()
@@ -126,7 +114,7 @@ pub async fn build_context(
     })
 }
 
-/// Registry over the shared stores, with configured webhooks, read fan-out and a
+/// Registry over the shared stores, with webhooks from configuration and a
 /// caller-held job queue so no in-process drain loop is spawned.
 pub fn registry(
     config: &Configuration,
@@ -140,7 +128,6 @@ pub fn registry(
         metadata_store,
         resolver,
         RegistryConfig {
-            listing_read_concurrency: config.global.listing_read_concurrency,
             event_dispatcher: EventDispatcher::from_config(config)?,
             ..RegistryConfig::new(job_store)
         },
@@ -162,7 +149,7 @@ pub async fn repositories(
         .map(|scan| &scan.policy);
     let mut map = HashMap::with_capacity(configs.len());
     for (name, config) in configs {
-        let mut repository = Repository::try_new(name, config, auth_cache, max_manifest_size_bytes)
+        let mut repository = Repository::new(name, config, auth_cache, max_manifest_size_bytes)
             .await
             .map_err(|source| Error::Repository {
                 name: name.clone(),
@@ -181,7 +168,7 @@ pub async fn repositories(
             prime_pull_through(repository.name.as_ref());
         }
     }
-    Ok(Arc::new(RepositoryResolver::try_new(Arc::new(map))?))
+    Ok(Arc::new(RepositoryResolver::new(Arc::new(map))?))
 }
 
 #[cfg(test)]
@@ -264,9 +251,7 @@ mod tests {
             resolver
                 .get(name)
                 .and_then(|r| r.index.as_ref())
-                .is_some_and(|policy| {
-                    policy.applies_at_push(&Namespace::try_new(name).unwrap(), &[])
-                })
+                .is_some_and(|policy| policy.applies_at_push(&Namespace::new(name).unwrap(), &[]))
         };
         let resolver = repositories(&configs, &cache, &global).await.unwrap();
         assert!(indexes(&resolver, "plain"), "the global policy applies");

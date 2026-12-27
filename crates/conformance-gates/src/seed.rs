@@ -99,20 +99,12 @@ impl Probes {
                 GATE_NS,
                 &self.gate_manifest_digest,
             ),
-            self.gate_revision_record(),
+            format!(
+                "v2/ns/{GATE_NS}!rev/sha256/{}/{}",
+                &self.gate_manifest_digest[..2],
+                self.gate_manifest_digest
+            ),
         ]
-    }
-
-    pub fn gate_revision_record(&self) -> String {
-        format!(
-            "v2/ns/{GATE_NS}!rev/sha256/{}/{}",
-            &self.gate_manifest_digest[..2],
-            self.gate_manifest_digest
-        )
-    }
-
-    pub fn gate2_manifest_data(&self) -> String {
-        blob_data_key(&self.gate2_manifest_digest)
     }
 
     /// A `set` entry for the `dangling` tag targeting bytes that never
@@ -397,7 +389,7 @@ async fn damage_store(store: &GateStore, probes: &Probes) -> GateResult<()> {
     Ok(())
 }
 
-pub fn blob_data_key(digest: &str) -> String {
+fn blob_data_key(digest: &str) -> String {
     format!("v2/blobs/sha256/{}/{digest}/data", &digest[..2])
 }
 
@@ -410,6 +402,6 @@ fn ref_entry(digest: &str, namespace: &str, manifest: &str) -> String {
 }
 
 /// The `GATE_NS` ownership reference key of a blob digest.
-pub fn own_ref_key(digest: &str) -> String {
+fn own_ref_key(digest: &str) -> String {
     format!("v2/ref/sha256/{}/{digest}/{GATE_NS}!own", &digest[..2])
 }

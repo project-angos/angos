@@ -8,7 +8,6 @@ use std::time::Duration;
 use angos_kubernetes_client::Connection;
 use async_trait::async_trait;
 use serde_json::json;
-use tempfile::tempdir;
 use tokio::spawn;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
@@ -153,7 +152,7 @@ fn mount(directory: &Path, version: &str, document: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_edited_or_remounted_file_reloads() {
-    let root = tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
     let mounted = root.path().join("mounted");
     fs::create_dir(&mounted).unwrap();
     mount(&mounted, "..v0", "");

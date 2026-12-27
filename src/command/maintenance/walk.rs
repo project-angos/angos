@@ -92,14 +92,14 @@ mod tests {
     use bytes::Bytes;
     use tempfile::TempDir;
 
-    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
+    use angos_storage::fs::Backend as StorageFsBackend;
 
     use super::*;
 
     /// A store holding one object per key, plus the temp directory backing it.
     async fn seeded_store(keys: &[&str]) -> (Arc<dyn ObjectStore>, TempDir) {
         let dir = TempDir::new().unwrap();
-        let store = StorageFsBackend::new(dir.path(), Durability::Buffered);
+        let store = StorageFsBackend::new(dir.path(), false);
         for key in keys {
             store.put(key, Bytes::from_static(b"x")).await.unwrap();
         }

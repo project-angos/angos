@@ -5,7 +5,6 @@ use argon2::{
     Algorithm, Argon2, Params, PasswordHash as Argon2PasswordHash, PasswordHasher, Version,
 };
 use serde::Deserialize;
-use tokio::spawn;
 
 use crate::auth::basic_auth::{Config, REJECTION_FLOOR};
 use crate::auth::{AuthResult, BasicAuthValidator, Error};
@@ -61,7 +60,7 @@ password = "{hash}"
     ))
     .expect("Failed to parse test config");
 
-    let Err(Error::Initialization(msg)) = BasicAuthValidator::try_new(&config.identity) else {
+    let Err(Error::Initialization(msg)) = BasicAuthValidator::new(&config.identity) else {
         panic!("duplicate usernames must be rejected at construction");
     };
     assert!(
@@ -76,7 +75,7 @@ password = "{hash}"
 #[test]
 fn the_timing_guard_borrows_a_configured_hash() {
     let config = build_test_config();
-    let auth = BasicAuthValidator::try_new(&config.identity).unwrap();
+    let auth = BasicAuthValidator::new(&config.identity).unwrap();
     let guard = &auth.timing_guard.expect("identities provide a guard").0;
 
     let configured: Vec<&Argon2PasswordHash> = config
@@ -94,7 +93,7 @@ fn the_timing_guard_borrows_a_configured_hash() {
 /// costs no Argon2 run at all.
 #[test]
 fn no_timing_guard_without_identities() {
-    let auth = BasicAuthValidator::try_new(&HashMap::new()).unwrap();
+    let auth = BasicAuthValidator::new(&HashMap::new()).unwrap();
 
     assert!(auth.timing_guard.is_none());
 }
@@ -103,8 +102,8 @@ fn no_timing_guard_without_identities() {
 /// task progresses while a verification is under way.
 #[tokio::test(flavor = "current_thread")]
 async fn a_verification_leaves_the_runtime_free() {
-    let auth = BasicAuthValidator::try_new(&build_test_config().identity).unwrap();
-    let other = spawn(async {});
+    let auth = BasicAuthValidator::new(&build_test_config().identity).unwrap();
+    let other = tokio::spawn(async {});
 
     let result = auth
         .authenticate(
@@ -125,8 +124,8 @@ async fn a_verification_leaves_the_runtime_free() {
 /// nor one configured hash's cost from another's.
 #[tokio::test]
 async fn a_rejection_is_held_to_the_floor() {
-    let configured = BasicAuthValidator::try_new(&build_test_config().identity).unwrap();
-    let empty = BasicAuthValidator::try_new(&HashMap::new()).unwrap();
+    let configured = BasicAuthValidator::new(&build_test_config().identity).unwrap();
+    let empty = BasicAuthValidator::new(&HashMap::new()).unwrap();
 
     for (auth, username, password) in [
         (&configured, "no-such-user", "password1"),
@@ -155,7 +154,7 @@ async fn a_rejection_is_held_to_the_floor() {
 /// the same username with another password does not.
 #[tokio::test]
 async fn a_repeated_login_skips_the_verification() {
-    let auth = BasicAuthValidator::try_new(&build_test_config().identity).unwrap();
+    let auth = BasicAuthValidator::new(&build_test_config().identity).unwrap();
     let login = async |password| {
         auth.authenticate(
             &parts_with_basic_auth("user1", password),
@@ -186,7 +185,7 @@ async fn a_repeated_login_skips_the_verification() {
 
 #[tokio::test]
 async fn valid_credentials_set_the_identity() {
-    let auth = BasicAuthValidator::try_new(&build_test_config().identity).unwrap();
+    let auth = BasicAuthValidator::new(&build_test_config().identity).unwrap();
 
     let mut identity = ClientIdentity::default();
     let result = auth

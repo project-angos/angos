@@ -78,19 +78,17 @@ angos scrub [options]
 
 Scrub streams every object key in both stores (blob and metadata), categorizes it by shape, and validates it concurrently, in three ordered passes: tag entries, records and job records first, then the blob-index reference keys, then blob data. It always runs the full set of checks:
 
-- Repairs every revision and referrer record a manifest implies, writes a manifest missing from the blob store back from its revision record, and re-issues missing blob-index grants.
-- Removes tags and revisions whose manifest neither store holds any more, orphan referrer records, and stale blob-index entries.
+- Repairs every revision and referrer record a manifest implies, and re-issues missing blob-index grants.
+- Removes tags whose target manifest blob is missing, revisions whose manifest blob is missing, orphan referrer records, and stale blob-index entries.
 - Reclaims the filesystem listings of layers no image an index policy applies to uses, the same pass as [`reconcile index`](#reconcile-index); images outside those repositories index again when opened, except in a pull-through repository without an index policy.
 - Deletes queued jobs, pending or dead-lettered, whose downstream or repository is no longer configured; [`reconcile`](#reconcile) re-issues the work if the configuration returns.
-- Deletes objects whose content is unreadable (a job record, access entry or upload session that does not parse).
+- Deletes objects whose content is unreadable (a job record or access entry that does not parse).
 - Reclaims blobs with no references, past the reclamation grace period and fenced by a `v2/gc/` run marker at apply time, so it is safe alongside a live server.
 - Moves any key that matches no known angos layout to `_lost_and_found/` in the same store, preserving its bytes for inspection. This covers every retired shape, including the pre-1.7 link files and the transaction engine's `.tx-*` keys. Emptying that prefix is the operator's job. With `--delete-unknown` such keys are deleted outright instead.
 
 Scrub deletes only what is dead or derivable: it takes no age thresholds, and its configuration-relative decisions, which listings to keep and which queued jobs still resolve, concern state that comes back on its own. Retention, time-based reclamation and orphan-namespace clearing, which delete live content by policy, belong to [`angos prune`](#prune).
 
 Because a repair can create new derivable state, a heavily damaged store may need more than one run to fully converge; run scrub until it reports zero changes.
-
-On a store that keeps [blobs in place](configuration.md#in_place_blobs), the servers reclaim unused blobs and idle uploads themselves. Scrub and prune then [differ in a few points](../how-to/run-storage-maintenance.md#on-a-store-that-keeps-blobs-in-place).
 
 **Warning:** scrub quarantines keys it does not recognize, so it must be run from the same angos version as the server fleet. After an upgrade, run `scrub -d` first and review the report.
 
@@ -279,8 +277,8 @@ finish on the components they started with.
 
 | Option | Default | Description |
 |---|---|---|
-| `--queue <name>` | every configured queue but `gc` | Queue to drain: `cache`, `replication`, `scan`, `index` or `gc`. Repeatable; each queue runs its own worker pool sized by `max_concurrent_cache_jobs`, `max_concurrent_replication_jobs`, `max_concurrent_scan_jobs` or `max_concurrent_index_jobs`. The servers drain `gc`, the queue of a store that keeps [blobs in place](configuration.md#in_place_blobs), themselves; a worker told to drain it too runs one of its jobs at a time. |
-| `--poll-interval <duration>` | `1s` | Minimum idle sleep between claim attempts. While the queue has no ready job, the sleep doubles up to 15 seconds (or `--poll-interval` if it is larger), plus jitter. A backed-off job that becomes ready sooner cuts the sleep short. |
+| `--queue <name>` | every configured queue | Queue to drain: `cache`, `replication` or `scan`. Repeatable; each queue runs its own worker pool sized by `max_concurrent_cache_jobs`, `max_concurrent_replication_jobs` or `max_concurrent_scan_jobs`. |
+| `--poll-interval <duration>` | `1s` | Minimum idle sleep between claim attempts. While the queue stays empty, the sleep doubles up to 15 seconds (or `--poll-interval` if it is larger), plus jitter. When the queue contains only backed-off envelopes, the worker extends the wait up to the soonest `not_before` (capped at 1 minute, or `--poll-interval` if it is larger). |
 
 **Example:**
 

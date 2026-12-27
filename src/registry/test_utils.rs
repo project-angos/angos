@@ -4,7 +4,6 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -16,7 +15,6 @@ use http_body_util::BodyExt;
 use reqwest::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, empty};
 use uuid::Uuid;
 
 use angos_cache::Config as CacheConfig;
@@ -24,22 +22,21 @@ use angos_oci::header::{DOCKER_CONTENT_DIGEST, DOCKER_UPLOAD_UUID};
 use angos_oci::http_range::RequestRange;
 use angos_oci::request::{
     CompleteUploadRequest, GetBlobRequest, GetManifestRequest, GetReferrersRequest,
-    GetUploadRequest, StartUploadRequest,
 };
 use angos_oci::{
     Descriptor, Digest, Manifest, MediaRange, MediaType, Namespace, Reference, Tag, UploadSessionId,
 };
 use angos_oci_client::RegistryClient;
-use angos_oci_service::{BlobGet, ManifestGet, ManifestWritten, StartUpload};
+use angos_oci_service::{ManifestGet, ManifestWritten};
 use angos_s3_client::Backend as S3HttpBackend;
 use angos_s3_client::test_util::{
     TEST_ACCESS_KEY, TEST_BUCKET, TEST_REGION, TEST_SECRET_KEY, test_endpoint,
 };
 use angos_secret::Secret;
-use angos_storage::fs::{Backend as StorageFsBackend, Durability};
+use angos_storage::fs::Backend as StorageFsBackend;
 use angos_storage::s3::Backend as StorageS3Backend;
 use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
-use angos_storage::{Error as StorageError, ObjectStore, PresignedStore};
+use angos_storage::{Error as StorageError, ObjectStore};
 use angos_transport::ResponseBody;
 
 use crate::configuration::RegexPattern;
@@ -50,8 +47,7 @@ use crate::metrics_provider;
 use crate::policy::RetentionPolicy;
 use crate::registry::blob_store::config::TransportFields;
 use crate::registry::blob_store::{BlobStore, BlobStoreConfig, FsBackendConfig, S3BackendConfig};
-use crate::registry::holding::{Access, readable};
-use crate::registry::keys::{LAYOUT_KEY, NamespaceExt};
+use crate::registry::keys::NamespaceExt;
 use crate::registry::manifest::{
     DEFAULT_MAX_MANIFEST_SIZE_BYTES, ReferencePolicy, StoreManifest, hosted_manifest_error,
 };
@@ -84,30 +80,15 @@ pub struct FsTestStack {
     pub blob_store: Arc<BlobStore>,
 }
 
-/// A [`fs_test_stack`] of that `layout`.
-pub async fn fs_test_stack_in(layout: BlobLayout) -> FsTestStack {
-    let stack = fs_test_stack();
-    if layout == BlobLayout::InPlace {
-        switch_to_in_place_blobs(&stack.metadata_store).await;
-    }
-    stack
-}
-
 pub fn fs_test_stack() -> FsTestStack {
     metrics_provider::initialize_metrics();
     let dir = TempDir::new().expect("temp dir for fs test stack");
     let metadata_store = Arc::new(MetadataStore::new(
-        Arc::new(StorageFsBackend::new(
-            &dir.path().join("meta"),
-            Durability::Buffered,
-        )),
+        Arc::new(StorageFsBackend::new(&dir.path().join("meta"), false)),
         Settings::default(),
     ));
     let blob_store = Arc::new(BlobStore::new(
-        Arc::new(StorageFsBackend::new(
-            &dir.path().join("blob"),
-            Durability::Buffered,
-        )),
+        Arc::new(StorageFsBackend::new(&dir.path().join("blob"), false)),
         None,
     ));
     FsTestStack {
@@ -117,79 +98,28 @@ pub fn fs_test_stack() -> FsTestStack {
     }
 }
 
-/// Hands out a fixed URL so the redirect fast path runs over any store.
-pub struct FixedPresigner;
-
-#[async_trait]
-impl PresignedStore for FixedPresigner {
-    async fn presign_get(
-        &self,
-        key: &str,
-        _ttl: Duration,
-        _content_type: Option<&str>,
-    ) -> Result<String, StorageError> {
-        Ok(format!("https://presigned.test/{key}"))
-    }
-}
-
 /// Resolver over a single named repository.
 pub fn single_repo_resolver(name: &str, repository: Repository) -> Arc<RepositoryResolver> {
     let mut repositories = HashMap::new();
     repositories.insert(name.to_string(), repository);
-    Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).expect("test resolver"))
+    Arc::new(RepositoryResolver::new(Arc::new(repositories)).expect("test resolver"))
 }
 
-/// The blob layout of a test's store.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BlobLayout {
-    /// The one 1.14 reads, which a store keeps until it is told to switch.
-    Former,
-    InPlace,
-}
-
-pub const EVERY_LAYOUT: &[BlobLayout] = &[BlobLayout::Former, BlobLayout::InPlace];
-
-/// Run `test` once per registry backend and layout, for the behaviour both
-/// layouts owe. One that looks at the keys of a layout pins it with
-/// [`for_each_backend_in`].
+/// Run `test` once per registry backend, naming the active one in the captured
+/// output and running the case's cleanup afterwards.
 pub async fn for_each_backend<F>(test: F)
 where
     F: AsyncFn(&dyn RegistryTestCase),
 {
-    for_each_backend_in(EVERY_LAYOUT, test).await;
-}
-
-/// Run `test` once per registry backend and layout given, naming the active
-/// ones in the captured output and running the case's cleanup afterwards.
-pub async fn for_each_backend_in<F>(layouts: &[BlobLayout], test: F)
-where
-    F: AsyncFn(&dyn RegistryTestCase),
-{
-    for layout in layouts {
-        let cases: [Box<dyn RegistryTestCase>; 2] = [
-            Box::new(FSRegistryTestCase::new()),
-            Box::new(S3RegistryTestCase::new()),
-        ];
-        for case in cases {
-            eprintln!("running against the {} backend, {layout:?}", case.name());
-            if *layout == BlobLayout::InPlace {
-                switch_to_in_place_blobs(&case.metadata_store()).await;
-            }
-            test(case.as_ref()).await;
-            case.cleanup().await;
-        }
+    let cases: [Box<dyn RegistryTestCase>; 2] = [
+        Box::new(FSRegistryTestCase::new()),
+        Box::new(S3RegistryTestCase::new()),
+    ];
+    for case in cases {
+        eprintln!("running against the {} backend", case.name());
+        test(case.as_ref()).await;
+        case.cleanup().await;
     }
-}
-
-/// Have `store` use the in-place layout, for so long that its collector runs.
-pub async fn switch_to_in_place_blobs(store: &MetadataStore) {
-    let body = json!({"switched_at": DateTime::UNIX_EPOCH}).to_string();
-    store
-        .object_store()
-        .put(LAYOUT_KEY, Bytes::from(body))
-        .await
-        .unwrap();
-    assert!(store.switched_now().await.unwrap());
 }
 
 /// A [`MetadataStore`] over `object`.
@@ -299,7 +229,7 @@ pub fn create_test_registry_with(
     validate_manifest_references: bool,
 ) -> Arc<Registry> {
     let resolver = Arc::new(
-        RepositoryResolver::try_new(create_test_repositories())
+        RepositoryResolver::new(create_test_repositories())
             .expect("test repositories must not have overlapping prefixes"),
     );
     let config = RegistryConfig {
@@ -317,7 +247,7 @@ pub fn create_test_registry_recording_pulls(
     metadata_store: Arc<MetadataStore>,
 ) -> Arc<Registry> {
     let resolver = Arc::new(
-        RepositoryResolver::try_new(create_test_repositories())
+        RepositoryResolver::new(create_test_repositories())
             .expect("test repositories must not have overlapping prefixes"),
     );
 
@@ -336,7 +266,7 @@ pub fn create_test_registry_with_max_manifest_size(
     max_manifest_size_bytes: usize,
 ) -> Arc<Registry> {
     let resolver = Arc::new(
-        RepositoryResolver::try_new(create_test_repositories())
+        RepositoryResolver::new(create_test_repositories())
             .expect("test repositories must not have overlapping prefixes"),
     );
     let config = RegistryConfig {
@@ -349,7 +279,7 @@ pub fn create_test_registry_with_max_manifest_size(
 
 /// Parse a media type that tests know to be valid.
 pub fn media_type(value: &str) -> MediaType {
-    MediaType::try_new(value).unwrap()
+    MediaType::new(value).unwrap()
 }
 
 /// An unfiltered referrers listing of `subject` at the default page size.
@@ -362,23 +292,16 @@ pub fn referrers_request(namespace: &Namespace, subject: &Digest) -> GetReferrer
     }
 }
 
-/// Open an upload session as a client does, in the layout the store uses.
-pub async fn start_upload(registry: &Registry, namespace: &Namespace) -> UploadSessionId {
-    let request = StartUploadRequest {
-        namespace: namespace.clone(),
-        digest_algorithm: None,
-        target: None,
-    };
-    match registry.handle_start_upload(None, request, empty()).await {
-        Ok(StartUpload::Session(session)) => session.session_id,
-        started => panic!("expected an upload session, got {started:?}"),
-    }
-}
-
 /// Upload `content` through the full registry upload state machine, returning
 /// its SHA-256 digest.
 pub async fn upload_blob(registry: &Registry, namespace: &Namespace, content: &[u8]) -> Digest {
-    let session_id = start_upload(registry, namespace).await;
+    let session_id = UploadSessionId::generate();
+    registry
+        .blob_store
+        .create_upload(namespace, &session_id, None)
+        .await
+        .unwrap();
+
     let body = content.to_vec();
     let digest = Digest::sha256_of_bytes(&body);
     registry
@@ -396,46 +319,6 @@ pub async fn upload_blob(registry: &Registry, namespace: &Namespace, content: &[
         .await
         .unwrap();
     digest
-}
-
-/// How much of an upload the registry says it has.
-pub async fn received(
-    registry: &Registry,
-    namespace: &Namespace,
-    session_id: &UploadSessionId,
-) -> Result<u64, Error> {
-    let request = GetUploadRequest {
-        namespace: namespace.clone(),
-        session_id: session_id.clone(),
-    };
-    Ok(registry.handle_upload_status(request).await?.received)
-}
-
-/// The blob as `namespace` reads it.
-pub async fn stored(
-    registry: &Registry,
-    namespace: &Namespace,
-    digest: &Digest,
-) -> Result<Vec<u8>, Error> {
-    let request = GetBlobRequest {
-        namespace: namespace.clone(),
-        digest: digest.clone(),
-        accepted_types: Vec::new(),
-        range: None,
-    };
-    let served = registry
-        .handle_get_blob(None, request, /* allow_redirect= */ false)
-        .await?;
-    let BlobGet::Content(content) = served else {
-        panic!("no redirect was allowed");
-    };
-    let mut body = Vec::new();
-    content
-        .reader
-        .take(content.total_length)
-        .read_to_end(&mut body)
-        .await?;
-    Ok(body)
 }
 
 /// Test seeding: make each `(link, target)` exist, through the same write the
@@ -483,7 +366,7 @@ pub async fn drop_links(
 }
 
 pub async fn create_link(m: &MetadataStore, namespace: &str, link: &LinkKind, digest: &Digest) {
-    let namespace = Namespace::try_new(namespace).unwrap();
+    let namespace = Namespace::new(namespace).unwrap();
     seed_links(m, &namespace, &[(link.clone(), digest.clone())])
         .await
         .unwrap();
@@ -514,7 +397,7 @@ pub fn test_downstream(
         namespace_filter: Vec::new(),
         max_concurrent_pushes: NonZeroUsize::new(4).unwrap(),
         prune: false,
-        local_namespace: Namespace::try_new("nginx").unwrap(),
+        local_namespace: Namespace::new("nginx").unwrap(),
         target_namespace: None,
     }
 }
@@ -529,12 +412,11 @@ pub async fn get_blob(
     digest: &Digest,
     range: Option<RequestRange>,
 ) -> Result<Response<ResponseBody>, Error> {
-    let access = if repository.is_pull_through() {
-        Access::Granted
+    let has_access = if repository.is_pull_through() {
+        registry.metadata_store.owns(namespace, digest).await?
     } else {
-        Access::Referenced
+        registry.metadata_store.can_read(namespace, digest).await?
     };
-    let hold = readable(&registry.metadata_store, namespace, digest, access).await?;
     let request = GetBlobRequest {
         namespace: namespace.clone(),
         digest: digest.clone(),
@@ -543,12 +425,10 @@ pub async fn get_blob(
     };
     let served = if repository.is_pull_through() {
         registry
-            .get_cached_blob(repository, &request, hold, /* allow_redirect= */ false)
+            .get_cached_blob(repository, &request, has_access, false)
             .await?
-    } else if let Some(hold) = hold {
-        registry
-            .serve_local_blob(&request, hold, /* allow_redirect= */ false)
-            .await?
+    } else if has_access {
+        registry.serve_local_blob(&request, false).await?
     } else {
         return Err(Error::BlobUnknown);
     };
@@ -576,22 +456,11 @@ pub async fn get_manifest(
     match repository.filter(|repository| repository.is_pull_through()) {
         Some(upstream) => {
             registry
-                .get_cached_manifest(
-                    upstream,
-                    &request,
-                    is_tag_immutable,
-                    /* may_redirect= */ false,
-                    client,
-                )
+                .get_cached_manifest(upstream, &request, is_tag_immutable, client)
                 .await
         }
         None => registry
-            .get_local_manifest(
-                namespace,
-                &request.reference,
-                /* may_redirect= */ false,
-                client,
-            )
+            .get_local_manifest(namespace, &request.reference, client)
             .await
             .map_err(|error| hosted_manifest_error(namespace, &request.reference, error)),
     }
@@ -634,10 +503,7 @@ pub async fn create_test_blob(
         &registry.metadata_store,
         namespace,
         &[
-            (
-                LinkKind::Tag(Tag::try_new("latest").unwrap()),
-                digest.clone(),
-            ),
+            (LinkKind::Tag(Tag::new("latest").unwrap()), digest.clone()),
             (LinkKind::ReferencedBy(digest.clone()), digest.clone()),
         ],
     )
@@ -680,8 +546,7 @@ impl FSRegistryTestCase {
         });
         let blob_store = Arc::new(config.build_backend().expect("fs blob backend"));
 
-        let meta_storage: Arc<dyn ObjectStore> =
-            Arc::new(StorageFsBackend::new(&meta_path, Durability::Buffered));
+        let meta_storage: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(&meta_path, false));
         let metadata_store = metadata_store_over(meta_storage);
         let registry = create_test_registry(blob_store.clone(), metadata_store.clone());
 
@@ -711,14 +576,6 @@ impl FSRegistryTestCase {
             ),
             ..case
         }
-    }
-
-    /// The same case over a store of that `layout`.
-    pub async fn in_layout(self, layout: BlobLayout) -> Self {
-        if layout == BlobLayout::InPlace {
-            switch_to_in_place_blobs(&self.metadata_store).await;
-        }
-        self
     }
 
     pub fn blob_root(&self) -> PathBuf {
@@ -779,7 +636,7 @@ impl S3RegistryTestCase {
         );
 
         let meta_http = Arc::new(
-            S3HttpBackend::try_new(&meta_connection.to_client_config()).expect("s3 http client"),
+            S3HttpBackend::new(&meta_connection.to_client_config()).expect("s3 http client"),
         );
         let meta_object_store: Arc<dyn ObjectStore> =
             Arc::new(StorageS3Backend::builder(meta_http).build());
@@ -818,7 +675,7 @@ impl RegistryTestCase for S3RegistryTestCase {
     /// store can delete it whole.
     async fn cleanup(&self) {
         let http = Arc::new(
-            S3HttpBackend::try_new(&s3_test_connection(String::new()).to_client_config())
+            S3HttpBackend::new(&s3_test_connection(String::new()).to_client_config())
                 .expect("s3 http client"),
         );
         let bucket = StorageS3Backend::builder(http).build();
@@ -849,7 +706,7 @@ pub fn repository_with_replication(
     replication: Vec<ReplicationDownstream>,
 ) -> Repository {
     Repository {
-        name: Namespace::try_new(name).unwrap(),
+        name: Namespace::new(name).unwrap(),
         namespace: None,
         upstreams: Vec::new(),
         replication,
@@ -897,19 +754,18 @@ pub fn angos_report(subject: &Digest, created: &str) -> (Vec<u8>, Descriptor) {
     (body, descriptor)
 }
 
-/// Push a config blob, a layer blob and a manifest naming both to `namespace`
-/// as `v1`, returning the (manifest, config, layer) digests.
+/// Seed a config blob, a layer blob, a manifest referencing both, and a `v1`
+/// tag link under `namespace`, returning the (manifest, config, layer) digests.
 pub async fn seed_manifest(
-    blob_store: &Arc<BlobStore>,
-    metadata_store: &Arc<MetadataStore>,
+    blob_store: &BlobStore,
+    metadata_store: &MetadataStore,
     namespace: &Namespace,
 ) -> (Digest, Digest, Digest) {
-    let registry = create_test_registry(blob_store.clone(), metadata_store.clone());
     let config_bytes = br#"{"config":true}"#.to_vec();
     let layer_bytes = b"layer-bytes".to_vec();
 
-    let config_digest = upload_blob(&registry, namespace, &config_bytes).await;
-    let layer_digest = upload_blob(&registry, namespace, &layer_bytes).await;
+    let config_digest = put_blob_direct(blob_store, &config_bytes).await;
+    let layer_digest = put_blob_direct(blob_store, &layer_bytes).await;
 
     let manifest = json!({
         "schemaVersion": 2,
@@ -925,10 +781,31 @@ pub async fn seed_manifest(
             "size": layer_bytes.len(),
         }],
     });
-    let tag = Reference::Tag(Tag::try_new("v1").unwrap());
-    let body = manifest.to_string();
-    let pushed = put_manifest_direct(&registry, namespace, &tag, None, body.as_bytes()).await;
-    (pushed.unwrap().digest, config_digest, layer_digest)
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let manifest_digest = put_blob_direct(blob_store, &manifest_bytes).await;
+
+    seed_links(
+        metadata_store,
+        namespace,
+        &[
+            (
+                LinkKind::Tag(Tag::new("v1").unwrap()),
+                manifest_digest.clone(),
+            ),
+            (
+                LinkKind::ReferencedBy(manifest_digest.clone()),
+                config_digest.clone(),
+            ),
+            (
+                LinkKind::ReferencedBy(manifest_digest.clone()),
+                layer_digest.clone(),
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+
+    (manifest_digest, config_digest, layer_digest)
 }
 
 /// The value of `name` on a served response, panicking when absent: a test
@@ -954,7 +831,7 @@ pub fn response_digest(response: &Response<ResponseBody>) -> Digest {
 
 /// The `Docker-Upload-UUID` an upload session response served.
 pub fn response_session_id(response: &Response<ResponseBody>) -> UploadSessionId {
-    UploadSessionId::try_new(
+    UploadSessionId::new(
         response_header(response, &DOCKER_UPLOAD_UUID)
             .to_str()
             .expect("a session id is printable ASCII"),

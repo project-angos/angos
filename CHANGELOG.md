@@ -12,9 +12,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `SECURITY.md` names the supported versions and takes vulnerability reports through GitHub's private advisory form.
 - `angos reconcile index --concurrency`, 25 by default, sets how many namespaces it checks and listings it reclaims at once.
 - Upload-session responses on an S3 blob store carry `OCI-Chunk-Min-Length`, set to `multipart_part_size`.
-- `[global] in_place_blobs`, off by default, switches the store to a layout where an upload writes a layer once, at its final place, and where the servers reclaim unused layers and idle uploads while they serve, without a scheduled `angos scrub`. The switch is permanent for the store, which 1.14 cannot use any more; with the default, Angos writes the layout of 1.14.
-- `[global] gc_window_secs`, 86400 by default, sets how long a store that keeps blobs in place holds a layer no manifest uses.
-- The metrics `angos_storage_layout_switched`, `angos_gc_reclaimed_blobs_total`, `angos_gc_reclaimed_bytes_total` and `angos_gc_swept_sessions_total` tell which layout the store uses and what the servers reclaim. `angos_job_queue_pending{queue="gc"}` counts what they still have to do on a store that keeps blobs in place, with or without `[global.job_queue]`.
 
 ### Changed
 
@@ -32,10 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Listing one repository's namespaces stops at the end of that repository instead of also reading every namespace whose name merely starts the same way, such as `library/*` for `lib`.
 - `angos prune` walks the upload tree once instead of twice, and a dry run lists each upload of an orphan namespace once.
 - **Breaking:** a pull-through repository indexes a layer on demand only when it has an index policy, its own or `[global.index]`, so a reader can no longer have the registry fetch and index every layer the upstream holds. Without one, the layer entries endpoint answers `404` for a layer that has no listing; `default = "skip"` restores indexing on first open.
-- A manifest's revision record also holds the manifest, so Angos answers a manifest download from the metadata store, and `enable_manifest_redirect` only redirects to manifests that an earlier version stored. `angos scrub` writes a manifest missing from the blob store back from there, instead of removing its revision and tags.
 - **Breaking:** on an S3 blob store, a `PATCH` shorter than `multipart_part_size` that follows another short one answers `400 BLOB_UPLOAD_INVALID`, so a client pushing a blob in many small chunks no longer makes Angos download and upload the staged bytes again for each one.
-- Angos ends a request whose client sends nothing for 60 seconds in the middle of its body, so an upload whose client vanished can go on elsewhere.
-- `[global] listing_read_concurrency`, 16 by default, also sets how many reads a scan job, `angos reconcile scan` and `angos prune` keep in flight to find an image's scan reports, instead of a fixed 16.
 
 ### Removed
 
@@ -50,7 +44,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A manifest push or mount reads only the gc run markers covering its own blobs, whose keys now name the range they cover, instead of every marker a reclaim left behind.
 - `angos prune` keeps a child manifest pushed after the index naming it for as long as the index resolves, instead of deleting it as untagged content before scrub records its pin.
 - `angos scrub` verifies each blob reference with one existence check, so its time no longer grows quadratically with the number of revisions sharing a layer.
-- `angos scrub --dry-run` reports the whole store when a queued job record does not parse, instead of failing on it.
 - A slow or refused upstream token exchange delays only the requests waiting for the same token, and gives up after 30 seconds.
 - A job whose worker dies before it finishes spends one of its `max_attempts` when another worker takes it over, so the queue dead-letters a job that keeps crashing its worker instead of running it forever.
 - Uploads to S3 hold at most 8 part buffers per replica, so upload memory stays under 8 × `multipart_part_size` and further uploads wait instead of exhausting memory.
@@ -73,7 +66,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `angos reconcile replication` with `prune = true` keeps the referrers fallback tags that replication writes on OCI 1.0 downstreams.
 - A hung downstream no longer stalls replication to the others: the server and each worker run at most half of `max_concurrent_replication_jobs` against one downstream, and a job finding its downstream at that limit waits a second without spending a run.
 - An idle `angos worker` backs off from `--poll-interval` to 15 seconds between polls of an empty queue, and stops at shutdown without finishing its wait.
-- A server or worker whose queue holds only jobs due later polls it as often as an empty one instead of waiting up to a minute, so a job that another process queues starts sooner.
 - A pull-through repository asks the upstream for every manifest type, whatever the client's `Accept` lists, so a client that accepts no index no longer caches a single-platform manifest under a multi-platform tag for everyone.
 - A pull-through cache miss records its pull, `GET` and `HEAD` alike, so `last_pulled_at` and `top_pulled` retention no longer delete an image pulled only once.
 - A pull of a cached mutable tag serves the cached copy when the upstream does not answer its check within 10 seconds, instead of waiting out the connect or read timeout.
@@ -87,15 +79,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - "Load more" no longer shows a repository, namespace or upload twice when the listing changed between pages or a page loads twice.
 - Synchronous event webhooks receive each event at the same time, and an operation stops delivering its events at the first one a required webhook fails.
 - `query_timeout` counts from the start of each request instead of the connection, so it no longer cuts a long transfer on an old keep-alive connection.
-- Angos sends the end of a response at once instead of waiting until the client acknowledges the rest, so a download of a small blob takes up to 40 ms less.
 - A replica whose clock runs ahead no longer deletes a gc run marker that still protects pushes on other replicas; scrub and prune reap a leftover marker only once it is `gc_grace_secs` past its expiry.
 - `angos scrub` applies `--concurrency` to its filesystem listing reclaim instead of handling one namespace and one listing at a time.
-- On S3, `angos scrub` no longer lists the first 1,000 keys of a larger store twice.
 - The scanner service stops on `SIGTERM` and kills the scans in flight instead of leaving their scanner processes behind; the registry retries their jobs.
 - A chunk refused for its range has its body read, up to 64 MiB, before the `416`, so the client sees the answer instead of a connection reset.
-- A manifest pushed while `angos scrub` deletes an unused manifest with the same digest stays, instead of going with the old one after the push answered `201`.
-- An upload goes on after the connection breaks or the server dies in the middle of a chunk, on a filesystem store too: the client asks for the upload status and sends the rest to any server. After the death of a server that request waits about 20 seconds, to be sure that the first one is dead.
-- The web UI's page titles show `Angos`, the default registry name, until the configuration loads, instead of `angos`.
 
 ### Security
 

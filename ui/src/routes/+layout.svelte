@@ -11,10 +11,12 @@
 	import { trail } from '#lib/trail.svelte.js';
 
 	let { children } = $props();
+	let registryName = $state('Angos');
 	let signInError: string | null = $state(null);
 
 	onMount(async () => {
 		await loadConfig();
+		registryName = getRegistryName();
 		signInError = await completeSignIn();
 	});
 </script>
@@ -27,7 +29,7 @@
 			<rect x="10" y="54" width="70" height="10" rx="3" fill="currentColor" opacity="0.5" />
 			<rect x="10" y="72" width="80" height="10" rx="3" fill="currentColor" opacity="0.3" />
 		</svg>
-		{getRegistryName()}
+		{registryName}
 	</a>
 	<nav class="crumbs" aria-label="Breadcrumb">
 		{#each trail.items as item, i (i)}

@@ -4,7 +4,6 @@ use std::time::{Duration as StdDuration, Instant};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::join;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -21,16 +20,14 @@ use crate::registry::blob_store::BlobStore;
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::test_utils::{
-    EVERY_LAYOUT, FsTestStack, create_test_registry, downstream_client, fs_test_stack,
-    fs_test_stack_in, media_type, put_blob_direct, put_manifest_direct, seed_manifest,
-    test_downstream,
+    FsTestStack, downstream_client, fs_test_stack, media_type, put_blob_direct, test_downstream,
 };
 use crate::replication::pipeline::{
     MAX_INDEX_DEPTH, PushContext, PushOutcome, delete_manifest, push_blobs, push_manifest,
     push_one_blob, upload_into_session,
 };
 use crate::replication::{Error, ReplicationDownstream};
-use crate::test_fixtures::mocks::{mount_blob_upload_accepted, mount_blobs_present};
+use crate::test_fixtures::mocks::mount_blob_upload_accepted;
 
 const NAMESPACE: &str = "nginx";
 
@@ -171,7 +168,7 @@ async fn referrers_fallback_merges_a_timestamp_less_index_on_an_oci_1_0_downstre
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = PushContext {
         source_ts: Some(instant(SOURCE_TS)),
         ..push_context(&downstream, &blob_store, &metadata_store, &namespace)
@@ -179,7 +176,7 @@ async fn referrers_fallback_merges_a_timestamp_less_index_on_an_oci_1_0_downstre
     push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await
@@ -240,12 +237,12 @@ async fn referrers_fallback_propagates_transient_get_error_without_clobbering() 
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let result = push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await;
@@ -300,12 +297,12 @@ async fn referrers_fallback_errors_on_unparseable_index_without_clobbering() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let result = push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await;
@@ -392,10 +389,10 @@ async fn concurrent_same_subject_referrers_merge_without_lost_update() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
-    let (v1, v2) = (Tag::try_new("v1").unwrap(), Tag::try_new("v2").unwrap());
-    let (a, b) = join!(
+    let (v1, v2) = (Tag::new("v1").unwrap(), Tag::new("v2").unwrap());
+    let (a, b) = tokio::join!(
         push_manifest(&ctx, &digest_a, Some(&v1), bytes_a),
         push_manifest(&ctx, &digest_b, Some(&v2), bytes_b),
     );
@@ -446,12 +443,12 @@ async fn no_referrers_fallback_when_downstream_indexes_subject() {
 
     // Any fallback-tag PUT would 404 (no mock) and surface as an error.
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await
@@ -507,17 +504,12 @@ async fn root_index_children_push_concurrently() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let started = Instant::now();
-    push_manifest(
-        &ctx,
-        &index_digest,
-        Some(&Tag::try_new("v1").unwrap()),
-        index,
-    )
-    .await
-    .unwrap();
+    push_manifest(&ctx, &index_digest, Some(&Tag::new("v1").unwrap()), index)
+        .await
+        .unwrap();
 
     // One at a time, the four 500 ms child PUTs take at least two seconds.
     assert!(
@@ -603,9 +595,9 @@ async fn a_manifest_named_many_times_is_pushed_once() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
-    push_manifest(&ctx, &root_digest, Some(&Tag::try_new("v1").unwrap()), root)
+    push_manifest(&ctx, &root_digest, Some(&Tag::new("v1").unwrap()), root)
         .await
         .unwrap();
 
@@ -660,7 +652,7 @@ async fn push_blob_mounts_cross_repo_when_sibling_namespace_holds_it() {
     for blob in [&config, &layer] {
         metadata_store
             .insert_reference(
-                &Namespace::try_new(SIBLING).unwrap(),
+                &Namespace::new(SIBLING).unwrap(),
                 blob,
                 &LinkKind::Blob((*blob).clone()),
             )
@@ -691,12 +683,12 @@ async fn push_blob_mounts_cross_repo_when_sibling_namespace_holds_it() {
     mount_manifest_put(&mock_server, NAMESPACE, "v1", &manifest_digest).await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await
@@ -737,11 +729,11 @@ async fn push_blob_offers_only_a_replicated_namespace_of_its_repository() {
             metadata_store,
             blob_store,
         } = fs_test_stack();
-        let namespace = Namespace::try_new("nginx/app").unwrap();
+        let namespace = Namespace::new("nginx/app").unwrap();
         let blob = put_blob_direct(&blob_store, b"shared layer").await;
         for holder in FOREIGN.into_iter().chain(sibling).chain(["nginx/app"]) {
             metadata_store
-                .grant(&Namespace::try_new(holder).unwrap(), &blob)
+                .grant(&Namespace::new(holder).unwrap(), &blob)
                 .await
                 .unwrap();
         }
@@ -766,7 +758,7 @@ async fn push_blob_offers_only_a_replicated_namespace_of_its_repository() {
             .await;
 
         let downstream = ReplicationDownstream {
-            target_namespace: target.map(|target| Namespace::try_new(target).unwrap()),
+            target_namespace: target.map(|target| Namespace::new(target).unwrap()),
             namespace_filter: filter
                 .map(|filter| Regex::new(filter).unwrap())
                 .into_iter()
@@ -824,7 +816,7 @@ async fn push_blob_falls_back_to_upload_when_mount_is_rejected() {
 
     metadata_store
         .insert_reference(
-            &Namespace::try_new(SIBLING).unwrap(),
+            &Namespace::new(SIBLING).unwrap(),
             &config,
             &LinkKind::Blob(config.clone()),
         )
@@ -861,12 +853,12 @@ async fn push_blob_falls_back_to_upload_when_mount_is_rejected() {
     mount_manifest_put(&mock_server, NAMESPACE, "v1", &manifest_digest).await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await
@@ -908,12 +900,12 @@ async fn repeated_layer_digest_uploads_the_blob_once() {
     mount_manifest_put(&mock_server, NAMESPACE, "v1", &manifest_digest).await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await
@@ -1011,12 +1003,12 @@ async fn converged_tag_push_skips_the_blob_sweep_but_puts_the_manifest() {
     mount_manifest_put(&mock_server, NAMESPACE, "v1", &manifest_digest).await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let outcome = push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await
@@ -1086,12 +1078,12 @@ async fn converged_child_skips_its_own_put_inside_index_recursion() {
     mount_manifest_put(&mock_server, NAMESPACE, "v1", &index_digest).await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let outcome = push_manifest(
         &ctx,
         &index_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         index_bytes,
     )
     .await
@@ -1146,12 +1138,12 @@ async fn blob_head_503_fails_the_push_without_upload_attempt() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let result = push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await;
@@ -1224,12 +1216,12 @@ async fn failed_patch_cancels_the_upload_session() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let result = push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await;
@@ -1287,12 +1279,12 @@ async fn converged_subject_manifest_still_pushes_referrers_fallback() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await
@@ -1332,12 +1324,12 @@ async fn push_manifest_puts_when_downstream_holds_a_different_digest() {
     mount_manifest_put(&mock_server, NAMESPACE, "v1", &manifest_digest).await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     push_manifest(
         &ctx,
         &manifest_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         manifest_bytes,
     )
     .await
@@ -1376,10 +1368,9 @@ async fn push_index_recovers_typeless_child_content_type_from_link() {
     // Seed only the child's revision link with its stored media type.
     metadata_store
         .put_revision(
-            &Namespace::try_new(NAMESPACE).unwrap(),
+            &Namespace::new(NAMESPACE).unwrap(),
             &child_digest.clone(),
             Some(media_type(OCI_MANIFEST_MEDIA_TYPE)),
-            None,
             None,
         )
         .await
@@ -1407,70 +1398,18 @@ async fn push_index_recovers_typeless_child_content_type_from_link() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     push_manifest(
         &ctx,
         &index_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         index_bytes,
     )
     .await
     .expect("a typeless child must recover its Content-Type and the index must land");
 
     drop(mock_server);
-}
-
-/// The registry cache of `BuildKit` is an index of layers, which no retry makes
-/// manifests; an image among them is read from its record.
-#[tokio::test]
-async fn an_index_replicates_its_manifests_and_never_a_layer() {
-    metrics_provider::initialize_metrics();
-    for layout in EVERY_LAYOUT {
-        let mock_server = MockServer::start().await;
-        let stack = fs_test_stack_in(*layout).await;
-        let (blob_store, metadata_store) = (&stack.blob_store, &stack.metadata_store);
-        let namespace = Namespace::try_new(NAMESPACE).unwrap();
-        let (image, config, layer) = seed_manifest(blob_store, metadata_store, &namespace).await;
-        let registry = create_test_registry(blob_store.clone(), metadata_store.clone());
-        let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-        let ctx = push_context(&downstream, blob_store, metadata_store, &namespace);
-        let tag = Tag::try_new("v2").unwrap();
-        let index = async |child: &Digest| {
-            let body = json!({
-                "schemaVersion": 2,
-                "mediaType": OCI_INDEX_MEDIA_TYPE,
-                "manifests": [{
-                    "mediaType": OCI_MANIFEST_MEDIA_TYPE,
-                    "digest": child,
-                    "size": 1,
-                }],
-            });
-            let body = body.to_string().into_bytes();
-            let reference = Reference::Tag(tag.clone());
-            let put = put_manifest_direct(&registry, &namespace, &reference, None, &body)
-                .await
-                .unwrap();
-            (put.digest, body)
-        };
-
-        mount_blobs_present(&mock_server, NAMESPACE, &[&config, &layer]).await;
-        mount_manifest_put(&mock_server, NAMESPACE, &image.to_string(), &image).await;
-        let (digest, body) = index(&image).await;
-        // Only 1.14 needs this copy of the manifest: its record holds the body.
-        blob_store.delete_blob(&image).await.unwrap();
-        mount_manifest_put(&mock_server, NAMESPACE, tag.as_ref(), &digest).await;
-        push_manifest(&ctx, &digest, Some(&tag), body)
-            .await
-            .unwrap();
-
-        let (digest, body) = index(&layer).await;
-        let refused = push_manifest(&ctx, &digest, None, body).await;
-        assert!(
-            matches!(refused, Err(Error::InvalidManifest(_))),
-            "{refused:?}"
-        );
-    }
 }
 
 /// A body that can never parse is terminal: reporting it as `Internal` would
@@ -1486,19 +1425,14 @@ async fn push_manifest_rejects_invalid_content_as_terminal() {
     // The rejection precedes every HTTP call, so the downstream is unroutable
     // on purpose: a dialled request surfaces as `Client`, failing the assert.
     let downstream = test_downstream("test".to_string(), downstream_client("http://127.0.0.1:1"));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
 
     let unparseable = b"not json".to_vec();
     let stored = put_blob_direct(&blob_store, &unparseable).await;
-    let error = push_manifest(
-        &ctx,
-        &stored,
-        Some(&Tag::try_new("v1").unwrap()),
-        unparseable,
-    )
-    .await
-    .expect_err("an unparseable body must fail the push");
+    let error = push_manifest(&ctx, &stored, Some(&Tag::new("v1").unwrap()), unparseable)
+        .await
+        .expect_err("an unparseable body must fail the push");
     assert!(
         matches!(error, Error::InvalidManifest(_)),
         "an unparseable body must be terminal, got: {error:?}"
@@ -1525,9 +1459,9 @@ async fn delete_manifest_stamps_header_and_distinguishes_superseded() {
 
     delete_manifest(
         &downstream_client(&mock_server.uri()),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Reference::Tag(Tag::try_new("v1").unwrap()),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Reference::Tag(Tag::new("v1").unwrap()),
         None,
         Some(instant(SOURCE_TS)),
     )
@@ -1551,9 +1485,9 @@ async fn delete_manifest_of_absent_target_is_converged_not_pushed() {
 
     let outcome = delete_manifest(
         &downstream_client(&mock_server.uri()),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Reference::Tag(Tag::try_new("gone").unwrap()),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Reference::Tag(Tag::new("gone").unwrap()),
         None,
         None,
     )
@@ -1582,9 +1516,9 @@ async fn delete_manifest_of_unsupported_downstream_is_unsupported_not_error() {
 
     let outcome = delete_manifest(
         &downstream_client(&mock_server.uri()),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Reference::Tag(Tag::try_new("v1").unwrap()),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Reference::Tag(Tag::new("v1").unwrap()),
         None,
         None,
     )
@@ -1608,9 +1542,9 @@ async fn delete_manifest_propagates_non_superseded_409_as_error() {
 
     let result = delete_manifest(
         &downstream_client(&mock_server.uri()),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Reference::Tag(Tag::try_new("v1").unwrap()),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Reference::Tag(Tag::new("v1").unwrap()),
         None,
         None,
     )
@@ -1648,7 +1582,7 @@ async fn upload_into_session_cancels_when_local_blob_read_fails() {
         .await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
     let result = upload_into_session(&ctx, &absent, &session).await;
     assert!(result.is_err(), "a missing local blob must fail the upload");
@@ -1723,8 +1657,8 @@ async fn deleting_last_referrer_removes_the_fallback_tag() {
 
     let outcome = delete_manifest(
         &downstream_client(&mock_server.uri()),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Namespace::try_new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
         &Reference::Digest(referrer.clone()),
         None,
         None,
@@ -1790,8 +1724,8 @@ async fn deleting_a_referrer_keeps_its_siblings_in_the_fallback_index() {
 
     delete_manifest(
         &downstream_client(&mock_server.uri()),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Namespace::try_new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
         &Reference::Digest(referrer.clone()),
         None,
         None,
@@ -1872,8 +1806,8 @@ async fn a_retried_delete_prunes_the_fallback_index_from_the_carried_subject() {
 
     delete_manifest(
         &downstream_client(&mock_server.uri()),
-        &Namespace::try_new(NAMESPACE).unwrap(),
-        &Namespace::try_new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::new(NAMESPACE).unwrap(),
         &Reference::Digest(referrer.clone()),
         Some(&subject),
         None,
@@ -1936,7 +1870,7 @@ async fn a_failing_blob_lets_its_siblings_finish_their_upload() {
     });
     let manifest = Manifest::from_slice(body.to_string().as_bytes()).unwrap();
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
 
     push_blobs(&ctx, &manifest)
@@ -1976,13 +1910,13 @@ async fn an_index_child_over_the_manifest_limit_is_refused_before_it_is_read() {
     let index_digest = put_blob_direct(&blob_store, &index_bytes).await;
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
 
     let error = push_manifest(
         &ctx,
         &index_digest,
-        Some(&Tag::try_new("v1").unwrap()),
+        Some(&Tag::new("v1").unwrap()),
         index_bytes,
     )
     .await
@@ -2031,10 +1965,10 @@ async fn an_index_chain_deeper_than_the_cap_is_refused() {
     }
 
     let downstream = test_downstream("test".to_string(), downstream_client(&mock_server.uri()));
-    let namespace = Namespace::try_new(NAMESPACE).unwrap();
+    let namespace = Namespace::new(NAMESPACE).unwrap();
     let ctx = push_context(&downstream, &blob_store, &metadata_store, &namespace);
 
-    let error = push_manifest(&ctx, &digest, Some(&Tag::try_new("v1").unwrap()), bytes)
+    let error = push_manifest(&ctx, &digest, Some(&Tag::new("v1").unwrap()), bytes)
         .await
         .expect_err("a chain past the cap must not be followed");
     assert!(

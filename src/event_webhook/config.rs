@@ -92,13 +92,11 @@ where
 mod tests {
     use std::path::PathBuf;
 
-    use toml::de::Error as TomlError;
-
     use angos_mtls_client::Pem;
 
     use crate::event_webhook::config::EventWebhookConfig;
 
-    fn parse(fields: &str) -> Result<EventWebhookConfig, TomlError> {
+    fn parse(fields: &str) -> Result<EventWebhookConfig, toml::de::Error> {
         toml::from_str(&format!(
             "url = \"https://example.com/webhook\"\nevents = [\"manifest.push\"]\n{fields}"
         ))

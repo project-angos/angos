@@ -17,14 +17,11 @@ use crate::event_webhook::event::EventKind;
 use crate::jobs::store::JobHandler;
 use crate::registry::Error as RegistryError;
 use crate::registry::Repository;
-use crate::registry::blob_store::BlobStore;
-use crate::registry::collector::Collector;
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
-use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository::Config;
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::registry::test_utils::{
-    FsTestStack, fs_test_stack, put_blob_direct, single_repo_resolver, test_job_store,
+    FsTestStack, fs_test_stack, put_blob_direct, single_repo_resolver,
 };
 use crate::test_fixtures::client::test_client_config;
 
@@ -35,7 +32,7 @@ async fn mirror(upstream: &MockServer) -> Arc<RepositoryResolver> {
         ..Default::default()
     };
     let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-    let repository = Repository::try_new(
+    let repository = Repository::new(
         "mirror",
         &config,
         &cache_backend,
@@ -60,11 +57,6 @@ async fn upstream_serving(content: &[u8]) -> MockServer {
     server
 }
 
-fn collector_over(blob_store: &Arc<BlobStore>, metadata_store: &Arc<MetadataStore>) -> Collector {
-    let jobs = test_job_store(metadata_store);
-    Collector::new(blob_store.clone(), metadata_store.clone(), jobs)
-}
-
 /// A fill makes the blob visible to the namespace and emits one `blob.push`
 /// with the internal `cache` actor.
 #[tokio::test]
@@ -87,9 +79,8 @@ async fn cache_fill_emits_blob_push_with_internal_actor() {
     };
     let mut webhooks = HashMap::new();
     webhooks.insert("cache-hook".to_string(), webhook);
-    let dispatcher =
-        EventDispatcher::try_new(webhooks, vec!["cache-hook".to_string()], HashMap::new())
-            .expect("dispatcher build");
+    let dispatcher = EventDispatcher::new(webhooks, vec!["cache-hook".to_string()], HashMap::new())
+        .expect("dispatcher build");
 
     let FsTestStack {
         dir: _dir,
@@ -98,12 +89,13 @@ async fn cache_fill_emits_blob_push_with_internal_actor() {
     } = fs_test_stack();
     let content = b"upstream blob bytes";
     let upstream = upstream_serving(content).await;
-    let namespace = Namespace::try_new("mirror/app").unwrap();
+    let namespace = Namespace::new("mirror/app").unwrap();
     let digest = Digest::sha256_of_bytes(content);
 
     let handler = CacheFillJobHandler::new(
         mirror(&upstream).await,
-        collector_over(&blob_store, &metadata_store),
+        blob_store,
+        metadata_store.clone(),
         Some(Arc::new(dispatcher)),
         u64::MAX,
     );
@@ -133,11 +125,12 @@ async fn a_fill_grants_no_stored_bytes_the_upstream_does_not_serve() {
     let stack = fs_test_stack();
     let upstream = MockServer::start().await;
     let digest = put_blob_direct(&stack.blob_store, b"another tenant's private layer").await;
-    let namespace = Namespace::try_new("mirror/app").unwrap();
+    let namespace = Namespace::new("mirror/app").unwrap();
 
     let handler = CacheFillJobHandler::new(
         mirror(&upstream).await,
-        collector_over(&stack.blob_store, &stack.metadata_store),
+        stack.blob_store.clone(),
+        stack.metadata_store.clone(),
         None,
         u64::MAX,
     );
@@ -164,12 +157,13 @@ async fn a_fill_refuses_a_blob_past_max_blob_size() {
     let stack = fs_test_stack();
     let content = b"nine byte";
     let upstream = upstream_serving(content).await;
-    let namespace = Namespace::try_new("mirror/app").unwrap();
+    let namespace = Namespace::new("mirror/app").unwrap();
     let digest = Digest::sha256_of_bytes(content);
 
     let handler = CacheFillJobHandler::new(
         mirror(&upstream).await,
-        collector_over(&stack.blob_store, &stack.metadata_store),
+        stack.blob_store.clone(),
+        stack.metadata_store.clone(),
         None,
         8,
     );

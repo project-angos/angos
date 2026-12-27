@@ -9,7 +9,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use reqwest::Client;
-use serde_json::json;
 use tracing::{debug, info};
 
 use angos_mtls_client::build_client;
@@ -21,7 +20,7 @@ use crate::event_webhook::event::EventActor;
 use crate::jobs::store::{Error, JobEnvelope, JobHandler};
 use crate::registry::Registry;
 use crate::registry::blob_store::BlobStore;
-use crate::registry::manifest::{parse_stored, read_manifest_body};
+use crate::registry::manifest::read_manifest;
 use crate::registry::metadata_store::MetadataStore;
 use crate::scan::{
     CREATED_ANNOTATION, EMPTY_CONFIG_BODY, SARIF_MEDIA_TYPE, SCAN_ACTOR, SCAN_IMAGE_KIND,
@@ -38,7 +37,7 @@ pub struct ScanJobHandler {
 }
 
 impl ScanJobHandler {
-    pub fn try_new(
+    pub fn new(
         registry: Arc<Registry>,
         blob_store: Arc<BlobStore>,
         metadata_store: Arc<MetadataStore>,
@@ -68,31 +67,23 @@ impl ScanJobHandler {
         } = payload;
         // Gone before the job ran, or not an image after all: nothing to do,
         // and a retry would find the same.
-        let (metadata_store, blob_store) = (&self.metadata_store, &self.blob_store);
-        let body = read_manifest_body(metadata_store, blob_store, namespace, digest).await;
-        let size = body.as_ref().map_or(0, Vec::len);
-        let Some(manifest) = parse_stored(body)? else {
+        let Some(manifest) = read_manifest(&self.blob_store, digest).await? else {
             debug!("Scan of {namespace}@{digest} skipped: the manifest is gone");
             return Ok(());
         };
         if !manifest.is_plain_image() {
             return Ok(());
         }
-        let reports = scan_reports(
-            metadata_store,
-            namespace,
-            digest,
-            self.registry.listing_read_concurrency(),
-        )
-        .await?;
+        let reports = scan_reports(&self.metadata_store, namespace, digest).await?;
         if !force && reported_since(&reports, *reported_before) {
             debug!("Scan of {namespace}@{digest} skipped: already reported");
             return Ok(());
         }
+        let size = self.blob_store.size(digest).await?;
         let subject = Descriptor {
             media_type: manifest.media_type.unwrap_or_else(MediaType::oci_manifest),
             digest: digest.clone(),
-            size: size as u64,
+            size,
             annotations: HashMap::default(),
             artifact_type: None,
             platform: None,
@@ -113,7 +104,7 @@ impl ScanJobHandler {
             .client
             .post(format!("{}/scan", self.url))
             .bearer_auth(self.token.expose())
-            .json(&json!({ "namespace": namespace, "digest": digest }))
+            .json(&serde_json::json!({ "namespace": namespace, "digest": digest }))
             .send()
             .await
             .map_err(|e| Error::Execution(format!("scanner service: {e}")))?;
@@ -147,7 +138,7 @@ impl ScanJobHandler {
         report: &[u8],
     ) -> Result<(), Error> {
         let sarif =
-            MediaType::try_new(SARIF_MEDIA_TYPE).map_err(|e| Error::Execution(e.to_string()))?;
+            MediaType::new(SARIF_MEDIA_TYPE).map_err(|e| Error::Execution(e.to_string()))?;
         let config = self
             .push_blob(namespace, MediaType::oci_empty(), EMPTY_CONFIG_BODY)
             .await?;

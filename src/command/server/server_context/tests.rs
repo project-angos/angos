@@ -22,7 +22,6 @@ use crate::command::server::server_context::{
 use crate::configuration::{Configuration, TrustedProxy};
 use crate::event_webhook::dispatcher::EventDispatcher;
 use crate::identity::RequestScheme;
-use crate::registry::metadata_store::layout::LayoutAccess;
 use crate::registry::test_utils::test_job_store;
 use crate::registry::{Registry, RegistryConfig};
 use crate::test_fixtures::configuration::{load_config, minimal_config};
@@ -41,9 +40,7 @@ pub async fn create_test_server_context_from_config(config: &Configuration) -> S
         blob_store,
         metadata_store,
         repositories,
-    } = bootstrap::build_context(config, &cache, LayoutAccess::default())
-        .await
-        .unwrap();
+    } = bootstrap::build_context(config, &cache).await.unwrap();
 
     let registry_config = RegistryConfig {
         update_pull_time: config.global.update_pull_time,
@@ -55,7 +52,7 @@ pub async fn create_test_server_context_from_config(config: &Configuration) -> S
         ..RegistryConfig::new(test_job_store(&metadata_store))
     };
     let registry = Registry::new(blob_store, metadata_store, repositories, registry_config);
-    ServerContext::try_new(config, registry).unwrap()
+    ServerContext::new(config, registry).unwrap()
 }
 
 #[tokio::test]
@@ -170,8 +167,8 @@ async fn proxy_namespace_resolves_to_the_mirroring_repository() {
         .parse()
         .unwrap();
     let mut route = Route::Oci(OciEndpoint::Manifest(ManifestEndpoint::Get {
-        namespace: Namespace::try_new("library/nginx").unwrap(),
-        reference: Reference::Tag(Tag::try_new("latest").unwrap()),
+        namespace: Namespace::new("library/nginx").unwrap(),
+        reference: Reference::Tag(Tag::new("latest").unwrap()),
     }));
 
     let served = context
@@ -198,7 +195,7 @@ async fn proxy_namespace_leaves_an_already_prefixed_request() {
         .parse()
         .unwrap();
     let mut route = Route::Oci(OciEndpoint::ListTags {
-        namespace: Namespace::try_new("docker-hub/library/nginx").unwrap(),
+        namespace: Namespace::new("docker-hub/library/nginx").unwrap(),
         n: None,
         last: None,
     });
@@ -224,7 +221,7 @@ async fn an_unclaimed_proxy_namespace_is_ignored() {
 
     let uri: Uri = "/v2/library/nginx/tags/list?ns=quay.io".parse().unwrap();
     let mut route = Route::Oci(OciEndpoint::ListTags {
-        namespace: Namespace::try_new("library/nginx").unwrap(),
+        namespace: Namespace::new("library/nginx").unwrap(),
         n: None,
         last: None,
     });
@@ -253,8 +250,8 @@ async fn proxy_namespace_leaves_a_write_alone() {
         .parse()
         .unwrap();
     let mut route = Route::Oci(OciEndpoint::Manifest(ManifestEndpoint::Delete {
-        namespace: Namespace::try_new("library/nginx").unwrap(),
-        reference: Reference::Tag(Tag::try_new("latest").unwrap()),
+        namespace: Namespace::new("library/nginx").unwrap(),
+        reference: Reference::Tag(Tag::new("latest").unwrap()),
     }));
 
     assert!(
@@ -284,7 +281,7 @@ async fn proxy_namespace_refuses_a_name_it_cannot_map() {
         .parse()
         .unwrap();
     let mut route = Route::Oci(OciEndpoint::ListTags {
-        namespace: Namespace::try_new(&long).unwrap(),
+        namespace: Namespace::new(&long).unwrap(),
         n: None,
         last: None,
     });

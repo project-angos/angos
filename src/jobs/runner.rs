@@ -16,12 +16,11 @@ use crate::jobs::store::{
 /// Floor on the wait for a backed-off job due at a known instant.
 const IDLE_POLL: Duration = Duration::from_secs(1);
 
-/// Ceiling on the wait between polls of a queue with no ready job, before
-/// jitter.
+/// Ceiling on the wait between polls of an empty queue, before jitter.
 pub const IDLE_POLL_CEILING: Duration = Duration::from_secs(15);
 
-/// Wait between polls of a queue with no ready job. Each poll is a `LIST`, so
-/// the wait grows while that lasts; this process's enqueues cut it short.
+/// Wait between polls of an empty queue. Each poll is a `LIST`, so the wait
+/// grows while the queue stays empty; this process's enqueues cut it short.
 const IDLE_BACKOFF: Backoff =
     Backoff::exponential(Duration::from_secs(1), IDLE_POLL_CEILING).with_jitter();
 
@@ -46,9 +45,10 @@ pub async fn claim_loop(
                     execute_one(consumer.as_ref(), handler.as_ref(), claimed).await;
                     continue;
                 }
-                Ok(idle) => {
+                Ok(idle) if idle.next_ready.is_some() => idle.idle_sleep(IDLE_POLL),
+                Ok(_) => {
                     empty_polls = empty_polls.saturating_add(1);
-                    idle.idle_sleep(IDLE_POLL, IDLE_BACKOFF.delay(empty_polls - 1))
+                    IDLE_BACKOFF.delay(empty_polls - 1)
                 }
             },
         };
@@ -63,7 +63,6 @@ pub async fn claim_loop(
 /// token, then complete, fail, or abort on claim loss.
 pub async fn execute_one(consumer: &JobStore, handler: &dyn JobHandler, claimed: ClaimedJob) {
     let lock_key = claimed.envelope.lock_key.to_string();
-    let is_gc = claimed.envelope.queue == Queue::Gc;
     let lock_lost = claimed.lock_lost();
 
     let handler_result = select! {
@@ -74,8 +73,6 @@ pub async fn execute_one(consumer: &JobStore, handler: &dyn JobHandler, claimed:
     match handler_result {
         None => warn!(lock_key, "Lock lost during execution; aborting"),
         Some(Ok(())) => match consumer.complete(claimed).await {
-            // The collector tells of its many jobs itself, in a line each.
-            Ok(CompleteOutcome::Completed) if is_gc => {}
             Ok(CompleteOutcome::Completed) => info!(lock_key, "Job completed successfully"),
             Ok(CompleteOutcome::FailedOver(FailOutcome::Retried { next_at })) => {
                 warn!(lock_key, %next_at, "Commit failed; job scheduled for retry");
@@ -135,7 +132,6 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use chrono::{DateTime, TimeDelta, Utc};
     use tempfile::TempDir;
     use tokio::spawn;
     use tokio::sync::Barrier;
@@ -145,7 +141,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use angos_backoff::Backoff;
-    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
+    use angos_storage::fs::Backend as StorageFsBackend;
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -166,8 +162,7 @@ mod tests {
     }
 
     fn make_store(dir: &TempDir) -> Arc<JobStore> {
-        let object: Arc<dyn ObjectStore> =
-            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
+        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
         Arc::new(JobStore::new(
             &metadata_store_over(object),
             "test-worker",
@@ -255,7 +250,7 @@ mod tests {
         sleep(SETTLE).await;
         store
             .enqueue(
-                JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:woken", &())
+                JobEnvelope::new(Queue::Cache, "test.noop", "cache.ns:sha256:woken", &())
                     .expect("envelope"),
             )
             .await
@@ -268,61 +263,13 @@ mod tests {
         stop(&shutdown, tasks).await;
     }
 
-    /// It would list the queue and find nothing to do, for each of the many
-    /// steps the collector queues for later.
-    #[tokio::test(start_paused = true)]
-    async fn an_enqueue_for_later_wakes_no_loop() {
-        metrics_provider::initialize_metrics();
-        let dir = TempDir::new().expect("temp dir");
-        let log = PollLog::default();
-        let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
-            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered)),
-            log.clone(),
-        ));
-        let store = Arc::new(JobStore::new(
-            &metadata_store_over(object),
-            "test-worker",
-            ClaimMode::Atomic,
-        ));
-        let (ran, _reports) = unbounded_channel();
-        let handler = Arc::new(ReportingHandler { ran, barrier: None });
-        let (shutdown, tasks) = spawn_loops(&store, &handler, 1);
-
-        // Until right after a poll, so that the next one is seconds away.
-        sleep(SETTLE).await;
-        let polls = || log.0.lock().expect("poll log").len();
-        let before = polls();
-        while polls() == before {
-            sleep(Duration::from_millis(1)).await;
-        }
-        let before = polls();
-        let envelope =
-            JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:later", &());
-        let later = Utc::now() + TimeDelta::hours(1);
-        store
-            .enqueue_at(envelope.expect("envelope"), later)
-            .await
-            .expect("enqueue");
-        sleep(Duration::from_millis(100)).await;
-        assert_eq!(polls(), before);
-        stop(&shutdown, tasks).await;
-    }
-
-    /// Whether the queue is empty or its only job is due tomorrow.
     #[tokio::test(start_paused = true)]
     async fn idle_polls_back_off_find_a_peer_job_and_reset_on_a_claim() {
         metrics_provider::initialize_metrics();
-        for later in [None, Some(Utc::now() + TimeDelta::days(1))] {
-            find_a_peer_job(later).await;
-        }
-    }
-
-    /// The scenario over a queue that holds a job due at `later`, if any.
-    async fn find_a_peer_job(later: Option<DateTime<Utc>>) {
         let dir = TempDir::new().expect("temp dir");
         let log = PollLog::default();
         let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
-            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered)),
+            Arc::new(StorageFsBackend::new(dir.path(), false)),
             log.clone(),
         ));
         let store = Arc::new(JobStore::new(
@@ -333,13 +280,6 @@ mod tests {
         // A second store over the same backend stands in for another replica,
         // whose enqueue wakes nothing here.
         let peer = make_store(&dir);
-        if let Some(later) = later {
-            let envelope =
-                JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:later", &());
-            peer.enqueue_at(envelope.expect("envelope"), later)
-                .await
-                .expect("enqueue");
-        }
         let (ran, mut reports) = unbounded_channel();
         let handler = Arc::new(ReportingHandler { ran, barrier: None });
         let (shutdown, tasks) = spawn_loops(&store, &handler, 1);
@@ -357,7 +297,7 @@ mod tests {
         }
 
         peer.enqueue(
-            JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:peer", &())
+            JobEnvelope::new(Queue::Cache, "test.noop", "cache.ns:sha256:peer", &())
                 .expect("envelope"),
         )
         .await
@@ -402,7 +342,7 @@ mod tests {
         sleep(SETTLE).await;
         for i in 0..LOOPS {
             peer.enqueue(
-                JobEnvelope::try_new(
+                JobEnvelope::new(
                     Queue::Cache,
                     "test.noop",
                     &format!("cache.ns:sha256:{i}"),
@@ -447,7 +387,7 @@ mod tests {
 
         store
             .enqueue(
-                JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:aabbcc", &())
+                JobEnvelope::new(Queue::Cache, "test.noop", "cache.ns:sha256:aabbcc", &())
                     .expect("envelope"),
             )
             .await
@@ -484,7 +424,7 @@ mod tests {
 
         store
             .enqueue(
-                JobEnvelope::try_new(Queue::Cache, "test.terminal", "cache.ns:sha256:denied", &())
+                JobEnvelope::new(Queue::Cache, "test.terminal", "cache.ns:sha256:denied", &())
                     .expect("envelope"),
             )
             .await
@@ -531,7 +471,7 @@ mod tests {
         metrics_provider::initialize_metrics();
         for_each_backend(async |case: &dyn RegistryTestCase| {
             let store = JobStore::new(&case.metadata_store(), "test-worker", ClaimMode::Atomic);
-            let mut envelope = JobEnvelope::try_new(
+            let mut envelope = JobEnvelope::new(
                 Queue::Cache,
                 "test.deferred",
                 "cache.ns:sha256:deferred",
@@ -596,7 +536,7 @@ mod tests {
         let lost = CancellationToken::new();
         let lost_clone = lost.clone();
         let claimed = claimed_job(
-            JobEnvelope::try_new(Queue::Cache, "test.sleep", "cache.ns:sha256:lost", &())
+            JobEnvelope::new(Queue::Cache, "test.sleep", "cache.ns:sha256:lost", &())
                 .expect("envelope"),
             "00000000-0000-0000-0000-000000000000".to_string(),
             lost,

@@ -2,9 +2,8 @@ use uuid::Uuid;
 
 use crate::types::Error;
 
-/// A blob upload session id: a canonical hyphenated UUID, which also keeps it
-/// safe as a single storage path segment. Its version is the registry's to
-/// choose.
+/// A blob upload session id: a canonical hyphenated v4 UUID, which also keeps
+/// it safe as a single storage path segment.
 #[derive(Clone, Debug, Ord, Eq, Hash, PartialEq, PartialOrd)]
 pub struct UploadSessionId(String);
 
@@ -18,17 +17,11 @@ impl UploadSessionId {
     ///
     /// Returns an error when `s` is not the canonical hyphenated form this
     /// registry issues; other UUID spellings name sessions nobody was handed.
-    pub fn try_new(s: &str) -> Result<Self, Error> {
+    pub fn new(s: &str) -> Result<Self, Error> {
         match Uuid::try_parse(s) {
             Ok(uuid) if uuid.as_hyphenated().to_string() == s => Ok(Self(s.to_owned())),
             _ => Err(Error::UploadSessionId(s.to_string())),
         }
-    }
-}
-
-impl From<Uuid> for UploadSessionId {
-    fn from(uuid: Uuid) -> Self {
-        Self(uuid.to_string())
     }
 }
 
@@ -39,9 +32,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_generate_round_trips_through_try_new() {
+    fn test_generate_round_trips_through_new() {
         let id = UploadSessionId::generate();
-        assert_eq!(UploadSessionId::try_new(id.as_ref()).unwrap(), id);
+        assert_eq!(UploadSessionId::new(id.as_ref()).unwrap(), id);
     }
 
     #[test]
@@ -57,7 +50,7 @@ mod tests {
             "urn:uuid:067e6162-3b6f-4ae2-a171-2470b63dff00",
         ] {
             assert!(
-                UploadSessionId::try_new(input).is_err(),
+                UploadSessionId::new(input).is_err(),
                 "'{input}' must be rejected"
             );
         }

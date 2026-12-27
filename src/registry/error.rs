@@ -228,7 +228,6 @@ impl From<StorageError> for Error {
     fn from(error: StorageError) -> Self {
         match error {
             StorageError::NotFound => Error::NotFound,
-            StorageError::UploadConflict => Error::RangeNotSatisfiable,
             StorageError::Backend(msg) => Error::Internal(msg),
         }
     }

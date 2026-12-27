@@ -93,14 +93,13 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
         blob_store: blob_backend,
         metadata_store,
         repositories,
-    } = bootstrap::maintenance_context(config, options.dry_run).await?;
+    } = bootstrap::maintenance_context(config).await?;
 
     let checker = RetentionChecker::new(
         blob_backend.clone(),
         metadata_store.clone(),
         repositories.clone(),
         global_retention_policy(&config.global.retention_policy),
-        config.global.listing_read_concurrency,
     );
     let mut registry = None;
     let sink = run_sink(options.dry_run, || {

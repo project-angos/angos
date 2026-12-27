@@ -1,4 +1,4 @@
-use std::io::Error as IoError;
+use std::io;
 
 use argh::FromArgs;
 use argon2::password_hash::Error as PasswordHashError;
@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    Input(#[from] IoError),
+    Input(#[from] io::Error),
     #[error("{0}")]
     Hashing(PasswordHashError),
 }

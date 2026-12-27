@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use serde_json::json;
 use tracing::Level;
-use tracing::subscriber::with_default;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -34,7 +33,7 @@ fn empty_repository_webhook_reference_builds_without_a_webhook() {
             authorization_webhook = ""
         "#,
     );
-    let authorizer = Authorizer::try_new(&config).expect("blank webhook ref must build");
+    let authorizer = Authorizer::new(&config).expect("blank webhook ref must build");
     let repo = authorizer
         .repositories
         .get("myrepo")
@@ -70,7 +69,7 @@ fn log_denial_uses_audit_identity_without_oidc_claims() {
         from_registry_token: false,
     };
 
-    with_default(subscriber, || log_denial("test reason", &identity));
+    tracing::subscriber::with_default(subscriber, || log_denial("test reason", &identity));
 
     let logs = log_capture.contents();
     for audited in [
@@ -179,11 +178,7 @@ async fn catalog_filtering_honours_the_repository_policy() {
         ..ClientIdentity::new(None)
     };
     let listable = |ns: &str, name: &str| {
-        authorizer.allows_catalog_entry(
-            &Namespace::try_new(ns).unwrap(),
-            &identity(name),
-            &registry,
-        )
+        authorizer.allows_catalog_entry(&Namespace::new(ns).unwrap(), &identity(name), &registry)
     };
 
     assert!(
@@ -219,7 +214,7 @@ async fn create_pull_through_registry(config: &Configuration) -> Arc<Registry> {
 
     let mut repositories_map = HashMap::new();
     for (name, repo_config) in &config.repository {
-        let repo = Repository::try_new(
+        let repo = Repository::new(
             name,
             repo_config,
             &auth_cache,
@@ -229,7 +224,7 @@ async fn create_pull_through_registry(config: &Configuration) -> Arc<Registry> {
         .unwrap();
         repositories_map.insert(name.clone(), repo);
     }
-    let resolver = Arc::new(RepositoryResolver::try_new(Arc::new(repositories_map)).unwrap());
+    let resolver = Arc::new(RepositoryResolver::new(Arc::new(repositories_map)).unwrap());
 
     let registry_config = RegistryConfig {
         update_pull_time: config.global.update_pull_time,
@@ -244,7 +239,7 @@ async fn create_pull_through_registry(config: &Configuration) -> Arc<Registry> {
 }
 
 async fn authorizer_and_registry(config: &Configuration) -> (Authorizer, Arc<Registry>) {
-    let authorizer = Authorizer::try_new(config).unwrap();
+    let authorizer = Authorizer::new(config).unwrap();
     let registry = create_pull_through_registry(config).await;
     (authorizer, registry)
 }
@@ -264,14 +259,14 @@ async fn authorize(config: &Configuration, action: &Action) -> Result<(), AuthEr
 
 fn get_manifest(namespace: &str) -> Action {
     Action::GetManifest {
-        namespace: Namespace::try_new(namespace).unwrap(),
-        reference: Reference::Tag(Tag::try_new("latest").unwrap()),
+        namespace: Namespace::new(namespace).unwrap(),
+        reference: Reference::Tag(Tag::new("latest").unwrap()),
     }
 }
 
 fn start_upload(namespace: &str) -> Action {
     Action::StartUpload {
-        namespace: Namespace::try_new(namespace).unwrap(),
+        namespace: Namespace::new(namespace).unwrap(),
         digest: None,
         digest_algorithm: None,
     }
@@ -281,7 +276,7 @@ fn start_upload(namespace: &str) -> Action {
 #[tokio::test]
 async fn pull_through_repo_blocks_only_pushes() {
     let config = load_config(PULL_THROUGH);
-    let namespace = Namespace::try_new("docker-io/library/nginx").unwrap();
+    let namespace = Namespace::new("docker-io/library/nginx").unwrap();
     let digest =
         Digest::from_str("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
             .unwrap();
@@ -304,7 +299,7 @@ async fn pull_through_repo_blocks_only_pushes() {
         (
             Action::PutManifest {
                 namespace,
-                target: ManifestPutTarget::Tag(Tag::try_new("latest").unwrap()),
+                target: ManifestPutTarget::Tag(Tag::new("latest").unwrap()),
             },
             false,
         ),
@@ -459,7 +454,7 @@ async fn webhook_unreachable_fails_closed() {
 async fn authorize_mount_source_requires_read_on_the_source() {
     for_each_backend(async |test_case| {
         let registry = test_case.registry();
-        let source = &Namespace::try_new("test-repo/source").unwrap();
+        let source = &Namespace::new("test-repo/source").unwrap();
         let content = b"mount authorization blob";
 
         let digest = put_blob_direct(&test_case.blob_store(), content).await;
@@ -479,7 +474,7 @@ async fn authorize_mount_source_requires_read_on_the_source() {
                 default = "allow"
             "#,
         );
-        let authorizer = Authorizer::try_new(&config).unwrap();
+        let authorizer = Authorizer::new(&config).unwrap();
 
         let parts = parts_with_uri("/v2/");
         let mut reader = ClientIdentity::new(None);
@@ -531,14 +526,14 @@ async fn a_from_less_mount_asks_the_webhook_once() {
         "#,
         url = mock_server.uri()
     ));
-    let authorizer = Authorizer::try_new(&config).unwrap();
+    let authorizer = Authorizer::new(&config).unwrap();
 
     for_each_backend(async |test_case| {
         let digest = put_blob_direct(&test_case.blob_store(), b"widely held blob").await;
         for source in ["test-repo/a", "test-repo/b", "test-repo/c"] {
             test_case
                 .metadata_store()
-                .grant(&Namespace::try_new(source).unwrap(), &digest)
+                .grant(&Namespace::new(source).unwrap(), &digest)
                 .await
                 .unwrap();
         }

@@ -7,7 +7,6 @@
 
 pub mod config;
 pub mod hashing;
-pub mod in_place_upload;
 mod multipart_cleanup;
 pub mod upload_session;
 
@@ -24,10 +23,10 @@ use tracing::{instrument, warn};
 
 use angos_oci::{Algorithm, Digest};
 use angos_storage::{
-    BoxedReader, Error as StorageError, ObjectStore, Page, PresignedStore, UploadTarget, paginated,
+    BoxedReader, Error as StorageError, ObjectStore, Page, PresignedStore, paginated,
 };
 
-use crate::registry::keys::{BLOBS_ROOT, DigestExt, Placement, namespace_dir};
+use crate::registry::keys::{BLOBS_ROOT, DigestExt, namespace_dir};
 use crate::registry::manifest::DEFAULT_MAX_MANIFEST_SIZE_BYTES;
 use crate::registry::{Error, pagination};
 pub use config::{BlobStoreConfig, FsBackendConfig, S3BackendConfig};
@@ -38,7 +37,7 @@ pub use multipart_cleanup::OrphanMultipartUpload;
 fn blob_error(error: StorageError) -> Error {
     match error {
         StorageError::NotFound => Error::BlobUnknown,
-        other => other.into(),
+        backend @ StorageError::Backend(_) => backend.into(),
     }
 }
 
@@ -195,9 +194,7 @@ impl BlobStore {
     /// than a manifest may be, since clients choose some of the digests read.
     #[instrument(skip(self))]
     pub async fn read(&self, digest: &Digest) -> Result<Vec<u8>, Error> {
-        let (reader, size) = self
-            .reader_at(digest, Placement::Digest, None, None)
-            .await?;
+        let (reader, size) = self.reader(digest, None).await?;
         let limit = self.max_manifest_size_bytes;
         if size > limit as u64 {
             return Err(Error::ManifestBodyTooLarge { limit });
@@ -207,29 +204,11 @@ impl BlobStore {
         Ok(body)
     }
 
-    /// The bytes of the manifest `digest`: those its record holds `inline`, or
-    /// at the digest path, where 1.14 stored them.
-    pub async fn manifest_body(
-        &self,
-        digest: &Digest,
-        inline: Option<String>,
-    ) -> Result<Vec<u8>, Error> {
-        match inline {
-            Some(body) => Ok(body.into_bytes()),
-            None => self.read(digest).await,
-        }
-    }
-
-    pub async fn size(&self, digest: &Digest) -> Result<u64, Error> {
-        self.size_at(digest, Placement::Digest).await
-    }
-
-    /// The size of the bytes stored for `digest` at `placement`.
     #[instrument(skip(self))]
-    pub async fn size_at(&self, digest: &Digest, placement: Placement) -> Result<u64, Error> {
+    pub async fn size(&self, digest: &Digest) -> Result<u64, Error> {
         let size = self
             .object
-            .head(&placement.path(digest))
+            .head(&digest.blob_path())
             .await
             .map_err(blob_error)?
             .size;
@@ -248,52 +227,24 @@ impl BlobStore {
             .map_err(blob_error)
     }
 
-    /// Reads the bytes stored for `digest` at `placement`, returning their
-    /// whole size. `recorded` is the size the grant states: a failed append
-    /// may have left more than that, and fewer bytes are not the blob.
     #[instrument(skip(self))]
-    pub async fn reader_at(
+    pub async fn reader(
         &self,
         digest: &Digest,
-        placement: Placement,
-        recorded: Option<u64>,
         start_offset: Option<u64>,
     ) -> Result<(BoxedReader, u64), Error> {
-        let (reader, stored) = self
+        let (reader, size) = self
             .object
-            .get_stream(&placement.path(digest), start_offset)
+            .get_stream(&digest.blob_path(), start_offset)
             .await
             .map_err(blob_error)?;
-        let Some(size) = recorded else {
-            return Ok((reader, present_size(digest, stored)?));
-        };
-        if stored < size {
-            warn!("Blob {digest} has {stored} bytes of {size}, treating it as missing");
-            return Err(Error::BlobUnknown);
-        }
-        let left = size.saturating_sub(start_offset.unwrap_or_default());
-        Ok((Box::new(reader.take(left)), size))
+        Ok((reader, present_size(digest, size)?))
     }
 
-    pub async fn delete_blob(&self, digest: &Digest) -> Result<(), Error> {
-        self.delete_at(digest, Placement::Digest).await
-    }
-
-    /// Delete the bytes stored for `digest` at `placement`, and what an upload
-    /// that could not be finished may have left open there.
     #[instrument(skip(self))]
-    pub async fn delete_at(&self, digest: &Digest, placement: Placement) -> Result<(), Error> {
-        match placement {
-            Placement::Digest => self.object.delete_prefix(&digest.blob_dir()).await?,
-            Placement::Id(id) => {
-                let (key, scratch) = (id.data_path(), id.scratch_dir());
-                let target = UploadTarget {
-                    key: &key,
-                    scratch: &scratch,
-                };
-                self.object.discard_upload(target).await?;
-            }
-        }
+    pub async fn delete_blob(&self, digest: &Digest) -> Result<(), Error> {
+        let container = digest.blob_dir();
+        self.object.delete_prefix(&container).await?;
         Ok(())
     }
 
@@ -318,19 +269,18 @@ impl BlobStore {
         Ok(())
     }
 
-    /// Generate a presigned download URL for the bytes stored for `digest` at
-    /// `placement`, or `Ok(None)` when no presign backend was wired.
+    /// Generate a presigned download URL for `digest`, or `Ok(None)` when no
+    /// presign backend was wired.
     #[instrument(skip(self))]
-    pub async fn presigned_url_at(
+    pub async fn presigned_url(
         &self,
         digest: &Digest,
-        placement: Placement,
         content_type: Option<&str>,
     ) -> Result<Option<String>, Error> {
         let Some((presign, ttl)) = &self.presign else {
             return Ok(None);
         };
-        let path = placement.path(digest);
+        let path = digest.blob_path();
         let url = presign.presign_get(&path, *ttl, content_type).await?;
         Ok(Some(url))
     }

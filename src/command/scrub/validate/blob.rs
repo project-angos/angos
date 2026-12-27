@@ -1,20 +1,22 @@
 //! Blob-data and upload-artifact validation. Runs last, once the index has
 //! been healed, so an empty index really means no references.
 
+use std::hash::BuildHasher;
+use std::sync::PoisonError;
+
 use tracing::warn;
 
 use angos_oci::{Digest, Namespace};
 use angos_storage::Error as StorageError;
 
 use crate::command::maintenance::Error;
-use crate::command::maintenance::action::{Action, InPlaceAction, WalkedStore};
+use crate::command::maintenance::action::{Action, WalkedStore};
 use crate::command::maintenance::categorize::UploadArtifact;
 use crate::command::maintenance::executor::object_younger_than_grace;
 use crate::command::scrub::validate::Validator;
 use crate::registry::Error as RegistryError;
 use crate::registry::blob_store::upload_session::SessionFile;
-use crate::registry::collector::GcJob;
-use crate::registry::keys::{DigestExt, Placement};
+use crate::registry::keys::DigestExt;
 
 impl Validator {
     /// Validate one blob's `data` object against its (already healed) index.
@@ -23,29 +25,26 @@ impl Validator {
             // Referenced: per-entry link probing is the reference pass's job,
             // and config-relative grant reclamation is prune's.
             Ok(index) if !index.is_empty() => Ok(()),
-            // Unreferenced bytes, unless a grant holds them. The executor
-            // re-verifies liveness under a gc run marker before deleting, or
-            // leaves both to the collector.
-            Ok(_) | Err(RegistryError::NotFound) => {
-                if self.metadata_store.switched().await
-                    && self.is_granted(digest, Placement::Digest).await?
-                {
-                    return Ok(());
-                }
-                self.reclaim_orphan_blob(digest).await
-            }
+            // Unreferenced bytes. The executor re-verifies liveness under a gc
+            // run marker before deleting.
+            Ok(_) | Err(RegistryError::NotFound) => self.reclaim_orphan_blob(digest).await,
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Delete unreferenced bytes, or have the collector do it in a store that
-    /// keeps blobs in place. Reclaim waits for the next run when the reference
-    /// walk read references the per-blob index read did not.
+    /// Delete unreferenced bytes, unless the reference walk read references
+    /// the per-blob index read did not, in which case reclaim waits for the
+    /// next run.
     async fn reclaim_orphan_blob(&self, digest: &Digest) -> Result<(), Error> {
         // The index read pages one directory listing while the reference walk
         // scanned the whole store; disagreement means a listing dropped a key
         // it holds, so the bytes may well be live.
-        if self.is_witnessed(digest).await {
+        if self
+            .seen_refs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&self.hasher.hash_one(digest))
+        {
             warn!(
                 "scrub: blob '{digest}' reads as unreferenced but the reference walk found references \
                  for it; refusing to reclaim, the backend's listing is incomplete"
@@ -65,15 +64,7 @@ impl Validator {
         if young.is_none_or(|fresh| fresh) {
             return Ok(());
         }
-        let action = if self.metadata_store.switched().await {
-            Action::InPlace(InPlaceAction::Collect(GcJob::Bytes {
-                digest: digest.clone(),
-                placement: Placement::Digest,
-            }))
-        } else {
-            Action::DeleteOrphanBlob(digest.clone())
-        };
-        self.emit(action).await
+        self.emit(Action::DeleteOrphanBlob(digest.clone())).await
     }
 
     /// One upload-session artifact: scrub validates the session record's
@@ -85,11 +76,8 @@ impl Validator {
         namespace_raw: &str,
         artifact: UploadArtifact,
     ) -> Result<(), Error> {
-        if Namespace::try_new(namespace_raw).is_err() {
-            if !self
-                .claim(&format!("invalid-upload-ns:{namespace_raw}"))
-                .await
-            {
+        if Namespace::new(namespace_raw).is_err() {
+            if !self.claim(&format!("invalid-upload-ns:{namespace_raw}")) {
                 return Ok(());
             }
             warn!("scrub: reclaiming invalid upload namespace directory '{namespace_raw}'");

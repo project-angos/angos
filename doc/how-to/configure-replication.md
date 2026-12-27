@@ -56,7 +56,7 @@ max_concurrent_pushes = 4             # optional; per-manifest blob and child-ma
 | `reconcile-only` | No | Yes |
 
 :::note Removing or renaming a downstream
-Pending jobs for a removed or renamed downstream fail loudly and dead-letter after their retry budget. They are cleared by `angos scrub` (use `--dry-run` to preview), or inspect them via the jobs admin UI or the [`_jobs` API](../reference/api-endpoints.md#list-failed-jobs) (`?queue=replication`).
+Pending jobs for a removed or renamed downstream fail loudly and dead-letter after their retry budget. They are cleared by `angos prune` (use `--dry-run` to preview), or inspect them via the jobs admin UI or the [`_jobs` API](../reference/api-endpoints.md#list-failed-jobs) (`?queue=replication`).
 :::
 
 :::note Reclaiming stranded blobs on a receiver

@@ -152,7 +152,12 @@ impl RequestRange {
                     return Err(Error::Unsatisfiable);
                 }
 
-                (start, end.unwrap_or(last_byte).min(last_byte))
+                let end = end.unwrap_or(last_byte).min(last_byte);
+                if end < start {
+                    return Err(Error::Unsatisfiable);
+                }
+
+                (start, end)
             }
             RequestRange::Suffix(suffix_length) => {
                 if suffix_length == 0 {
@@ -164,7 +169,11 @@ impl RequestRange {
             }
         };
 
-        ResponseRange::try_new(start, end, Some(total_length)).map(Some)
+        Ok(Some(ResponseRange {
+            start,
+            end,
+            total_length: Some(total_length),
+        }))
     }
 }
 
@@ -194,33 +203,12 @@ impl TryFrom<RequestRange> for HeaderValue {
 /// The window a `206` serves; an unknown total is spelled `*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponseRange {
-    start: u64,
-    end: u64,
-    total_length: Option<u64>,
+    pub start: u64,
+    pub end: u64,
+    pub total_length: Option<u64>,
 }
 
 impl ResponseRange {
-    /// # Errors
-    ///
-    /// [`Error::Unsatisfiable`] for an end before its start, or at `u64::MAX`:
-    /// no body reaches that byte, and the window's length could overflow.
-    pub fn try_new(start: u64, end: u64, total_length: Option<u64>) -> Result<Self, Error> {
-        if start > end || end == u64::MAX {
-            return Err(Error::Unsatisfiable);
-        }
-
-        Ok(ResponseRange {
-            start,
-            end,
-            total_length,
-        })
-    }
-
-    #[must_use]
-    pub fn start(self) -> u64 {
-        self.start
-    }
-
     #[must_use]
     pub fn length(self) -> u64 {
         self.end - self.start + 1
@@ -250,7 +238,11 @@ impl FromStr for ResponseRange {
             return Err(malformed(window));
         };
 
-        ResponseRange::try_new(start, end, total_length)
+        Ok(ResponseRange {
+            start,
+            end,
+            total_length,
+        })
     }
 }
 
@@ -420,7 +412,11 @@ mod tests {
             })
             .resolve(10)
             .unwrap(),
-            Some(ResponseRange::try_new(4, 9, Some(10)).unwrap())
+            Some(ResponseRange {
+                start: 4,
+                end: 9,
+                total_length: Some(10)
+            })
         );
         assert_eq!(
             RequestRange::FromTo(ByteWindow {
@@ -429,15 +425,27 @@ mod tests {
             })
             .resolve(10)
             .unwrap(),
-            Some(ResponseRange::try_new(4, 9, Some(10)).unwrap())
+            Some(ResponseRange {
+                start: 4,
+                end: 9,
+                total_length: Some(10)
+            })
         );
         assert_eq!(
             RequestRange::Suffix(4).resolve(10).unwrap(),
-            Some(ResponseRange::try_new(6, 9, Some(10)).unwrap())
+            Some(ResponseRange {
+                start: 6,
+                end: 9,
+                total_length: Some(10)
+            })
         );
         assert_eq!(
             RequestRange::Suffix(99).resolve(10).unwrap(),
-            Some(ResponseRange::try_new(0, 9, Some(10)).unwrap())
+            Some(ResponseRange {
+                start: 0,
+                end: 9,
+                total_length: Some(10)
+            })
         );
     }
 
@@ -473,8 +481,16 @@ mod tests {
     #[test]
     fn response_range_round_trips_through_its_header_value() {
         for range in [
-            ResponseRange::try_new(5, 10, Some(100)).unwrap(),
-            ResponseRange::try_new(0, 9, None).unwrap(),
+            ResponseRange {
+                start: 5,
+                end: 10,
+                total_length: Some(100),
+            },
+            ResponseRange {
+                start: 0,
+                end: 9,
+                total_length: None,
+            },
         ] {
             let header =
                 HeaderValue::try_from(range).expect("a range must format as a header value");
@@ -487,22 +503,12 @@ mod tests {
 
     #[test]
     fn response_range_spells_an_unknown_total_length() {
-        let range = ResponseRange::try_new(5, 10, None).unwrap();
+        let range = ResponseRange {
+            start: 5,
+            end: 10,
+            total_length: None,
+        };
         assert_eq!(range.to_string(), "bytes 5-10/*");
-    }
-
-    #[test]
-    fn response_range_refuses_a_window_without_a_length() {
-        for (start, end) in [(6, 5), (0, u64::MAX)] {
-            assert!(
-                matches!(
-                    ResponseRange::try_new(start, end, None),
-                    Err(Error::Unsatisfiable)
-                ),
-                "{start}-{end} has no length"
-            );
-        }
-        assert_eq!(ResponseRange::try_new(5, 5, None).unwrap().length(), 1);
     }
 
     #[test]

@@ -83,7 +83,7 @@ impl FsRegistryFixture {
         let mut webhooks = HashMap::new();
         webhooks.insert("test-hook".to_string(), webhook);
         let dispatcher =
-            EventDispatcher::try_new(webhooks, vec!["test-hook".to_string()], HashMap::new())
+            EventDispatcher::new(webhooks, vec!["test-hook".to_string()], HashMap::new())
                 .expect("dispatcher build");
 
         let FsTestStack {
@@ -92,7 +92,7 @@ impl FsRegistryFixture {
             blob_store,
         } = fs_test_stack();
         let resolver = Arc::new(
-            RepositoryResolver::try_new(create_test_repositories())
+            RepositoryResolver::new(create_test_repositories())
                 .expect("test repositories must not have overlapping prefixes"),
         );
         let config = RegistryConfig {
@@ -168,18 +168,18 @@ async fn test_manifest_bytes(registry: &Registry, namespace: &Namespace) -> (Vec
         "layers": []
     });
     let bytes = serde_json::to_vec(&manifest).unwrap();
-    let mime = MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap();
+    let mime = MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap();
     (bytes, mime)
 }
 
 fn tag(name: &str) -> Reference {
-    Reference::Tag(Tag::try_new(name).unwrap())
+    Reference::Tag(Tag::new(name).unwrap())
 }
 
 #[tokio::test]
 async fn tag_push_emits_manifest_push_and_a_complete_tag_create_event() {
     let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
-    let namespace = Namespace::try_new("test-repo").unwrap();
+    let namespace = Namespace::new("test-repo").unwrap();
 
     let before = Utc::now();
     push_manifest(&fixture.registry, &namespace, tag("stable"), Vec::new())
@@ -230,7 +230,7 @@ async fn tag_push_emits_manifest_push_and_a_complete_tag_create_event() {
 #[tokio::test]
 async fn digest_push_suppresses_tag_create_event() {
     let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
-    let namespace = Namespace::try_new("test-repo").unwrap();
+    let namespace = Namespace::new("test-repo").unwrap();
     let digest = push_manifest(&fixture.registry, &namespace, tag("seed"), Vec::new())
         .await
         .expect("seed push")
@@ -257,7 +257,7 @@ async fn digest_push_suppresses_tag_create_event() {
 #[tokio::test]
 async fn tag_delete_emits_manifest_delete_and_tag_delete_events() {
     let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
-    let namespace = Namespace::try_new("test-repo").unwrap();
+    let namespace = Namespace::new("test-repo").unwrap();
     push_manifest(&fixture.registry, &namespace, tag("v1"), Vec::new())
         .await
         .expect("put manifest");
@@ -285,7 +285,7 @@ async fn tag_delete_emits_manifest_delete_and_tag_delete_events() {
 #[tokio::test]
 async fn digest_delete_suppresses_tag_delete_event() {
     let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
-    let namespace = Namespace::try_new("test-repo").unwrap();
+    let namespace = Namespace::new("test-repo").unwrap();
     let digest = push_manifest(&fixture.registry, &namespace, tag("to-delete"), Vec::new())
         .await
         .expect("put manifest")
@@ -309,7 +309,7 @@ async fn digest_delete_suppresses_tag_delete_event() {
 #[tokio::test]
 async fn digest_push_with_tag_params_emits_tag_create_per_tag() {
     let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
-    let namespace = Namespace::try_new("test-repo").unwrap();
+    let namespace = Namespace::new("test-repo").unwrap();
     let (manifest_bytes, _) = test_manifest_bytes(&fixture.registry, &namespace).await;
     let digest = Digest::sha256_of_bytes(&manifest_bytes);
 
@@ -317,10 +317,7 @@ async fn digest_push_with_tag_params_emits_tag_create_per_tag() {
         &fixture.registry,
         &namespace,
         Reference::Digest(digest.clone()),
-        vec![
-            Tag::try_new("1.2.3").unwrap(),
-            Tag::try_new("latest").unwrap(),
-        ],
+        vec![Tag::new("1.2.3").unwrap(), Tag::new("latest").unwrap()],
     )
     .await
     .expect("by-digest push with tag params must succeed");
@@ -351,7 +348,7 @@ async fn digest_push_with_tag_params_emits_tag_create_per_tag() {
 #[tokio::test]
 async fn re_push_still_emits_events() {
     let fixture = FsRegistryFixture::new(200, manifest_and_tag_kinds()).await;
-    let namespace = Namespace::try_new("test-repo").unwrap();
+    let namespace = Namespace::new("test-repo").unwrap();
     push_manifest(&fixture.registry, &namespace, tag("latest"), Vec::new())
         .await
         .expect("seed tag push");
@@ -373,7 +370,7 @@ async fn re_push_still_emits_events() {
 #[tokio::test]
 async fn completed_upload_emits_blob_push_event() {
     let fixture = FsRegistryFixture::new(200, vec![EventKind::BlobPush]).await;
-    let namespace = Namespace::try_new("test-repo").unwrap();
+    let namespace = Namespace::new("test-repo").unwrap();
 
     let digest = upload_blob(&fixture.registry, &namespace, b"pushed bytes").await;
 
@@ -389,8 +386,8 @@ async fn completed_upload_emits_blob_push_event() {
 #[tokio::test]
 async fn mount_emits_blob_push_event_even_when_it_falls_back() {
     let fixture = FsRegistryFixture::new(200, vec![EventKind::BlobPush]).await;
-    let source = &Namespace::try_new("test-repo/source").unwrap();
-    let target = &Namespace::try_new("test-repo/target").unwrap();
+    let source = &Namespace::new("test-repo/source").unwrap();
+    let target = &Namespace::new("test-repo/target").unwrap();
 
     let owned = put_blob_direct(&fixture.registry.blob_store, b"mountable").await;
     fixture
@@ -441,7 +438,7 @@ async fn mount_emits_blob_push_event_even_when_it_falls_back() {
 #[tokio::test]
 async fn failing_required_webhook_blocks_the_write() {
     let fixture = FsRegistryFixture::new(500, manifest_and_tag_kinds()).await;
-    let namespace = Namespace::try_new("test-repo").unwrap();
+    let namespace = Namespace::new("test-repo").unwrap();
 
     let result = push_manifest(&fixture.registry, &namespace, tag("gated"), Vec::new()).await;
     assert!(
@@ -452,7 +449,7 @@ async fn failing_required_webhook_blocks_the_write() {
     fixture
         .registry
         .metadata_store
-        .read_link(&namespace, &LinkKind::Tag(Tag::try_new("gated").unwrap()))
+        .read_link(&namespace, &LinkKind::Tag(Tag::new("gated").unwrap()))
         .await
         .expect_err("the manifest must not have been stored after the rejected intent");
 }
@@ -559,7 +556,7 @@ fn mirror_and_additive_downstreams() -> Vec<ReplicationDownstream> {
 #[tokio::test]
 async fn fresh_local_tag_push_enqueues_replication_job() {
     let fixture = ReplicationFixture::new();
-    let namespace = Namespace::try_new(REPLICATION_REPO).unwrap();
+    let namespace = Namespace::new(REPLICATION_REPO).unwrap();
     push_manifest(&fixture.registry, &namespace, tag("latest"), Vec::new())
         .await
         .expect("handle_put_manifest");
@@ -589,7 +586,7 @@ async fn fresh_local_tag_push_enqueues_replication_job() {
 #[tokio::test]
 async fn tag_delete_enqueues_replication_delete_job() {
     let fixture = ReplicationFixture::new();
-    let namespace = Namespace::try_new(REPLICATION_REPO).unwrap();
+    let namespace = Namespace::new(REPLICATION_REPO).unwrap();
     let (manifest_bytes, mime_type) = test_manifest_bytes(&fixture.registry, &namespace).await;
 
     // Seed through the non-dispatching put_manifest so the delete's job is the
@@ -643,7 +640,7 @@ async fn retention_delete_mirrors_only_to_prune_downstreams() {
         REPLICATION_REPO,
         mirror_and_additive_downstreams(),
     ));
-    let namespace = Namespace::try_new(REPLICATION_REPO).unwrap();
+    let namespace = Namespace::new(REPLICATION_REPO).unwrap();
     let (manifest_bytes, mime_type) = test_manifest_bytes(&fixture.registry, &namespace).await;
 
     put_manifest_direct(
@@ -688,7 +685,7 @@ async fn client_delete_mirrors_to_all_downstreams() {
         REPLICATION_REPO,
         mirror_and_additive_downstreams(),
     ));
-    let namespace = Namespace::try_new(REPLICATION_REPO).unwrap();
+    let namespace = Namespace::new(REPLICATION_REPO).unwrap();
     let (manifest_bytes, mime_type) = test_manifest_bytes(&fixture.registry, &namespace).await;
 
     put_manifest_direct(
@@ -721,7 +718,7 @@ async fn client_delete_mirrors_to_all_downstreams() {
 #[tokio::test]
 async fn get_blob_emits_pull_event() {
     let fixture = FsRegistryFixture::new(200, vec![EventKind::BlobPull]).await;
-    let namespace = Namespace::try_new("test-repo/pulled").unwrap();
+    let namespace = Namespace::new("test-repo/pulled").unwrap();
     let digest = upload_blob(&fixture.registry, &namespace, b"pull event blob").await;
 
     let response = fixture
@@ -751,7 +748,7 @@ async fn get_blob_emits_pull_event() {
 #[tokio::test]
 async fn get_manifest_emits_pull_event() {
     let fixture = FsRegistryFixture::new(200, vec![EventKind::ManifestPull]).await;
-    let namespace = Namespace::try_new("test-repo/pulled").unwrap();
+    let namespace = Namespace::new("test-repo/pulled").unwrap();
     let media_type = MediaType::oci_manifest();
     let manifest_bytes =
         br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}"#.to_vec();

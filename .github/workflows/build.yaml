@@ -158,7 +158,7 @@ jobs:
           retention-days: 1
 
   conformance:
-    name: Conformance & E2E (${{ matrix.variant }}, ${{ matrix.part }}${{ matrix.layout == 'in-place' && ', blobs in place' || '' }})
+    name: Conformance & E2E (${{ matrix.variant }}, ${{ matrix.part }})
     runs-on: ubuntu-latest
     needs: [build-conformance, build-conformance-image]
     strategy:
@@ -169,8 +169,6 @@ jobs:
         # concurrent scrub. gates: the scrub gates on a fresh store, then the
         # e2e scenarios. Each part runs in its own job.
         part: [load, gates]
-        # How the store keeps its blobs: as before 1.15, or in_place_blobs.
-        layout: [former, in-place]
         include:
           - variant: fs-inherit
             description: filesystem backend, metadata store inherited (single store)
@@ -234,15 +232,6 @@ jobs:
             done
           fi
 
-      - name: Keep the blobs in place
-        if: matrix.layout == 'in-place'
-        run: |
-          config="conformance/${{ matrix.config }}"
-          # The fs configs have no [global] table of their own.
-          grep -q '^\[global\]$' "$config" || sed -i 's/^\[global\.access_policy\]$/[global]\n\n&/' "$config"
-          sed -i '/^\[global\]$/a in_place_blobs = true' "$config"
-          grep -A1 '^\[global\]$' "$config" | grep -qx 'in_place_blobs = true'
-
       - name: Generate e2e configs (${{ matrix.description }})
         run: |
           # Derive a backend-only fragment from the matrix config by dropping its
@@ -302,20 +291,6 @@ jobs:
           echo "===== backend fragment ====="
           cat /tmp/backend.toml
 
-      - name: Shorten the requests of the gated server
-        if: matrix.part == 'gates' && matrix.layout == 'in-place'
-        run: |
-          # The collector comes to rest five to six times the longest request
-          # after the last upload, which is an hour by default, and the gates
-          # wait for it. A request that takes longer than this fails a gate:
-          # they take milliseconds, and took two seconds on a machine with ten
-          # times the work it can do. The e2e configs above keep the defaults.
-          sed -i -e '/^\[server\]$/a query_timeout = 8\nquery_timeout_grace_period = 2' \
-              -e '/^\[\(blob\|metadata\)_store\.s3\]$/a operation_timeout_secs = 10' \
-              -e '/^\[blob_store\.s3\]$/a presign_ttl_secs = 10' \
-              "conformance/${{ matrix.config }}"
-          cat "conformance/${{ matrix.config }}"
-
       - name: Start angos backend (${{ matrix.description }})
         run: |
           # On an fs store, the host-side scrub-gates binary reads what this
@@ -348,7 +323,7 @@ jobs:
         if: always() && matrix.part == 'load'
         uses: actions/upload-artifact@v7
         with:
-          name: conformance-results-${{ matrix.variant }}-${{ matrix.layout }}
+          name: conformance-results-${{ matrix.variant }}
           path: results/
           if-no-files-found: warn
           retention-days: 7
@@ -391,7 +366,6 @@ jobs:
             { cat "conformance/${{ matrix.config }}"; printf '\n[global]\ngc_grace_secs = 0\n'; } > conformance/gates-config.toml
           fi
 
-          export GATE_LAYOUT=${{ matrix.layout }}
           export GATE_ANGOS_DOCKER_IMAGE=${CONFORMANCE_IMAGE_NAME}
           export GATE_CONFIG="$PWD/conformance/gates-config.toml"
           if [[ "${{ matrix.s3 }}" == "true" ]]; then
@@ -409,11 +383,9 @@ jobs:
 
           # Push synthetic images so the fresh store clears the gate floors.
           ./scrub-gates populate
-          gates="healthy corruption chaos"
-          # The collector of blobs in place has to be done with every push before
-          # the healthy gate, and the others need not wait for that.
-          if [[ "${{ matrix.layout }}" == "in-place" ]]; then gates="corruption chaos healthy"; fi
-          for gate in $gates; do ./scrub-gates "$gate"; done
+          ./scrub-gates healthy
+          ./scrub-gates corruption
+          ./scrub-gates chaos
 
           # Release port 8000 so the e2e scenarios can reuse the same backend.
           docker rm -f conformance-${{ matrix.variant }}-backend
@@ -422,7 +394,7 @@ jobs:
         if: failure() && matrix.part == 'gates'
         uses: actions/upload-artifact@v7
         with:
-          name: scrub-gate-state-${{ matrix.variant }}-${{ matrix.layout }}
+          name: scrub-gate-state-${{ matrix.variant }}
           path: ${{ runner.temp }}/gate-state-${{ matrix.variant }}
           retention-days: 7
 
@@ -683,87 +655,20 @@ jobs:
       - name: Dump logs
         if: always()
         run: |
-          # The containers go with the runner. Removing one that wrote gigabytes
-          # waits until the disk has them.
-          for c in conformance-${{ matrix.variant }}-backend angos-push angos-push-split angos-cache angos-scan angos-repl-a angos-repl-b rustfs; do
+          for c in conformance-${{ matrix.variant }}-backend angos-push angos-push-split angos-cache angos-scan angos-repl-a angos-repl-b; do
             if docker inspect "$c" >/dev/null 2>&1; then
               echo "===== $c ====="
               docker logs "$c" || true
+              docker rm -f "$c" >/dev/null 2>&1 || true
             fi
           done
 
-  # Angos writes the layout of 1.14 unless in_place_blobs is set, so that an
-  # operator can put 1.14 back. This job runs the published 1.14.0 and this build
-  # in turns, and side by side, on one store.
-  rollback:
-    name: Rollback to 1.14 (${{ matrix.store }})
-    runs-on: ubuntu-latest
-    needs: [build-conformance, build-conformance-image]
-    strategy:
-      fail-fast: false
-      matrix:
-        store: [fs, s3]
-    steps:
-      - name: Download test artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: conformance-tools
-
-      - name: Download the container image
-        uses: actions/download-artifact@v8
-        with:
-          name: conformance-image
-
-      - name: Take the binaries out of the images
-        run: |
-          docker load -i conformance-image.tar
-          take() {
-            local container
-            container=$(docker create "$1")
-            docker cp "$container:/angos" "$2"
-            docker rm "$container"
-          }
-          take ghcr.io/project-angos/angos:1.14.0 angos-1.14.0
-          take ${CONFORMANCE_IMAGE_NAME} angos
-          chmod +x scrub-gates
-
-      - name: Start rustfs
-        if: matrix.store == 's3'
-        run: |
-          docker run --rm -d \
-            -e RUSTFS_ACCESS_KEY=root \
-            -e RUSTFS_SECRET_KEY=roottoor \
-            --network host \
-            --name rustfs \
-            rustfs/rustfs:1.0.3
-
-          while ! curl -sf -o /dev/null http://127.0.0.1:9000/health; do
-            echo "Waiting for rustfs to start..."
-            sleep 1
+          for svc in rustfs; do
+            if docker inspect "$svc" >/dev/null 2>&1; then
+              docker logs "$svc" || true
+              docker stop "$svc" || true
+            fi
           done
-
-          AWS_ACCESS_KEY_ID=root AWS_SECRET_ACCESS_KEY=roottoor AWS_DEFAULT_REGION=us-east-1 \
-            aws --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket registry
-
-      - name: Rollback gate
-        env:
-          GATE_MODE: ${{ matrix.store }}
-          GATE_ENDPOINT: http://127.0.0.1:9000
-          GATE_BUCKET: registry
-        run: |
-          export GATE_DATA_ROOT="$RUNNER_TEMP/rollback-data"
-          export GATE_ANGOS_BIN="$PWD/angos" GATE_FORMER_BIN="$PWD/angos-1.14.0"
-          export STATE_DIR="$RUNNER_TEMP/rollback-state"
-          mkdir -p "$GATE_DATA_ROOT" "$STATE_DIR"
-          ./scrub-gates rollback
-
-      - name: Upload the server logs
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: rollback-state-${{ matrix.store }}
-          path: ${{ runner.temp }}/rollback-state
-          retention-days: 7
 
   kubernetes-e2e:
     name: Kubernetes E2E (kind)
@@ -907,7 +812,6 @@ jobs:
       - rust-test
       - ui-test
       - conformance
-      - rollback
       - kubernetes-e2e
     steps:
       - uses: actions/checkout@v7
@@ -988,7 +892,6 @@ jobs:
       - rust-audit
       - rust-test
       - conformance
-      - rollback
       - kubernetes-e2e
     if: startsWith(github.ref, 'refs/tags/v')
     steps:

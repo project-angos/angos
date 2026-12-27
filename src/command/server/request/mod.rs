@@ -1,18 +1,15 @@
-use std::io::Error as IoError;
-use std::time::Duration;
+use std::io;
 
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::{StreamExt, stream};
+use futures_util::TryStreamExt;
 use http_body_util::BodyExt;
-use hyper::body::Body;
+use hyper::HeaderMap;
+use hyper::body::Incoming;
 use hyper::header::{
     ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue,
     IF_NONE_MATCH, RANGE,
 };
-use hyper::{Error as HyperError, HeaderMap};
 use tokio::io::AsyncRead;
-use tokio::time::timeout;
 use tokio_util::io::StreamReader;
 
 use angos_oci::header::X_ANGOS_SOURCE_TIMESTAMP;
@@ -188,22 +185,9 @@ fn parse_content_length(value: &HeaderValue) -> Result<u64, Error> {
         .map_err(|error| Error::BadRequest(format!("Invalid Content-Length header value: {error}")))
 }
 
-/// How long a client may stay silent in the middle of its body. One that vanished
-/// never says so, and its request would hold on to the upload it wrote to.
-const MAX_SILENCE: Duration = Duration::from_secs(60);
-
-pub fn incoming_into_async_read<B>(incoming: B) -> impl AsyncRead
-where
-    B: Body<Data = Bytes, Error = HyperError> + Unpin,
-{
-    let frames = stream::unfold(incoming.into_data_stream(), |mut frames| async {
-        let frame = match timeout(MAX_SILENCE, frames.next()).await {
-            Ok(frame) => frame?.map_err(IoError::other),
-            Err(silence) => Err(silence.into()),
-        };
-        Some((frame, frames))
-    });
-    StreamReader::new(Box::pin(frames))
+pub fn incoming_into_async_read(incoming: Incoming) -> impl AsyncRead {
+    let stream = incoming.into_data_stream().map_err(io::Error::other);
+    StreamReader::new(stream)
 }
 
 #[cfg(test)]

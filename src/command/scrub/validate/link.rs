@@ -30,7 +30,7 @@ impl Validator {
         namespace: &Namespace,
         tag: &Tag,
     ) -> Result<(), Error> {
-        if !self.claim(&format!("tag-entries:{namespace}:{tag}")).await {
+        if !self.claim(&format!("tag-entries:{namespace}:{tag}")) {
             return Ok(());
         }
         self.demote_superseded_entries(namespace, tag).await?;
@@ -116,7 +116,7 @@ impl Validator {
         ) else {
             return Ok(());
         };
-        if !self.claim(&format!("atime-entries:{dir}")).await {
+        if !self.claim(&format!("atime-entries:{dir}")) {
             return Ok(());
         }
         let history = self.metadata_store.settings.pull_history;
@@ -341,15 +341,6 @@ impl Validator {
                     .await
             }
             Err(RegistryError::BlobUnknown | RegistryError::NotFound) => {
-                let record = self
-                    .metadata_store
-                    .revision_record(namespace, &target)
-                    .await?;
-                // The record holds the manifest, and its own validation writes
-                // the body back.
-                if record.is_some_and(|record| record.body.is_some()) {
-                    return Ok(());
-                }
                 warn!("scrub: tag '{namespace}:{tag}' targets missing blob '{target}'; removing");
                 // Deleted by name: the digest delete below finds tags through
                 // their reference keys, which a damaged tag may lack.
@@ -388,15 +379,7 @@ impl Validator {
         {
             return Ok(());
         }
-        let Some(record) = self
-            .metadata_store
-            .revision_record(namespace, revision)
-            .await?
-        else {
-            return Ok(());
-        };
-        let inline = record.body.is_some();
-        let content = match self.blob_store.manifest_body(revision, record.body).await {
+        let content = match self.blob_store.read(revision).await {
             Ok(content) => content,
             Err(RegistryError::BlobUnknown | RegistryError::NotFound) => {
                 warn!(
@@ -411,24 +394,8 @@ impl Validator {
             }
             Err(e) => return Err(e.into()),
         };
-        // Left to an operator: while it is there, its image may be repaired.
-        let manifest = Manifest::from_slice(&content)
-            .map_err(|e| RegistryError::Corrupt(format!("the manifest does not parse: {e}")))?;
-        // 1.14 reads the body from the blob store, and takes a manifest without it
-        // for lost.
-        if inline {
-            match self.blob_store.size(revision).await {
-                Ok(_) => {}
-                Err(RegistryError::BlobUnknown) => {
-                    self.emit(Action::RestoreManifestBody {
-                        namespace: namespace.clone(),
-                        digest: revision.clone(),
-                    })
-                    .await?;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let manifest =
+            Manifest::from_slice(&content).map_err(|e| RegistryError::manifest_invalid(&e))?;
 
         // The revision's own grant pins the manifest blob.
         self.ensure_grant(namespace, revision, &LinkKind::Digest(revision.clone()))
@@ -442,12 +409,7 @@ impl Validator {
         // A referenced digest is pinned by this revision's per-referrer entry,
         // never by a key of its own, so ownership of the target is the whole
         // gate and the repair is that entry.
-        let switched = self.metadata_store.switched_or_fail().await?;
         for target in referenced_digests(&manifest) {
-            if switched {
-                self.ensure_use(namespace, revision, record.nonce, &target)
-                    .await?;
-            }
             if !self.metadata_store.can_read(namespace, &target).await? {
                 debug!(
                     "scrub: '{namespace}' holds no reference to '{target}'; \
@@ -489,7 +451,7 @@ impl Validator {
     /// Emit the namespace's catalog index key when it is missing, once per
     /// namespace per run.
     async fn ensure_catalog(&self, namespace: &Namespace) -> Result<(), Error> {
-        if !self.claim(&format!("catalog:{namespace}")).await {
+        if !self.claim(&format!("catalog:{namespace}")) {
             return Ok(());
         }
         if self
