@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::spawn;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
+use tokio::try_join;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -961,13 +962,14 @@ impl ObjectStore for Backend {
             self.follow_first_claim(target).await?;
         }
         close_upload(self, target, progress, Closing::Cancel, None).await?;
-        self.abort_multipart_uploads(target.key).await?;
+        let aborted = self.abort_multipart_uploads(target.key);
         if progress.size == 0 {
             // The object at the key is the first claim, which keeps the upload
             // closed.
-            return Ok(());
+            return aborted.await;
         }
-        self.delete(target.key).await
+        try_join!(aborted, self.delete(target.key))?;
+        Ok(())
     }
 
     async fn discard_upload(&self, target: UploadTarget<'_>) -> Result<(), Error> {
