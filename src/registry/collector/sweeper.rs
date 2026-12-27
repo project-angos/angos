@@ -69,8 +69,12 @@ impl Collector {
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
         let object = self.blob_store.object_store();
-        // Without a session, only what a cancel left keeps the upload closed.
-        if let Some(session) = self.blob_store.in_place_session(id).await? {
+        let session = match self.blob_store.in_place_session(id).await? {
+            // A crash of the machine may take it, but not what closed the upload.
+            None => self.blob_store.closed_session(id).await?,
+            stored => stored,
+        };
+        if let Some(session) = session {
             if session.last_activity >= settled {
                 return Ok(false);
             }

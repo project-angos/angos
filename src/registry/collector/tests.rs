@@ -1148,27 +1148,27 @@ impl StoreHook for SlowSessions {
     }
 }
 
-/// The write of an older session may come last, and says nothing of the grant
-/// made since.
+/// The write of an older session may come last, or a crash of the machine empty
+/// the file. Neither says anything of the grant made since.
 #[tokio::test]
 async fn a_granted_upload_keeps_its_bytes_whatever_its_session_says() {
-    for_each_site(async |mut site| {
-        let owner = Namespace::try_new("owner").unwrap();
-        let id = site.upload(&owner).await;
-        let older = site.blob_store.in_place_session(id).await.unwrap();
-        site.finish_upload(&owner, id).await.unwrap();
-        let blob_store = &site.blob_store;
-        blob_store
-            .put_in_place_session(id, &older.unwrap())
-            .await
-            .unwrap();
+    for crashed in [false, true] {
+        for_each_site(async |mut site| {
+            let owner = Namespace::try_new("owner").unwrap();
+            let id = site.upload(&owner).await;
+            let object = site.blob_store.object_store().clone();
+            let older = object.get(&id.session_path()).await.unwrap();
+            site.finish_upload(&owner, id).await.unwrap();
+            let left = if crashed { Bytes::new() } else { older.into() };
+            object.put(&id.session_path(), left).await.unwrap();
 
-        site.sweep_sessions().await.unwrap();
-        assert!(site.readable(&owner).await.unwrap());
-        site.check(Crash::None).await.unwrap();
-        assert!(site.blobs().await.unwrap().is_empty());
-    })
-    .await;
+            site.sweep_sessions().await.unwrap();
+            assert!(site.readable(&owner).await.unwrap());
+            site.check(Crash::None).await.unwrap();
+            assert!(site.blobs().await.unwrap().is_empty());
+        })
+        .await;
+    }
 }
 
 /// A closing request that read the session before another one closed the upload

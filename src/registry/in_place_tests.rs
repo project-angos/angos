@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use futures_util::TryStreamExt;
 use serde_json::json;
@@ -1294,6 +1295,13 @@ async fn an_upload_is_for_its_namespace_and_not_for_ever() {
             }
         }
         assert_eq!(stored(registry, app, digest).await.unwrap(), content);
+
+        // The session of one with no byte may not have reached the disk.
+        let session_id = &start_upload(registry, app).await;
+        let id = BlobId::try_from(session_id).unwrap();
+        let object = blob_store.object_store();
+        object.put(&id.session_path(), Bytes::new()).await.unwrap();
+        assert_unknown(&received(registry, app, session_id).await);
     })
     .await;
 }

@@ -119,7 +119,7 @@ root_dir = "/data"
 sync_to_disk = true  # fsync after writes
 ```
 
-- `sync_to_disk = true`: Every object's bytes are fsynced before the object becomes visible, uploads included, at the cost of higher write latency. Directory entries are not fsynced, so a crash can still lose the last rename on a filesystem that does not order them.
+- `sync_to_disk = true`: Every object's bytes are fsynced before the object becomes visible, uploads included, at the cost of higher write latency. The exceptions are small keys that a crash may take without losing anything a client was told, such as the session of an upload that has no byte yet. Directory entries are not fsynced, so a crash can still lose the last rename on a filesystem that does not order them.
 - `sync_to_disk = false` (default): Relies on OS page cache for better performance. Acceptable when the underlying storage already provides durability guarantees (e.g., battery-backed RAID, ZFS, cloud block storage with replication). Without such guarantees, data may be lost on crash or power failure.
 
 ---

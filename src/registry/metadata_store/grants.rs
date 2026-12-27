@@ -175,7 +175,12 @@ impl MetadataStore {
         entry: &OwnEntry,
     ) -> Result<(), Error> {
         let key = format!("{}/{entry}", digest.own_namespace_dir(namespace));
-        self.object.put(&key, Bytes::new()).await?;
+        if let OwnEntry::Pending { .. } = entry {
+            // It protects a request, which dies with its server.
+            self.object.put_volatile(&key, Bytes::new()).await?;
+        } else {
+            self.object.put(&key, Bytes::new()).await?;
+        }
         Ok(())
     }
 

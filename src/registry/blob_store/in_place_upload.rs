@@ -100,6 +100,8 @@ impl BlobStore {
     /// The session of upload `id`, `None` when there is none.
     pub async fn in_place_session(&self, id: BlobId) -> Result<Option<InPlaceSession>, Error> {
         match self.object.get(&id.session_path()).await {
+            // One that had not reached the disk when the machine crashed.
+            Ok(raw) if raw.is_empty() => Ok(None),
             Ok(raw) => serde_json::from_slice(&raw)
                 .map(Some)
                 .map_err(|e| Error::Corrupt(format!("upload session: {e}"))),
@@ -150,8 +152,16 @@ impl BlobStore {
         id: BlobId,
         session: &InPlaceSession,
     ) -> Result<(), Error> {
+        let key = id.session_path();
         let body = Bytes::from(serde_json::to_vec(session)?);
-        self.object.put(&id.session_path(), body).await?;
+        // A crash of the machine cannot lose bytes that there are none of, or that
+        // nobody wants any more.
+        let empty = session.progress.size == 0 && session.digest.is_none();
+        if empty || session.cancelled {
+            self.object.put_volatile(&key, body).await?;
+        } else {
+            self.object.put(&key, body).await?;
+        }
         Ok(())
     }
 
