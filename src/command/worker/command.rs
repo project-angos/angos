@@ -370,7 +370,7 @@ mod tests {
     use tokio::time::{sleep, timeout};
     use tokio_util::sync::CancellationToken;
 
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -435,7 +435,8 @@ mod tests {
     fn worker_context() -> (WorkerContext, TempDir) {
         metrics_provider::initialize_metrics();
         let dir = TempDir::new().unwrap();
-        let storage: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let storage: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let metadata_store = Arc::new(MetadataStore::new(storage.clone(), Settings::default()));
         let blob_store = Arc::new(BlobStore::new(storage, None));
         let repositories = Arc::new(RepositoryResolver::try_new(Arc::new(HashMap::new())).unwrap());
@@ -535,7 +536,7 @@ mod tests {
         let (context, dir) = worker_context();
         let polls = PollCount::default();
         let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
-            Arc::new(StorageFsBackend::new(dir.path(), false)),
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered)),
             polls.clone(),
         ));
         let components = Components {

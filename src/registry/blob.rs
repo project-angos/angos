@@ -376,7 +376,7 @@ mod tests {
     use angos_cache::Config as CacheConfig;
     use angos_oci::http_range::ByteWindow;
     use angos_oci::{Namespace, Tag};
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore, PresignedStore};
 
@@ -447,7 +447,8 @@ mod tests {
         // Only the blob-size `head` fails, so the request still reaches the
         // size probe with access.
         let dir = TempDir::new().unwrap();
-        let inner: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let inner: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
             inner,
             FailHeadOf {
@@ -872,7 +873,8 @@ mod tests {
         .unwrap();
 
         let dir = TempDir::new().unwrap();
-        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let object: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let registry = create_test_registry(
             Arc::new(BlobStore::new(object.clone(), None)),
             metadata_store_over(object),
@@ -933,7 +935,8 @@ mod tests {
         .unwrap();
 
         let dir = TempDir::new().unwrap();
-        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let object: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let metadata_store = metadata_store_over(object.clone());
         let blob_store = Arc::new(BlobStore::new(
             object,
