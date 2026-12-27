@@ -81,11 +81,27 @@ impl MetadataStore {
         Ok(())
     }
 
-    /// The entries endpoint's gzipped JSON and its size.
-    pub async fn read_listing_body(&self, digest: &Digest) -> Result<(BoxedReader, u64), Error> {
-        Ok(self
+    /// The entries endpoint's gzipped JSON and its size. `None` when it is
+    /// gone: a scrub of 1.14, which does not know it, moves it away.
+    pub async fn read_listing_body(
+        &self,
+        digest: &Digest,
+    ) -> Result<Option<(BoxedReader, u64)>, Error> {
+        match self
             .object_store()
             .get_stream(&digest.layer_listing_body_path(), None)
+            .await
+        {
+            Ok(body) => Ok(Some(body)),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub async fn has_listing_body(&self, digest: &Digest) -> Result<bool, Error> {
+        Ok(self
+            .object_store()
+            .exists(&digest.layer_listing_body_path())
             .await?)
     }
 

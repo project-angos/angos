@@ -626,7 +626,7 @@ fn capabilities(value: &[u8]) -> Vec<String> {
 /// What indexing a layer recorded, stored as JSON by the layer digest: its
 /// entries, sorted by path, live in chunks beside it, so reading one entry
 /// takes one chunk rather than the whole listing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listing {
     /// The [`LISTING_VERSION`] that wrote it, 0 before there was one.
     #[serde(default)]
@@ -668,8 +668,15 @@ impl Listing {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Indexed {
+    /// First, since `reason` is all that tells it from a listing.
+    Unindexable {
+        reason: String,
+        /// An empty listing of no version: 1.14 reads nothing else at this key,
+        /// and fails every request for one it cannot parse.
+        #[serde(flatten, skip_deserializing)]
+        former: Listing,
+    },
     Listing(Listing),
-    Unindexable { reason: String },
 }
 
 /// One chunk of the inflater's checkpoints, stored next to the listing with

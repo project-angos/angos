@@ -105,62 +105,88 @@ impl Registry {
         };
         let listing = match listing {
             Indexed::Listing(listing) => listing,
-            Indexed::Unindexable { reason } => return Err(Error::Unindexable(reason)),
+            Indexed::Unindexable { reason, .. } => return Err(Error::Unindexable(reason)),
         };
-        // An older version's listing serves as it is while a job walks the layer
-        // again, unless another did first.
-        if listing.is_outdated() && indexes {
-            self.dispatch_index(&namespace, &digest).await;
-        }
+        let known = |tag: &str| if_none_match.iter().any(|seen| seen == tag || seen == "*");
         // A digest's listing changes only with the version that indexed it.
-        let tag = format!("\"{digest}-{}\"", listing.version);
-        let etag = format!("W/{tag}");
-        if if_none_match.iter().any(|seen| *seen == tag || seen == "*") {
-            return Ok(LayerEntries::NotModified { etag });
+        let mut tag = format!("\"{digest}-{}\"", listing.version);
+        let mut stored = None;
+        if !listing.is_outdated() {
+            if known(&tag) {
+                return Ok(LayerEntries::NotModified {
+                    etag: format!("W/{tag}"),
+                });
+            }
+            stored = self.metadata_store.read_listing_body(&digest).await?;
+            if stored.is_none() {
+                // The answer made from the chunks says that it is being refreshed,
+                // so it must not share the tag of the body the job stores next.
+                tag = format!("\"{digest}-chunks\"");
+            }
         }
+        let etag = format!("W/{tag}");
         // Megabytes to serialize, compress or inflate: off the async threads.
-        let body = if listing.is_outdated() {
-            // Every chunk: the web UI merges whole layers.
-            let entries: Vec<LayerEntry> = stream::iter(0..listing.chunks.len())
-                .map(|chunk| self.metadata_store.read_entries(&digest, chunk))
-                .buffered(self.config.listing_read_concurrency.get())
-                .try_concat()
-                .await?;
-            let listing = LayerListing {
-                refreshing: indexes,
-                compressed: listing.compressed,
-                uncompressed_size: listing.uncompressed_size,
-                entries,
-            };
-            spawn_blocking(move || encode(&listing, gzip))
-                .await
-                .map_err(|e| Error::Internal(e.to_string()))??
-        } else if gzip {
-            let (reader, size) = self.metadata_store.read_listing_body(&digest).await?;
-            return Ok(LayerEntries::Ready {
-                body: Box::pin(reader),
-                size,
-                gzip,
-                etag,
-            });
-        } else {
+        let body = match stored {
+            // An older version's listing serves as it is while a job walks the
+            // layer again, unless another did first, and so does one whose body
+            // is gone.
+            None => {
+                if indexes {
+                    self.dispatch_index(&namespace, &digest).await;
+                }
+                if known(&tag) {
+                    return Ok(LayerEntries::NotModified { etag });
+                }
+                let listing = self.merged_chunks(&digest, &listing, indexes).await?;
+                spawn_blocking(move || encode(&listing, gzip))
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))??
+            }
+            Some((reader, size)) if gzip => {
+                return Ok(LayerEntries::Ready {
+                    body: Box::pin(reader),
+                    size,
+                    gzip,
+                    etag,
+                });
+            }
             // Inflates the JSON whole in memory, for a client refusing gzip,
             // which no browser is.
-            let (reader, _) = self.metadata_store.read_listing_body(&digest).await?;
-            spawn_blocking(move || {
+            Some((reader, _)) => spawn_blocking(move || {
                 let mut json = Vec::new();
                 GzDecoder::new(SyncIoBridge::new(reader))
                     .read_to_end(&mut json)
                     .map(|_| json)
             })
             .await
-            .map_err(|e| Error::Internal(e.to_string()))??
+            .map_err(|e| Error::Internal(e.to_string()))??,
         };
         Ok(LayerEntries::Ready {
             size: body.len() as u64,
             body: Box::pin(Cursor::new(body)),
             gzip,
             etag,
+        })
+    }
+
+    /// What to serve for want of a body. Every chunk: the web UI merges whole
+    /// layers.
+    async fn merged_chunks(
+        &self,
+        digest: &Digest,
+        listing: &Listing,
+        refreshing: bool,
+    ) -> Result<LayerListing, Error> {
+        let entries: Vec<LayerEntry> = stream::iter(0..listing.chunks.len())
+            .map(|chunk| self.metadata_store.read_entries(digest, chunk))
+            .buffered(self.config.listing_read_concurrency.get())
+            .try_concat()
+            .await?;
+        Ok(LayerListing {
+            refreshing,
+            compressed: listing.compressed,
+            uncompressed_size: listing.uncompressed_size,
+            entries,
         })
     }
 
