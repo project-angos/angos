@@ -39,7 +39,7 @@ struct Upload<'a> {
 
 impl<'a> Upload<'a> {
     async fn start(registry: &'a Registry) -> Self {
-        let namespace = Namespace::new("test-repo/interrupted").unwrap();
+        let namespace = Namespace::try_new("test-repo/interrupted").unwrap();
         let id = start_upload(registry, &namespace).await;
         Self {
             registry,

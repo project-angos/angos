@@ -177,7 +177,7 @@ impl EventDispatcher {
     ///
     /// Returns [`Error::Initialization`] when a webhook's HTTP client cannot
     /// be constructed.
-    pub fn new(
+    pub fn try_new(
         webhooks: HashMap<String, EventWebhookConfig>,
         global: Vec<String>,
         repositories: HashMap<String, Vec<String>>,
@@ -232,7 +232,7 @@ impl EventDispatcher {
             .filter(|(_, repository)| !repository.event_webhooks.is_empty())
             .map(|(name, repository)| (name.clone(), repository.event_webhooks.clone()))
             .collect();
-        let dispatcher = Self::new(
+        let dispatcher = Self::try_new(
             config.event_webhook.clone(),
             config.global.event_webhooks.clone(),
             repositories,

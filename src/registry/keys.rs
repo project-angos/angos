@@ -288,7 +288,7 @@ impl DigestExt for Digest {
             return Some(LinkKind::Digest(self.clone()));
         }
         if let Some(tag) = entry.strip_prefix("tag.") {
-            return Some(LinkKind::Tag(Tag::new(tag).ok()?));
+            return Some(LinkKind::Tag(Tag::try_new(tag).ok()?));
         }
         if let Some(subject) = entry.strip_prefix("sub.") {
             return Some(LinkKind::Referrer {
@@ -602,8 +602,8 @@ mod tests {
     /// no stamp while sorting after every real one.
     #[test]
     fn an_entry_name_encodes_its_stamp_and_a_foreign_ordinal_reads_as_none() {
-        let namespace = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let namespace = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let at = DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
 
@@ -641,8 +641,8 @@ mod tests {
 
     #[test]
     fn entry_names_round_trip_through_the_parser() {
-        let namespace = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let namespace = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let at = DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
 
@@ -698,8 +698,8 @@ mod tests {
 
     #[test]
     fn test_upload_paths() {
-        let ns = Namespace::new("ns").unwrap();
-        let id = UploadSessionId::new("067e6162-3b6f-4ae2-a171-2470b63dff00").unwrap();
+        let ns = Namespace::try_new("ns").unwrap();
+        let id = UploadSessionId::try_new("067e6162-3b6f-4ae2-a171-2470b63dff00").unwrap();
         assert_eq!(
             ns.upload_container_path(&id),
             format!("v2/repositories/ns/_uploads/{id}")
@@ -736,8 +736,8 @@ mod tests {
     fn the_separator_sorts_below_both_grammars() {
         for byte in 0u8..=127 {
             let c = byte as char;
-            let admitted =
-                Namespace::new(&format!("a{c}a")).is_ok() || Tag::new(&format!("a{c}a")).is_ok();
+            let admitted = Namespace::try_new(&format!("a{c}a")).is_ok()
+                || Tag::try_new(&format!("a{c}a")).is_ok();
             if admitted {
                 assert!(
                     b'!' < byte,
@@ -749,8 +749,8 @@ mod tests {
 
     #[test]
     fn tag_hist_paths_mirror_tag_entry_paths() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let entry_key = ns.tag_entry_path(
             &tag,
@@ -765,8 +765,8 @@ mod tests {
 
     #[test]
     fn tag_entries_sort_newest_first() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let older = DateTime::from_timestamp_millis(1_000_000).unwrap();
         let newer = DateTime::from_timestamp_millis(2_000_000).unwrap();
@@ -781,8 +781,8 @@ mod tests {
 
     #[test]
     fn atime_entry_dirs_sit_under_the_namespace_tree() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         assert_eq!(ns.tag_atime_entry_dir(&tag), "v2/ns/org/app!atime/tag/v1!");
         assert_eq!(
@@ -797,13 +797,13 @@ mod tests {
 
     #[test]
     fn blob_ref_paths_round_trip() {
-        let ns = Namespace::new("org/app").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         let other = Digest::sha256(HASH_B).unwrap();
         let links = [
             LinkKind::Blob(digest.clone()),
             LinkKind::Digest(digest.clone()),
-            LinkKind::Tag(Tag::new("v1.2-rc.1_x").unwrap()),
+            LinkKind::Tag(Tag::try_new("v1.2-rc.1_x").unwrap()),
             LinkKind::Referrer {
                 subject: other.clone(),
                 referrer: digest.clone(),
@@ -824,7 +824,7 @@ mod tests {
 
     #[test]
     fn blob_ref_own_and_namespace_dirs_agree_with_the_full_paths() {
-        let ns = Namespace::new("org/app").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
         let digest = Digest::sha256(HASH_A).unwrap();
         assert_eq!(
             digest.blob_ref_own_path(&ns),
@@ -841,8 +841,8 @@ mod tests {
     #[test]
     fn a_namespace_that_prefixes_another_keeps_its_own_keys() {
         let digest = Digest::sha256(HASH_A).unwrap();
-        let parent = Namespace::new("org").unwrap();
-        let child = Namespace::new("org/app").unwrap();
+        let parent = Namespace::try_new("org").unwrap();
+        let child = Namespace::try_new("org/app").unwrap();
         let dir = format!("{}/", digest.blob_ref_dir());
 
         for (namespace, expected) in [(&parent, "org"), (&child, "org/app")] {

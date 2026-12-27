@@ -42,7 +42,7 @@ async fn stage(
 /// Seed `content` at its canonical blob path by driving the whole upload
 /// workflow, as production does.
 async fn seed_blob(store: &BlobStore, content: &[u8], algorithm: Algorithm) -> Digest {
-    let namespace = Namespace::new("test/setup").unwrap();
+    let namespace = Namespace::try_new("test/setup").unwrap();
     let session_id = UploadSessionId::generate();
     stage(store, &namespace, &session_id, content, algorithm).await;
     let expected = Digest::from_bytes(algorithm, content);
@@ -58,7 +58,7 @@ async fn stream_uploads() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
 
         let upload_ids: Vec<UploadSessionId> =
             (0..3).map(|_| UploadSessionId::generate()).collect();
@@ -102,7 +102,7 @@ async fn stream_uploads_skips_a_non_session_name() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::new("test-raw-upload").unwrap();
+        let namespace = &Namespace::try_new("test-raw-upload").unwrap();
         let session = UploadSessionId::generate();
         store
             .create_upload(namespace, &session, None)
@@ -187,7 +187,7 @@ async fn upload_operations() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::new("test-namespace").unwrap();
+        let namespace = &Namespace::try_new("test-namespace").unwrap();
         let session_id = UploadSessionId::generate();
         let test_content = b"Test upload content";
         let digest = Digest::sha256_of_bytes(test_content);
@@ -242,7 +242,7 @@ async fn repeated_promotion_converges() {
         assert_eq!(first, second, "identical content must map to one blob");
         assert_eq!(store.read(&first).await.unwrap(), content);
 
-        let namespace = Namespace::new("test/setup").unwrap();
+        let namespace = Namespace::try_new("test/setup").unwrap();
         let uploads: Vec<UploadSessionId> = store
             .stream_uploads(&namespace)
             .try_collect()
@@ -264,7 +264,7 @@ async fn session_state_is_one_json_record() {
     let tc = FSRegistryTestCase::new();
     let store = tc.blob_store();
     let store = store.as_ref();
-    let namespace = &Namespace::new("session-single-record").unwrap();
+    let namespace = &Namespace::try_new("session-single-record").unwrap();
     let session_id = &UploadSessionId::generate();
     store
         .create_upload(namespace, session_id, None)
@@ -323,7 +323,7 @@ async fn session_state_is_one_json_record() {
 async fn an_upload_finishes_without_the_claims_of_its_chunks() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
-        let namespace = &Namespace::new("test/claims").unwrap();
+        let namespace = &Namespace::try_new("test/claims").unwrap();
         let session_id = &UploadSessionId::generate();
         let created = store.create_upload(namespace, session_id, None).await;
         let mut record = created.unwrap();
@@ -418,7 +418,7 @@ async fn complete_upload_rejects_size_divergence() {
         let store = tc.blob_store();
         let store = store.as_ref();
         let tail = b"orphaned tail".to_vec();
-        let namespace = Namespace::new("test/divergence").unwrap();
+        let namespace = Namespace::try_new("test/divergence").unwrap();
         let session_id = UploadSessionId::generate();
         let content = b"hashed prefix";
         stage(store, &namespace, &session_id, content, Algorithm::Sha256).await;
@@ -456,7 +456,7 @@ async fn append_fails_closed_on_size_divergence() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::new("test/append-divergence").unwrap();
+        let namespace = &Namespace::try_new("test/append-divergence").unwrap();
         let session_id = &UploadSessionId::generate();
         store
             .create_upload(namespace, session_id, None)

@@ -200,7 +200,7 @@ pub struct IndexLayerPayload {
 /// An index job keyed on `index.{digest}`, so every image sharing the layer
 /// coalesces on one job.
 pub fn build_envelope(payload: &IndexLayerPayload) -> Result<JobEnvelope, Error> {
-    JobEnvelope::new(
+    JobEnvelope::try_new(
         Queue::Index,
         INDEX_LAYER_KIND,
         &format!("{}.{}", Queue::Index, payload.digest),
@@ -861,7 +861,7 @@ pub fn index_stream<R: Read>(
     };
     let mut source = if compressed {
         Source::Gzip {
-            inflater: Box::new(Inflater::new(reader, CHECKPOINT_EVERY)?),
+            inflater: Box::new(Inflater::try_new(reader, CHECKPOINT_EVERY)?),
             sink: &mut sink,
         }
     } else {
@@ -971,7 +971,7 @@ pub fn extract_gzip<R: Read>(
 ) -> io::Result<()> {
     let mut inflater = match checkpoint {
         Some(checkpoint) => Inflater::resume(BufReader::new(input), checkpoint)?,
-        None => Inflater::new(BufReader::new(input), u64::MAX)?,
+        None => Inflater::try_new(BufReader::new(input), u64::MAX)?,
     };
     inflater.skip(offset - inflater.position())?;
     let mut remaining = size;

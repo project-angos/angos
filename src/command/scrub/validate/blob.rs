@@ -76,7 +76,7 @@ impl Validator {
         namespace_raw: &str,
         artifact: UploadArtifact,
     ) -> Result<(), Error> {
-        if Namespace::new(namespace_raw).is_err() {
+        if Namespace::try_new(namespace_raw).is_err() {
             if !self.claim(&format!("invalid-upload-ns:{namespace_raw}")) {
                 return Ok(());
             }

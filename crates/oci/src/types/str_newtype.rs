@@ -1,12 +1,12 @@
 /// The conversions, views and serde impls of a `struct $t(String)` whose
-/// validating `new(&str)` every constructor funnels through.
+/// validating `try_new(&str)` every constructor funnels through.
 macro_rules! str_newtype {
     ($t:ident) => {
         impl ::std::str::FromStr for $t {
             type Err = $crate::types::Error;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Self::new(s)
+                Self::try_new(s)
             }
         }
 
@@ -14,7 +14,7 @@ macro_rules! str_newtype {
             type Error = $crate::types::Error;
 
             fn try_from(s: String) -> Result<Self, Self::Error> {
-                Self::new(&s)
+                Self::try_new(&s)
             }
         }
 
@@ -22,7 +22,7 @@ macro_rules! str_newtype {
             type Error = $crate::types::Error;
 
             fn try_from(s: &str) -> Result<Self, Self::Error> {
-                Self::new(s)
+                Self::try_new(s)
             }
         }
 
@@ -75,7 +75,7 @@ macro_rules! str_newtype {
                 deserializer: D,
             ) -> Result<Self, D::Error> {
                 let s: String = ::serde::Deserialize::deserialize(deserializer)?;
-                Self::new(&s).map_err(::serde::de::Error::custom)
+                Self::try_new(&s).map_err(::serde::de::Error::custom)
             }
         }
     };

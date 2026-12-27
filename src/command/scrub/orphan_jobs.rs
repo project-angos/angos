@@ -293,7 +293,7 @@ mod tests {
         upstreams: Vec<RegistryClient>,
         replication: Vec<ReplicationDownstream>,
     ) -> Repository {
-        let name = Namespace::new(name).unwrap();
+        let name = Namespace::try_new(name).unwrap();
         let upstreams: Vec<Upstream> = upstreams
             .into_iter()
             .map(|client| Upstream {
@@ -339,7 +339,7 @@ mod tests {
             LOCAL_REPO.to_string(),
             repository(LOCAL_REPO, Vec::new(), Vec::new()),
         );
-        Arc::new(RepositoryResolver::new(Arc::new(repositories)).unwrap())
+        Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).unwrap())
     }
 
     fn checker(job_store: Arc<JobStore>, queue: Queue) -> OrphanJobChecker {
@@ -350,8 +350,8 @@ mod tests {
         ReplicationJob::Push {
             target: ReplicationTarget {
                 downstream: downstream.to_string(),
-                namespace: Namespace::new(namespace).unwrap(),
-                tag: Some(Tag::new("v1").unwrap()),
+                namespace: Namespace::try_new(namespace).unwrap(),
+                tag: Some(Tag::try_new("v1").unwrap()),
                 digest: None,
                 source_ts: None,
             },
@@ -360,10 +360,10 @@ mod tests {
 
     fn cache_envelope(namespace: &str) -> JobEnvelope {
         let payload = CacheFetchBlobPayload {
-            namespace: Namespace::new(namespace).unwrap(),
+            namespace: Namespace::try_new(namespace).unwrap(),
             digest: DIGEST.parse().unwrap(),
         };
-        JobEnvelope::new(
+        JobEnvelope::try_new(
             Queue::Cache,
             CACHE_FETCH_BLOB_KIND,
             &format!("{}.{namespace}:{DIGEST}", Queue::Cache),
@@ -516,7 +516,7 @@ mod tests {
         } = fs_test_stack();
         let job_store = orphan_job_store(&metadata_store);
 
-        let envelope = JobEnvelope::new(
+        let envelope = JobEnvelope::try_new(
             Queue::Replication,
             REPLICATION_PUSH_MANIFEST_KIND,
             "replication.push.bogus",

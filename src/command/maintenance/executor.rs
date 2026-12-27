@@ -829,7 +829,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             // Grant first (as an upload does), then the bytes land before the
             // prune-emitted removal is applied.
@@ -866,7 +866,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             let digest = Digest::sha256_of_bytes(b"never uploaded");
             metadata_store
@@ -902,7 +902,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             // A pushed layer: its per-referrer entry is backed while the
             // referring manifest's revision resolves.
@@ -951,7 +951,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             // A reference entry whose referring revision does not resolve:
             // the dangling state scrub confirms before emitting the removal.
@@ -990,7 +990,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             // Byteless and unbacked, but freshly written.
             let digest = Digest::sha256_of_bytes(b"re-pushed between waves");
@@ -1028,7 +1028,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
             let digest = put_blob_direct(&blob_store, b"grant-only blob").await;
             metadata_store
@@ -1094,8 +1094,8 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let blob_store = case.blob_store();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/ci").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("test-repo/ci").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
         let judged = put_blob_direct(&blob_store, b"what retention judged").await;
         let pushed = put_blob_direct(&blob_store, b"what CI pushed meanwhile").await;
         let judged_at = Utc::now() - TimeDelta::seconds(60);
@@ -1139,8 +1139,8 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let blob_store = case.blob_store();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/ci").unwrap();
-        let tag = Tag::new("latest").unwrap();
+        let namespace = Namespace::try_new("test-repo/ci").unwrap();
+        let tag = Tag::try_new("latest").unwrap();
 
         let judged = put_blob_direct(&blob_store, b"what retention judged").await;
         let repushed = put_blob_direct(&blob_store, b"what CI just pushed").await;
@@ -1203,7 +1203,7 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let blob_store = case.blob_store();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/mid-push").unwrap();
+        let namespace = Namespace::try_new("test-repo/mid-push").unwrap();
 
         let content = b"a platform manifest whose index has not landed yet";
         let digest = put_blob_direct(&blob_store, content).await;
@@ -1279,9 +1279,9 @@ mod tests {
     async fn executor_keeps_an_old_manifest_tagged_since_it_was_judged() {
         let case = FSRegistryTestCase::new();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/retagged").unwrap();
+        let namespace = Namespace::try_new("test-repo/retagged").unwrap();
         let digest = old_revision(&case, &namespace).await;
-        let tag = LinkKind::Tag(Tag::new("prod").unwrap());
+        let tag = LinkKind::Tag(Tag::try_new("prod").unwrap());
         seed_links(
             &metadata_store,
             &namespace,
@@ -1321,9 +1321,9 @@ mod tests {
     async fn executor_orphan_manifest_delete_spares_a_tag_younger_than_the_grace() {
         let case = FSRegistryTestCase::new();
         let metadata_store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/raced").unwrap();
+        let namespace = Namespace::try_new("test-repo/raced").unwrap();
         let digest = old_revision(&case, &namespace).await;
-        let tag = LinkKind::Tag(Tag::new("prod").unwrap());
+        let tag = LinkKind::Tag(Tag::try_new("prod").unwrap());
         seed_links(
             &metadata_store,
             &namespace,
@@ -1378,7 +1378,7 @@ mod tests {
             {
                 return Ok(());
             }
-            let tag = Tag::new("prod").unwrap();
+            let tag = Tag::try_new("prod").unwrap();
             // A refused pin fails the push, which the client retries.
             if self
                 .store
@@ -1404,7 +1404,7 @@ mod tests {
     async fn executor_orphan_manifest_delete_fences_a_tag_landing_mid_delete() {
         for_each_backend(async |test_case| {
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/fenced").unwrap();
+            let namespace = Namespace::try_new("test-repo/fenced").unwrap();
             let digest =
                 put_blob_direct(&test_case.blob_store(), b"an orphan being retagged").await;
             let revision = LinkKind::Digest(digest.clone());
@@ -1433,7 +1433,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let tag = LinkKind::Tag(Tag::new("prod").unwrap());
+            let tag = LinkKind::Tag(Tag::try_new("prod").unwrap());
             assert!(
                 metadata_store.read_link(&namespace, &tag).await.is_err()
                     || metadata_store
@@ -1451,10 +1451,10 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let digest = put_blob_direct(&blob_store, b"orphan manifest, missing blob").await;
             let revision = LinkKind::Digest(digest.clone());
-            let tag = LinkKind::Tag(Tag::new("dangling").unwrap());
+            let tag = LinkKind::Tag(Tag::try_new("dangling").unwrap());
             seed_links(
                 &metadata_store,
                 &namespace,
@@ -1497,7 +1497,7 @@ mod tests {
 
             metadata_store
                 .insert_reference(
-                    &Namespace::new("test-repo/app").unwrap(),
+                    &Namespace::try_new("test-repo/app").unwrap(),
                     &digest,
                     &LinkKind::Blob(digest.clone()),
                 )
@@ -1525,7 +1525,7 @@ mod tests {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
 
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let digest = put_blob_direct(&blob_store, b"granted layer").await;
 
             let executor = test_executor(blob_store.clone(), metadata_store.clone());
@@ -1559,7 +1559,7 @@ mod tests {
             // A digest the reconcile classified for a grant whose bytes a
             // concurrent reclaim deleted before this apply: the under-lock
             // re-check must refuse to resurrect a reference to the absent blob.
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let digest = Digest::from_str(
                 "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             )
@@ -1591,7 +1591,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/referrer-exec").unwrap();
+            let namespace = Namespace::try_new("test-repo/referrer-exec").unwrap();
             let subject = put_blob_direct(&blob_store, b"subject for referrer exec").await;
             let referrer = put_blob_direct(&blob_store, b"referrer for referrer exec").await;
             let link = LinkKind::Referrer {
@@ -1636,8 +1636,8 @@ mod tests {
             executor
                 .apply(Action::Job(JobAction::EnqueueReplicationDelete {
                     downstream: "mirror".to_string(),
-                    namespace: Namespace::new("ns/app").unwrap(),
-                    tag: Tag::new("stray").unwrap(),
+                    namespace: Namespace::try_new("ns/app").unwrap(),
+                    tag: Tag::try_new("stray").unwrap(),
                 }))
                 .await
                 .unwrap();
@@ -1680,8 +1680,8 @@ mod tests {
                 executor
                     .apply(Action::Job(JobAction::EnqueueReplicationDelete {
                         downstream: "mirror".to_string(),
-                        namespace: Namespace::new("ns/app").unwrap(),
-                        tag: Tag::new("stray").unwrap(),
+                        namespace: Namespace::try_new("ns/app").unwrap(),
+                        tag: Tag::try_new("stray").unwrap(),
                     }))
                     .await
                     .unwrap();
@@ -1705,8 +1705,8 @@ mod tests {
         let job = ReplicationJob::Push {
             target: ReplicationTarget {
                 downstream: "removed".to_string(),
-                namespace: Namespace::new("ns/app").unwrap(),
-                tag: Some(Tag::new("v1").unwrap()),
+                namespace: Namespace::try_new("ns/app").unwrap(),
+                tag: Some(Tag::try_new("v1").unwrap()),
                 digest: None,
                 source_ts: None,
             },
@@ -1717,12 +1717,12 @@ mod tests {
     /// Builds an orphan-shaped pull-through cache-fill envelope.
     fn orphan_cache_envelope() -> JobEnvelope {
         let payload = CacheFetchBlobPayload {
-            namespace: Namespace::new("ns/app").unwrap(),
+            namespace: Namespace::try_new("ns/app").unwrap(),
             digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
                 .parse()
                 .unwrap(),
         };
-        JobEnvelope::new(
+        JobEnvelope::try_new(
             Queue::Cache,
             CACHE_FETCH_BLOB_KIND,
             "cache.ns/app",

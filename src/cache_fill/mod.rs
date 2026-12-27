@@ -46,7 +46,7 @@ pub fn build_envelope(namespace: &Namespace, digest: &Digest) -> Result<JobEnvel
         namespace: namespace.clone(),
         digest: digest.clone(),
     };
-    JobEnvelope::new(
+    JobEnvelope::try_new(
         Queue::Cache,
         CACHE_FETCH_BLOB_KIND,
         &format!("{}.{namespace}:{digest}", Queue::Cache),

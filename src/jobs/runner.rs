@@ -254,7 +254,7 @@ mod tests {
         sleep(SETTLE).await;
         store
             .enqueue(
-                JobEnvelope::new(Queue::Cache, "test.noop", "cache.ns:sha256:woken", &())
+                JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:woken", &())
                     .expect("envelope"),
             )
             .await
@@ -317,7 +317,7 @@ mod tests {
         }
 
         peer.enqueue(
-            JobEnvelope::new(Queue::Cache, "test.noop", "cache.ns:sha256:peer", &())
+            JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:peer", &())
                 .expect("envelope"),
         )
         .await
@@ -362,7 +362,7 @@ mod tests {
         sleep(SETTLE).await;
         for i in 0..LOOPS {
             peer.enqueue(
-                JobEnvelope::new(
+                JobEnvelope::try_new(
                     Queue::Cache,
                     "test.noop",
                     &format!("cache.ns:sha256:{i}"),
@@ -407,7 +407,7 @@ mod tests {
 
         store
             .enqueue(
-                JobEnvelope::new(Queue::Cache, "test.noop", "cache.ns:sha256:aabbcc", &())
+                JobEnvelope::try_new(Queue::Cache, "test.noop", "cache.ns:sha256:aabbcc", &())
                     .expect("envelope"),
             )
             .await
@@ -444,7 +444,7 @@ mod tests {
 
         store
             .enqueue(
-                JobEnvelope::new(Queue::Cache, "test.terminal", "cache.ns:sha256:denied", &())
+                JobEnvelope::try_new(Queue::Cache, "test.terminal", "cache.ns:sha256:denied", &())
                     .expect("envelope"),
             )
             .await
@@ -491,7 +491,7 @@ mod tests {
         metrics_provider::initialize_metrics();
         for_each_backend(async |case: &dyn RegistryTestCase| {
             let store = JobStore::new(&case.metadata_store(), "test-worker", ClaimMode::Atomic);
-            let mut envelope = JobEnvelope::new(
+            let mut envelope = JobEnvelope::try_new(
                 Queue::Cache,
                 "test.deferred",
                 "cache.ns:sha256:deferred",
@@ -556,7 +556,7 @@ mod tests {
         let lost = CancellationToken::new();
         let lost_clone = lost.clone();
         let claimed = claimed_job(
-            JobEnvelope::new(Queue::Cache, "test.sleep", "cache.ns:sha256:lost", &())
+            JobEnvelope::try_new(Queue::Cache, "test.sleep", "cache.ns:sha256:lost", &())
                 .expect("envelope"),
             "00000000-0000-0000-0000-000000000000".to_string(),
             lost,

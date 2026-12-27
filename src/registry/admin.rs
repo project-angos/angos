@@ -1162,7 +1162,7 @@ mod tests {
     /// The first page of `repository`'s namespaces in their default order.
     fn namespaces_of(repository: &str) -> ListNamespacesRequest {
         ListNamespacesRequest {
-            repository: Namespace::new(repository).unwrap(),
+            repository: Namespace::try_new(repository).unwrap(),
             under: None,
             order: SortOrder::Asc,
             page: PageRequest::default(),
@@ -1212,7 +1212,7 @@ mod tests {
     #[tokio::test]
     async fn namespace_counts_are_issued_concurrently() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("test-repo/counted").unwrap();
+        let namespace = Namespace::try_new("test-repo/counted").unwrap();
         create_test_blob(case.registry(), &namespace, b"counted").await;
 
         let overlapped = Arc::new(AtomicBool::new(false));
@@ -1359,7 +1359,7 @@ mod tests {
     async fn a_parent_is_named_once_with_its_tags_beside_the_entries() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::new("test-repo/repeated").unwrap();
+            let namespace = Namespace::try_new("test-repo/repeated").unwrap();
             let child = digest("c1");
             let listed = json!({
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -1414,14 +1414,14 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
 
-            let upload_only = Namespace::new("test-repo/upload-only").unwrap();
+            let upload_only = Namespace::try_new("test-repo/upload-only").unwrap();
             registry
                 .blob_store
                 .create_upload(&upload_only, &UploadSessionId::generate(), None)
                 .await
                 .unwrap();
 
-            let mixed = Namespace::new("test-repo/mixed").unwrap();
+            let mixed = Namespace::try_new("test-repo/mixed").unwrap();
             create_test_blob(registry, &mixed, b"mixed content").await;
             registry
                 .blob_store
@@ -1485,12 +1485,12 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
 
-            let namespace = Namespace::new("test-repo/private").unwrap();
+            let namespace = Namespace::try_new("test-repo/private").unwrap();
             let (digest, _) = create_test_blob(registry, &namespace, b"private content").await;
             seed_links(
                 &registry.metadata_store,
                 &namespace,
-                &[(LinkKind::Tag(Tag::new("v1").unwrap()), digest.clone())],
+                &[(LinkKind::Tag(Tag::try_new("v1").unwrap()), digest.clone())],
             )
             .await
             .unwrap();
@@ -1569,11 +1569,11 @@ mod tests {
             let registry = Registry::new(
                 test_case.blob_store(),
                 metadata_store.clone(),
-                Arc::new(RepositoryResolver::new(Arc::new(HashMap::new())).unwrap()),
+                Arc::new(RepositoryResolver::try_new(Arc::new(HashMap::new())).unwrap()),
                 RegistryConfig::new(test_job_store(&metadata_store)),
             );
             for name in ["solo", "team-a/app", "team-a/lib/x", "team-b/svc"] {
-                let namespace = Namespace::new(name).unwrap();
+                let namespace = Namespace::try_new(name).unwrap();
                 seed_tagged_revision(&metadata_store, &namespace, &digest("d1"), &["v1"]).await;
             }
 
@@ -1615,12 +1615,12 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
 
-            let namespace = Namespace::new("test-repo/multi-tag").unwrap();
+            let namespace = Namespace::try_new("test-repo/multi-tag").unwrap();
             let (digest, _) = create_test_blob(registry, &namespace, b"multi tag content").await;
             seed_links(
                 &registry.metadata_store,
                 &namespace,
-                &[(LinkKind::Tag(Tag::new("v1.0").unwrap()), digest.clone())],
+                &[(LinkKind::Tag(Tag::try_new("v1.0").unwrap()), digest.clone())],
             )
             .await
             .unwrap();
@@ -1657,18 +1657,18 @@ mod tests {
             let registry = Registry::new(
                 test_case.blob_store(),
                 metadata_store.clone(),
-                Arc::new(RepositoryResolver::new(create_test_repositories()).unwrap()),
+                Arc::new(RepositoryResolver::try_new(create_test_repositories()).unwrap()),
                 RegistryConfig {
                     namespace_counts: NamespaceCounts::Omitted,
                     ..RegistryConfig::new(test_job_store(&metadata_store))
                 },
             );
-            let namespace = Namespace::new("test-repo/uncounted").unwrap();
+            let namespace = Namespace::try_new("test-repo/uncounted").unwrap();
             let (digest, _) = create_test_blob(&registry, &namespace, b"uncounted").await;
             seed_links(
                 &registry.metadata_store,
                 &namespace,
-                &[(LinkKind::Tag(Tag::new("v1").unwrap()), digest)],
+                &[(LinkKind::Tag(Tag::try_new("v1").unwrap()), digest)],
             )
             .await
             .unwrap();
@@ -1708,7 +1708,8 @@ mod tests {
             digest("4"),
             digest("5"),
         );
-        let tagged = |digest: &Digest, tag: &str| (digest.clone(), vec![Tag::new(tag).unwrap()]);
+        let tagged =
+            |digest: &Digest, tag: &str| (digest.clone(), vec![Tag::try_new(tag).unwrap()]);
         let inputs = ListingInputs {
             revisions: vec![
                 index.clone(),
@@ -1772,7 +1773,7 @@ mod tests {
             metadata_store,
             blob_store,
         } = fs_test_stack();
-        let namespace = Namespace::new("test-repo/paged").unwrap();
+        let namespace = Namespace::try_new("test-repo/paged").unwrap();
         let mut tops = Vec::new();
         for tag in ["a", "b", "c"] {
             let index = json!({
@@ -1856,7 +1857,7 @@ mod tests {
             metadata_store,
             blob_store,
         } = fs_test_stack();
-        let namespace = Namespace::new("test-repo/buildx").unwrap();
+        let namespace = Namespace::try_new("test-repo/buildx").unwrap();
         let predicate = "https://slsa.dev/provenance/v1";
         let image = put_blob_direct(&blob_store, br#"{"schemaVersion":2}"#).await;
         let attestation = json!({
@@ -1934,7 +1935,7 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
         for name in ["test-repo/a", "test-repo/b", "test-repo/b/c", "test-repo/d"] {
-            let namespace = Namespace::new(name).unwrap();
+            let namespace = Namespace::try_new(name).unwrap();
             seed_tagged_revision(&registry.metadata_store, &namespace, &digest("d1"), &["v1"])
                 .await;
         }
@@ -1960,7 +1961,7 @@ mod tests {
         assert_eq!(body.next, None);
 
         let mut request = namespaces_of("test-repo");
-        request.under = Some(Namespace::new("test-repo/b").unwrap());
+        request.under = Some(Namespace::try_new("test-repo/b").unwrap());
         let body = registry
             .handle_list_namespaces(request.clone(), &ALL_VISIBLE)
             .await
@@ -1972,7 +1973,7 @@ mod tests {
         );
         assert_eq!(body.total, 1);
 
-        request.under = Some(Namespace::new("other-repo/b").unwrap());
+        request.under = Some(Namespace::try_new("other-repo/b").unwrap());
         assert!(
             matches!(
                 registry.handle_list_namespaces(request, &ALL_VISIBLE).await,
@@ -1987,7 +1988,7 @@ mod tests {
     async fn revisions_sort_by_digest_or_first_tag() {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
-        let namespace = Namespace::new("test-repo/sorted").unwrap();
+        let namespace = Namespace::try_new("test-repo/sorted").unwrap();
         let (untagged, beta, alpha) = (digest("a1"), digest("b2"), digest("c3"));
         seed_tagged_revision(&registry.metadata_store, &namespace, &untagged, &[]).await;
         seed_tagged_revision(
@@ -2046,7 +2047,7 @@ mod tests {
     async fn uploads_info_names_the_session_id_uuid() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::new("test-repo/uploads").unwrap();
+            let namespace = Namespace::try_new("test-repo/uploads").unwrap();
             let session_id = UploadSessionId::generate();
             registry
                 .blob_store
@@ -2079,10 +2080,10 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
 
-            let kept = Namespace::new("test-repo/kept").unwrap();
+            let kept = Namespace::try_new("test-repo/kept").unwrap();
             create_test_blob(registry, &kept, b"kept content").await;
 
-            let other = Namespace::new("other-repo/hidden").unwrap();
+            let other = Namespace::try_new("other-repo/hidden").unwrap();
             create_test_blob(registry, &other, b"hidden content").await;
 
             let response = registry
@@ -2115,7 +2116,7 @@ mod tests {
         let test_case = FSRegistryTestCase::new();
         let registry = test_case.registry();
 
-        let valid = Namespace::new("test-repo/valid").unwrap();
+        let valid = Namespace::try_new("test-repo/valid").unwrap();
         create_test_blob(registry, &valid, b"valid content").await;
 
         // Uppercase is outside the namespace grammar, so this key can only
@@ -2149,8 +2150,8 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/pulls").unwrap();
-            let tag = Tag::new("v1").unwrap();
+            let namespace = Namespace::try_new("test-repo/pulls").unwrap();
+            let tag = Tag::try_new("v1").unwrap();
             let link = LinkKind::Tag(tag.clone());
 
             let now = Utc::now();
@@ -2209,7 +2210,7 @@ mod tests {
     async fn a_docker_attestation_is_listed_once_with_its_artifact_type() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::new("test-repo/buildx").unwrap();
+            let namespace = Namespace::try_new("test-repo/buildx").unwrap();
             let subject = digest("50b1");
             let attestation = digest("a11e");
 
@@ -2311,7 +2312,7 @@ mod tests {
                 test_case.metadata_store(),
                 100,
             );
-            let namespace = Namespace::new("test-repo/annotated").unwrap();
+            let namespace = Namespace::try_new("test-repo/annotated").unwrap();
             let subject = digest("50b1");
             seed_tagged_revision(&registry.metadata_store, &namespace, &subject, &["v1"]).await;
             let referrers = [digest("a1"), digest("a2")];
@@ -2354,7 +2355,7 @@ mod tests {
             metadata_store,
             blob_store,
         } = fs_test_stack();
-        let namespace = Namespace::new("mirror/app").unwrap();
+        let namespace = Namespace::try_new("mirror/app").unwrap();
         let subject = Digest::sha256_of_bytes(b"subject");
         let descriptor = |digest: &Digest| Descriptor {
             media_type: media_type("application/vnd.oci.image.manifest.v1+json"),
@@ -2397,7 +2398,7 @@ mod tests {
             })))
             .mount(&upstream)
             .await;
-        let repository = Repository::new(
+        let repository = Repository::try_new(
             "mirror",
             &RepositoryConfig {
                 upstream: vec![test_client_config(upstream.uri())],
@@ -2461,7 +2462,7 @@ mod tests {
     ) {
         let mut ops = vec![(LinkKind::Digest(target.clone()), target.clone())];
         for tag in tags {
-            ops.push((LinkKind::Tag(Tag::new(tag).unwrap()), target.clone()));
+            ops.push((LinkKind::Tag(Tag::try_new(tag).unwrap()), target.clone()));
         }
         seed_links(metadata_store, namespace, &ops).await.unwrap();
     }
@@ -2502,7 +2503,7 @@ mod tests {
                 test_case.metadata_store(),
             );
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/pulled").unwrap();
+            let namespace = Namespace::try_new("test-repo/pulled").unwrap();
             let (tagged, untagged, unpulled) = (digest("da61"), digest("da62"), digest("da63"));
             seed_tagged_revision(&metadata_store, &namespace, &tagged, &["old", "new"]).await;
             seed_tagged_revision(&metadata_store, &namespace, &untagged, &[]).await;
@@ -2512,11 +2513,11 @@ mod tests {
             let by_digest = pulled_ago(ChronoDuration::minutes(2));
             for (link, client, at) in [
                 (
-                    LinkKind::Tag(Tag::new("old").unwrap()),
+                    LinkKind::Tag(Tag::try_new("old").unwrap()),
                     "alice",
                     pulled_ago(ChronoDuration::hours(6)),
                 ),
-                (LinkKind::Tag(Tag::new("new").unwrap()), "bob", newest),
+                (LinkKind::Tag(Tag::try_new("new").unwrap()), "bob", newest),
                 (LinkKind::Digest(untagged.clone()), "carol", by_digest),
             ] {
                 put_access_entry_at(&metadata_store, &namespace, &link, client, at).await;
@@ -2545,7 +2546,7 @@ mod tests {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
             let metadata_store = test_case.metadata_store();
-            let namespace = Namespace::new("test-repo/pulls-rev").unwrap();
+            let namespace = Namespace::try_new("test-repo/pulls-rev").unwrap();
             let target = digest("beef1");
             put_access_entry_at(
                 &metadata_store,
@@ -2583,8 +2584,8 @@ mod tests {
             let response = test_case
                 .registry()
                 .handle_list_pulls(ListPullsRequest {
-                    namespace: Namespace::new("test-repo/quiet").unwrap(),
-                    reference: Reference::Tag(Tag::new("never").unwrap()),
+                    namespace: Namespace::try_new("test-repo/quiet").unwrap(),
+                    reference: Reference::Tag(Tag::try_new("never").unwrap()),
                     page: PageRequest::default(),
                 })
                 .await

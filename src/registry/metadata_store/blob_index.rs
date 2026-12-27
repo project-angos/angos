@@ -227,7 +227,7 @@ impl MetadataStore {
                 let Some((raw, _)) = digest.parse_blob_ref(key) else {
                     continue;
                 };
-                let Ok(namespace) = Namespace::new(&raw) else {
+                let Ok(namespace) = Namespace::try_new(&raw) else {
                     continue;
                 };
                 if visit(namespace).is_break() {
@@ -283,7 +283,7 @@ impl MetadataStore {
             let Some((raw, link)) = digest.parse_blob_ref(&key) else {
                 continue;
             };
-            let Ok(namespace) = Namespace::new(&raw) else {
+            let Ok(namespace) = Namespace::try_new(&raw) else {
                 continue;
             };
             index.entry(namespace).or_default().insert(link);
@@ -388,7 +388,7 @@ impl MetadataStore {
                 Some(false) => {}
                 None => continue,
             }
-            let Ok(namespace) = Namespace::new(&raw) else {
+            let Ok(namespace) = Namespace::try_new(&raw) else {
                 // A key angos cannot address is left to quarantine, and
                 // pins until then.
                 return Ok(true);
@@ -504,7 +504,7 @@ mod tests {
             })
             .collect();
 
-        m.pin_references(&Namespace::new("pin-wave").unwrap(), &pins)
+        m.pin_references(&Namespace::try_new("pin-wave").unwrap(), &pins)
             .await
             .unwrap();
 
@@ -525,7 +525,7 @@ mod tests {
                     matches!(op, StoreOp::List { .. })
                 });
             let digest = Digest::sha256_of_bytes(b"a popular base layer");
-            let heavy = Namespace::new("ref-heavy").unwrap();
+            let heavy = Namespace::try_new("ref-heavy").unwrap();
             try_join_all((0..300).map(|i| {
                 let manifest = Digest::sha256_of_bytes(format!("manifest {i}").as_bytes());
                 let (m, heavy, digest) = (&m, &heavy, &digest);
@@ -538,7 +538,7 @@ mod tests {
             .unwrap();
             let names = ["ref-heavy", "ref-heavy-b", "ref-heavy/b", "ref-light"];
             for name in &names[1..] {
-                m.grant(&Namespace::new(name).unwrap(), &digest)
+                m.grant(&Namespace::try_new(name).unwrap(), &digest)
                     .await
                     .unwrap();
             }
@@ -556,12 +556,12 @@ mod tests {
             );
             let first = m.referencing_namespaces(&digest, 2).await.unwrap();
             assert_eq!(listed(first), names[..2]);
-            let (heavy, heavy_b) = (&heavy, &Namespace::new("ref-heavy-b").unwrap());
+            let (heavy, heavy_b) = (&heavy, &Namespace::try_new("ref-heavy-b").unwrap());
             assert_eq!(
                 m.referencing_namespace_in(&digest, heavy, |namespace| namespace != heavy)
                     .await
                     .unwrap(),
-                Some(Namespace::new("ref-heavy/b").unwrap()),
+                Some(Namespace::try_new("ref-heavy/b").unwrap()),
                 "a name sharing only the prefix is no part of the repository"
             );
             assert_eq!(
@@ -580,12 +580,12 @@ mod tests {
     async fn a_dropped_tag_goes_but_its_reference_key_stays() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("parallel-mixed-ns").unwrap();
+            let namespace = &Namespace::try_new("parallel-mixed-ns").unwrap();
             let digest_a = put_blob_direct(&test_case.blob_store(), b"content-a").await;
             let digest_b = put_blob_direct(&test_case.blob_store(), b"content-b").await;
             let (v1, v2) = (
-                LinkKind::Tag(Tag::new("v1").unwrap()),
-                LinkKind::Tag(Tag::new("v2").unwrap()),
+                LinkKind::Tag(Tag::try_new("v1").unwrap()),
+                LinkKind::Tag(Tag::try_new("v2").unwrap()),
             );
             create_link(&m, namespace, &v1, &digest_a).await;
             create_link(&m, namespace, &v2, &digest_b).await;
@@ -614,7 +614,7 @@ mod tests {
     async fn test_duplicated_layer_keeps_other_referrers() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("tracked-duplicate-layer-ns").unwrap();
+            let namespace = &Namespace::try_new("tracked-duplicate-layer-ns").unwrap();
 
             let layer_digest =
                 put_blob_direct(&test_case.blob_store(), b"layer listed twice").await;
@@ -660,7 +660,7 @@ mod tests {
     async fn test_shared_blob_pin_survives_other_manifest_delete() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("shared-config-delete-ns").unwrap();
+            let namespace = &Namespace::try_new("shared-config-delete-ns").unwrap();
 
             let config_digest =
                 put_blob_direct(&test_case.blob_store(), b"shared config bytes").await;
@@ -727,8 +727,8 @@ mod tests {
                 });
             let digest = Digest::sha256_of_bytes(b"a blob only one namespace owns");
             let (owner, other) = (
-                Namespace::new("can-read-owner").unwrap(),
-                Namespace::new("can-read-other").unwrap(),
+                Namespace::try_new("can-read-owner").unwrap(),
+                Namespace::try_new("can-read-other").unwrap(),
             );
             m.grant(&owner, &digest).await.unwrap();
 
@@ -753,13 +753,13 @@ mod tests {
     async fn two_namespaces_pin_one_blob_independently() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let other_ns = &Namespace::new("other-ns").unwrap();
-            let my_ns = &Namespace::new("my-ns").unwrap();
+            let other_ns = &Namespace::try_new("other-ns").unwrap();
+            let my_ns = &Namespace::try_new("my-ns").unwrap();
             let digest = put_blob_direct(&test_case.blob_store(), b"shared content").await;
 
-            let other_tag = LinkKind::Tag(Tag::new("stable").unwrap());
+            let other_tag = LinkKind::Tag(Tag::try_new("stable").unwrap());
             create_link(&m, other_ns, &other_tag, &digest).await;
-            let my_tag = LinkKind::Tag(Tag::new("latest").unwrap());
+            let my_tag = LinkKind::Tag(Tag::try_new("latest").unwrap());
             create_link(&m, my_ns, &my_tag, &digest).await;
 
             let blob_index = m.read_blob_index(&digest).await.unwrap();

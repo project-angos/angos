@@ -93,7 +93,7 @@ fn lock_key(value: &str) -> LockKey {
 }
 
 fn dummy_envelope(key: &str) -> JobEnvelope {
-    JobEnvelope::new(Queue::Cache, "test.noop", key, &()).expect("envelope")
+    JobEnvelope::try_new(Queue::Cache, "test.noop", key, &()).expect("envelope")
 }
 
 /// The pending gauge once it reads `expected`, else whatever it last read
@@ -982,7 +982,7 @@ async fn delete_pending_removes_record_and_index() {
 /// retry, so both must dead-letter at once.
 #[test]
 fn a_foreign_kind_or_undecodable_payload_is_terminal() {
-    let envelope = JobEnvelope::new(Queue::Cache, "cache.fetch_blob", "lock", &json!({"a": 1}))
+    let envelope = JobEnvelope::try_new(Queue::Cache, "cache.fetch_blob", "lock", &json!({"a": 1}))
         .expect("envelope");
     assert!(envelope.payload::<Value>(&["cache.fetch_blob"]).is_ok());
     assert!(matches!(
@@ -1427,7 +1427,8 @@ async fn a_claim_released_while_another_job_waits_for_it_costs_that_job_nothing(
     for mode in [ClaimMode::Atomic, ClaimMode::Advisory] {
         let (inner, _dir) = fs_store();
         let worker = job_store(inner.clone(), mode);
-        let job = |queue| JobEnvelope::new(queue, "test.noop", "shared", &()).expect("envelope");
+        let job =
+            |queue| JobEnvelope::try_new(queue, "test.noop", "shared", &()).expect("envelope");
         // In two queues, so that the second claimant meets only the second job.
         worker.enqueue(job(Queue::Index)).await.expect("enqueue");
         worker.enqueue(job(Queue::Cache)).await.expect("enqueue");

@@ -289,7 +289,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_enqueues_unlisted_layers_of_indexing_repositories_only() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let (image, _, layer) =
             seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
         // The walk is over revision records, which the seed helper leaves to
@@ -434,7 +434,7 @@ mod tests {
     async fn concurrency_covers_the_walk_and_the_reclaim() {
         let stack = fs_test_stack();
         for name in ["apps/one", "apps/two"] {
-            let namespace = Namespace::new(name).unwrap();
+            let namespace = Namespace::try_new(name).unwrap();
             let manifest = json!({
                 "schemaVersion": 2,
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",

@@ -185,7 +185,7 @@ pub fn is_invalid_referrers_request(method: &Method, path: &str) -> bool {
         && path
             .strip_prefix(API_PREFIX)
             .and_then(server::split_referrers_path)
-            .is_some_and(|(namespace, _)| Namespace::new(namespace).is_ok())
+            .is_some_and(|(namespace, _)| Namespace::try_new(namespace).is_ok())
 }
 
 fn parse_query<T: DeserializeOwned>(params: Option<&str>) -> Option<T> {
@@ -227,7 +227,7 @@ struct PaginationQuery {
 
 fn try_upload(method: &Method, path: &str, params: Option<&str>) -> Option<Endpoint> {
     if let Some(namespace_str) = server::split_uploads_start_path(path) {
-        let namespace = Namespace::new(namespace_str).ok()?;
+        let namespace = Namespace::try_new(namespace_str).ok()?;
         if *method != Method::POST {
             return None;
         }
@@ -249,7 +249,7 @@ fn try_upload(method: &Method, path: &str, params: Option<&str>) -> Option<Endpo
     }
 
     let (namespace_str, session_id) = path.rsplit_once(UPLOADS)?;
-    let namespace = Namespace::new(namespace_str).ok()?;
+    let namespace = Namespace::try_new(namespace_str).ok()?;
     let session_id = UploadSessionId::from_str(session_id).ok()?;
 
     match *method {
@@ -276,7 +276,7 @@ fn try_upload(method: &Method, path: &str, params: Option<&str>) -> Option<Endpo
 
 fn try_blobs(method: &Method, path: &str) -> Option<Endpoint> {
     let (namespace_str, digest) = server::split_blob_path(path)?;
-    let namespace = Namespace::new(namespace_str).ok()?;
+    let namespace = Namespace::try_new(namespace_str).ok()?;
     let digest = Digest::from_str(digest).ok()?;
     match *method {
         Method::GET => Some(Endpoint::GetBlob { namespace, digest }),
@@ -288,7 +288,7 @@ fn try_blobs(method: &Method, path: &str) -> Option<Endpoint> {
 
 fn try_manifests(method: &Method, path: &str, params: Option<&str>) -> Option<Endpoint> {
     let (namespace_str, reference) = server::split_manifest_path(path)?;
-    let namespace = Namespace::new(namespace_str).ok()?;
+    let namespace = Namespace::try_new(namespace_str).ok()?;
     let reference = Reference::from_str(reference).ok()?;
     match *method {
         Method::GET => Some(Endpoint::Manifest(ManifestEndpoint::Get {
@@ -327,7 +327,7 @@ fn try_referrers(method: &Method, path: &str, params: Option<&str>) -> Option<En
     if *method != Method::GET {
         return None;
     }
-    let namespace = Namespace::new(namespace_str).ok()?;
+    let namespace = Namespace::try_new(namespace_str).ok()?;
     let digest = Digest::from_str(digest).ok()?;
     // Strict parse: a malformed `?artifactType=` is a bad filter, not an absent
     // one, so it must not degrade into an unfiltered listing.
@@ -348,7 +348,7 @@ fn try_tags(method: &Method, path: &str, params: Option<&str>) -> Option<Endpoin
     if *method != Method::GET {
         return None;
     }
-    let namespace = Namespace::new(namespace_str).ok()?;
+    let namespace = Namespace::try_new(namespace_str).ok()?;
     let PaginationQuery { n, last } = parse_query(params)?;
     Some(Endpoint::ListTags { namespace, n, last })
 }
@@ -364,7 +364,7 @@ mod tests {
     const UPLOADS_START: &str = "/v2/myrepo/app/blobs/uploads/";
 
     fn ns(s: &str) -> Namespace {
-        Namespace::new(s).unwrap()
+        Namespace::try_new(s).unwrap()
     }
 
     #[test]
@@ -443,7 +443,10 @@ mod tests {
         else {
             panic!("a by-digest PUT must produce a Digest target");
         };
-        assert_eq!(tags, vec![Tag::new("a").unwrap(), Tag::new("b").unwrap()]);
+        assert_eq!(
+            tags,
+            vec![Tag::try_new("a").unwrap(), Tag::try_new("b").unwrap()]
+        );
     }
 
     /// A single invalid `?tag=` rejects the route (the generic 400) rather than
@@ -627,7 +630,7 @@ mod tests {
     /// client percent-encodes it as.
     #[test]
     fn artifact_type_filter_keeps_an_encoded_media_type_suffix() {
-        let expected = MediaType::new("application/vnd.in-toto+json").unwrap();
+        let expected = MediaType::try_new("application/vnd.in-toto+json").unwrap();
         for query in [
             "artifactType=application%2Fvnd.in-toto%2Bjson",
             "artifactType=application/vnd.in-toto%2Bjson",
@@ -689,11 +692,11 @@ mod tests {
     #[test]
     fn a_rendered_referrers_link_parses_back_into_the_same_filter() {
         let digest: Digest = D.parse().unwrap();
-        let filter = MediaType::new("application/vnd.example.sbom.v1+json").unwrap();
+        let filter = MediaType::try_new("application/vnd.example.sbom.v1+json").unwrap();
         let link = referrers_path(
             "",
             &GetReferrersRequest {
-                namespace: Namespace::new("lib/nginx").unwrap(),
+                namespace: Namespace::try_new("lib/nginx").unwrap(),
                 digest: digest.clone(),
                 artifact_type: Some(filter.clone()),
                 last: Some(digest.to_string()),

@@ -32,7 +32,7 @@ async fn mirror(upstream: &MockServer) -> Arc<RepositoryResolver> {
         ..Default::default()
     };
     let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-    let repository = Repository::new(
+    let repository = Repository::try_new(
         "mirror",
         &config,
         &cache_backend,
@@ -79,8 +79,9 @@ async fn cache_fill_emits_blob_push_with_internal_actor() {
     };
     let mut webhooks = HashMap::new();
     webhooks.insert("cache-hook".to_string(), webhook);
-    let dispatcher = EventDispatcher::new(webhooks, vec!["cache-hook".to_string()], HashMap::new())
-        .expect("dispatcher build");
+    let dispatcher =
+        EventDispatcher::try_new(webhooks, vec!["cache-hook".to_string()], HashMap::new())
+            .expect("dispatcher build");
 
     let FsTestStack {
         dir: _dir,
@@ -89,7 +90,7 @@ async fn cache_fill_emits_blob_push_with_internal_actor() {
     } = fs_test_stack();
     let content = b"upstream blob bytes";
     let upstream = upstream_serving(content).await;
-    let namespace = Namespace::new("mirror/app").unwrap();
+    let namespace = Namespace::try_new("mirror/app").unwrap();
     let digest = Digest::sha256_of_bytes(content);
 
     let handler = CacheFillJobHandler::new(
@@ -125,7 +126,7 @@ async fn a_fill_grants_no_stored_bytes_the_upstream_does_not_serve() {
     let stack = fs_test_stack();
     let upstream = MockServer::start().await;
     let digest = put_blob_direct(&stack.blob_store, b"another tenant's private layer").await;
-    let namespace = Namespace::new("mirror/app").unwrap();
+    let namespace = Namespace::try_new("mirror/app").unwrap();
 
     let handler = CacheFillJobHandler::new(
         mirror(&upstream).await,
@@ -157,7 +158,7 @@ async fn a_fill_refuses_a_blob_past_max_blob_size() {
     let stack = fs_test_stack();
     let content = b"nine byte";
     let upstream = upstream_serving(content).await;
-    let namespace = Namespace::new("mirror/app").unwrap();
+    let namespace = Namespace::try_new("mirror/app").unwrap();
     let digest = Digest::sha256_of_bytes(content);
 
     let handler = CacheFillJobHandler::new(

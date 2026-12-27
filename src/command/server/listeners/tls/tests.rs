@@ -111,7 +111,7 @@ async fn tls_listener_reloads_its_acceptor() {
         base: ListenerBaseConfig::default(),
         tls,
     };
-    let listener = TlsListener::new(&config, create_test_server_context().await).unwrap();
+    let listener = TlsListener::try_new(&config, create_test_server_context().await).unwrap();
 
     assert!(
         listener
