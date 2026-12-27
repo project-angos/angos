@@ -63,11 +63,12 @@ pub enum ReferencePolicy {
     Trusted,
 }
 
-/// What one push writes besides its reference keys: the revision record's
-/// media type, the subject it back-links to carrying that manifest's
-/// descriptor, the tags to point at it, and the referenced digests whose bytes
-/// must still exist once pinned.
+/// What one push writes besides its reference keys: the manifest's bytes, the
+/// revision record's media type, the subject it back-links to carrying that
+/// manifest's descriptor, the tags to point at it, and the referenced digests
+/// whose bytes must still exist once pinned.
 struct PushedKeys<'a> {
+    body: &'a [u8],
     stored: &'a [Digest],
     subject: Option<&'a Digest>,
     descriptor: Option<&'a Descriptor>,
@@ -714,13 +715,6 @@ impl Registry {
             .enforce_reference_policy(namespace, referenced, reference_policy)
             .await?;
 
-        // The bytes land before any key that points at them; they sit inside
-        // the collector's grace period, so no lock is needed and a crash in
-        // between leaves at most an orphan blob.
-        self.blob_store
-            .put_blob(&computed_digest, Bytes::copy_from_slice(body))
-            .await?;
-
         // Anyone may push a manifest carrying the report annotations, so only
         // the scan job's own push records them where reports are looked up.
         let descriptor = subject.as_ref().map(|_| {
@@ -744,6 +738,7 @@ impl Registry {
                 &computed_digest,
                 &pins,
                 PushedKeys {
+                    body,
                     // A pull-through fill refetches whatever bytes go missing.
                     stored: if reference_policy == ReferencePolicy::Trusted {
                         &[]
@@ -797,14 +792,15 @@ impl Registry {
     /// intermediate state a legal one, and reports whether the revision record
     /// and any tag actually moved.
     ///
-    /// Reference keys land first, are cleared against collector runs, and have
-    /// their bytes re-checked, since a reclaim that missed them deleted its
-    /// bytes before the clearance passed; so no record ever points at reclaimed
-    /// bytes. The revision record lands next, which is what makes the digest
-    /// resolvable; the referrer back-link and the tag entries land last, so a
-    /// resolvable tag always implies a complete manifest. A crash between any
-    /// two leaves an over-approximated reference or a tagless revision, both
-    /// legal.
+    /// Reference keys land first and are cleared against collector runs. The
+    /// manifest's bytes land next, since a run that the push waited out deletes
+    /// those written before it; the bytes it refers to are re-checked, since a
+    /// reclaim that missed their keys deleted them before the clearance passed;
+    /// so no record ever points at reclaimed bytes. The revision record is what
+    /// makes the digest resolvable; the referrer back-link and the tag entries
+    /// land last, so a resolvable tag always implies a complete manifest. A
+    /// crash between any two leaves an over-approximated reference or a tagless
+    /// revision, both legal.
     async fn write_pushed_keys(
         &self,
         namespace: &Namespace,
@@ -814,6 +810,9 @@ impl Registry {
     ) -> Result<(bool, bool), Error> {
         let store = &self.metadata_store;
         store.pin_references(namespace, pins).await?;
+        self.blob_store
+            .put_blob(digest, Bytes::copy_from_slice(keys.body))
+            .await?;
         stream::iter(keys.stored.iter().map(Ok))
             .try_for_each_concurrent(REFERENCE_CHECK_CONCURRENCY, async |digest| {
                 match self.blob_store.size(digest).await {
