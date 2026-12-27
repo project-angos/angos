@@ -81,6 +81,9 @@ pub enum KeyCategory {
     PlacedData { id: BlobId },
     /// `v2/up/{id}/session` (blob store): the session writing them.
     UploadSession { id: BlobId },
+    /// `v2/up/{id}/closed` (blob store): the upload is finished, as its session
+    /// tells too.
+    UploadClosed { id: BlobId },
     /// `v2/up/{id}/scratch/...` (blob store): what the storage backend stages
     /// for that session, under names of its own.
     UploadScratch { id: BlobId },
@@ -252,7 +255,7 @@ fn parse_reclaim(rest: &str) -> Option<(Digest, ReclaimEntry)> {
     Some((parse_revision_record(digest)?, entry.parse().ok()?))
 }
 
-/// `{id}/session` or `{id}/scratch/...`.
+/// `{id}/session`, `{id}/closed` or `{id}/scratch/...`.
 fn categorize_placed_upload(rest: &str) -> KeyCategory {
     let Some((id, name)) = rest.split_once('/') else {
         return KeyCategory::Unknown;
@@ -262,6 +265,8 @@ fn categorize_placed_upload(rest: &str) -> KeyCategory {
     };
     if name == "session" {
         KeyCategory::UploadSession { id }
+    } else if name == "closed" {
+        KeyCategory::UploadClosed { id }
     } else if strip_prefix_dir(name, "scratch").is_some() {
         KeyCategory::UploadScratch { id }
     } else {
@@ -594,6 +599,10 @@ mod tests {
             categorize(&format!("v2/up/{id}/session")),
             KeyCategory::UploadSession { id: blob }
         );
+        assert_eq!(
+            categorize(&blob.closed_path()),
+            KeyCategory::UploadClosed { id: blob }
+        );
         for scratch in ["chunk.7", "tail.7", "deeper/still"] {
             assert_eq!(
                 categorize(&format!("v2/up/{id}/scratch/{scratch}")),
@@ -697,6 +706,7 @@ mod tests {
             format!("v2/up/{v4}/session"),
             format!("v2/up/{id}/chunk.7"),
             format!("v2/up/{id}/scratch"),
+            format!("v2/up/{id}/closed/7"),
             "v2/up/session".to_string(),
             "v2/layout/x".to_string(),
             "v2/layouts".to_string(),

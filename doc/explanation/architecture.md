@@ -217,6 +217,7 @@ v2/
 ├── up/
 │   └── {id}/
 │       ├── session
+│       ├── closed
 │       └── scratch/
 ├── own/
 │   └── {algorithm}/{hash_prefix}/{hash}/
@@ -236,7 +237,7 @@ v2/
 └── layout
 ```
 
-An upload writes the blob once and leaves it under `v2/data/`, at the id of its session, instead of copying it to its digest when it ends. Until then `scratch/` holds what the storage backend needs, such as the numbered claims `chunk.<n>` its requests take in turn, so that only one of them writes. A request renews its claim every few seconds, and one that finds a claim nobody renewed for about 20 seconds takes the next number: that is how an upload goes on after a server dies. The closing request takes the last number, with a claim that names the digest: the upload becomes that one blob, whatever other requests close it at the same time. A `grant` key then says that the namespace holds the blob and where its bytes are: under `v2/data/`, or at the digest path for what an earlier version stored. A `use` key says that a manifest of the namespace names the blob. Every `{id}` is a UUIDv7 nobody else can draw, so that deleting a key deletes exactly what its writer meant, and its time is the key's age.
+An upload writes the blob once and leaves it under `v2/data/`, at the id of its session, instead of copying it to its digest when it ends. Until then `scratch/` holds what the storage backend needs, such as the numbered claims `chunk.<n>` its requests take in turn, so that only one of them writes. A request renews its claim every few seconds, and one that finds a claim nobody renewed for about 20 seconds takes the next number: that is how an upload goes on after a server dies. The closing request takes the last number, with a claim that names the digest: the upload becomes that one blob, whatever other requests close it at the same time. The empty key `closed` then spares the listings of open uploads a read of its session. A `grant` key then says that the namespace holds the blob and where its bytes are: under `v2/data/`, or at the digest path for what an earlier version stored. A `use` key says that a manifest of the namespace names the blob. Every `{id}` is a UUIDv7 nobody else can draw, so that deleting a key deletes exactly what its writer meant, and its time is the key's age.
 
 Every server runs the collector: a queue of small jobs, `gc`, that no `angos worker` drains. When a manifest goes, or an upload ends without one, a job looks for uses of each blob. It marks an unused grant `condemned`, and one `gc_window_secs` later `closing`, then looks again before it deletes the grant and, after the last grant, the bytes. Each side writes its key before it looks for the other's: a push records its uses and then checks the grants, the collector marks the grant and then checks the uses. So one of the two always sees the other, without a lock and in any order, and any job may stop anywhere or run twice. A client that asks whether a condemned blob is there takes the mark away.
 

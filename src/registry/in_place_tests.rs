@@ -20,7 +20,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use angos_cache::Config as CacheConfig;
-use angos_extension_service::RevisionSelection;
+use angos_extension_service::{ListNamespacesRequest, PageRequest, RevisionSelection, SortOrder};
 use angos_oci::request::{
     BlobMount, CompleteUploadRequest, DeleteBlobRequest, DeleteManifestRequest,
     DeleteUploadRequest, GetBlobRequest, GetManifestRequest, HeadBlobRequest, HeadManifestRequest,
@@ -1214,6 +1214,53 @@ async fn a_cancelled_upload_leaves_no_bytes_and_takes_none() {
     .await;
 }
 
+/// Finished uploads stay for hours, and are many more than the open ones. The
+/// key that tells them may be missing, and only the session is to be believed.
+#[tokio::test]
+async fn the_listings_read_the_sessions_of_open_uploads_alone() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let calls = Calls::default();
+        let blob_store = BlobStore::new(calls.over(case.blob_store().object_store()), None);
+        let registry = &*create_test_registry(Arc::new(blob_store), case.metadata_store());
+        let app = &repo("app");
+        for content in 0..20_u8 {
+            upload_blob(registry, app, &[content]).await;
+        }
+        let open = start_upload(registry, app).await;
+
+        let page = PageRequest::default();
+        let listings = async || {
+            let repositories = registry.handle_list_repositories(SortOrder::Asc, page, &|_| true);
+            assert_eq!(repositories.await.unwrap().total, 1);
+            let request = ListNamespacesRequest {
+                repository: Namespace::try_new("test-repo").unwrap(),
+                under: None,
+                order: SortOrder::Asc,
+                page,
+            };
+            let namespaces = registry.handle_list_namespaces(request, &|_| true).await;
+            assert_eq!(namespaces.unwrap().namespaces[0].upload_count, Some(1));
+            let uploads = registry.handle_list_uploads(app, page).await.unwrap();
+            let ids = uploads.uploads.iter().map(|upload| &upload.session_id);
+            assert!(ids.eq([&open]), "{:?}", uploads.uploads);
+        };
+        let reads = async || {
+            let (asked, ()) = calls.of(listings()).await;
+            asked.iter().filter(|call| call.starts_with("Get ")).count()
+        };
+        assert_eq!(reads().await, 3, "one of each listing");
+
+        let object = case.blob_store().object_store().clone();
+        for name in keys(&object, UP_ROOT).await {
+            if name.ends_with("/closed") {
+                object.delete(&format!("{UP_ROOT}/{name}")).await.unwrap();
+            }
+        }
+        assert_eq!(reads().await, 3 * 21);
+    })
+    .await;
+}
+
 /// The write that has its session say so may be lost.
 #[tokio::test]
 async fn cancelling_a_finished_upload_is_no_error_and_leaves_its_bytes() {
@@ -1299,13 +1346,13 @@ async fn a_slow_cache_fill_keeps_its_session_alive() {
 
     let window = metadata_store.settings.request_window().to_std().unwrap();
     let (body, mut upstream) = duplex(1);
-    let fetch = cache_blob(
+    let fetch = Box::pin(cache_blob(
         &registry.collector,
         app,
         digest,
         Box::new(body),
         content.len() as u64,
-    );
+    ));
     let (asked, (cached, ())) = calls
         .of(async {
             join!(fetch, async {

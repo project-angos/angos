@@ -5,22 +5,21 @@
 //! backend's own progress. It outlives the closing request, until the
 //! collector's sweeper of the sessions meets it.
 
-use std::pin::pin;
+use std::collections::HashSet;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
-use futures_util::{FutureExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncRead;
 use tracing::instrument;
 
 use angos_oci::{Algorithm, Digest, Namespace};
 use angos_storage::{
-    Claim, Error as StorageError, Page, Taken, UploadProgress, UploadTarget, closing_record,
-    paginated,
+    Claim, Error as StorageError, Taken, UploadProgress, UploadTarget, closing_record,
 };
 
 use crate::registry::Error;
@@ -110,29 +109,32 @@ impl BlobStore {
     }
 
     /// Every upload that a client has yet to close. Only a session tells its
-    /// namespace, so all are read, those closed lately included; one that does
-    /// not read is left out.
+    /// namespace, so all are read but those that a key beside them says are
+    /// finished; one that does not read is left out.
     pub async fn open_in_place_uploads(&self) -> Result<Vec<(BlobId, InPlaceSession)>, Error> {
-        let root = format!("{UP_ROOT}/");
-        let ids = paginated(|token| async {
-            let page = self.object.list_children(&root, 1000, token, None).await?;
-            let ids: Vec<BlobId> = page
-                .sub_prefixes
-                .iter()
-                .filter_map(|name| name.parse::<UniqueId>().ok())
-                .map(BlobId::from)
-                .collect();
-            Ok::<_, Error>(Page {
-                items: ids,
-                next_token: page.next_token,
-            })
-        });
-        let mut sessions = pin!(
-            ids.map_ok(|id| async move { Ok((id, self.in_place_session(id).await)) })
-                .try_buffer_unordered(self.namespace_walk_concurrency.get())
-        );
+        let (mut ids, mut closed) = (Vec::new(), HashSet::new());
+        let mut keys = self.object.list_all(UP_ROOT);
+        while let Some(key) = keys.try_next().await? {
+            let Some((id, name)) = key.split_once('/') else {
+                continue;
+            };
+            let Ok(id) = id.parse::<UniqueId>() else {
+                continue;
+            };
+            match name {
+                "session" => ids.push(id),
+                "closed" => {
+                    closed.insert(id);
+                }
+                _ => {}
+            }
+        }
+        ids.retain(|id| !closed.contains(id));
+        let mut sessions = stream::iter(ids)
+            .map(|id| async move { (BlobId::from(id), self.in_place_session(id.into()).await) })
+            .buffer_unordered(self.namespace_walk_concurrency.get());
         let mut open = Vec::new();
-        while let Some((id, session)) = sessions.try_next().await? {
+        while let Some((id, session)) = sessions.next().await {
             if let Ok(Some(session)) = session
                 && session.digest.is_none()
                 && !session.cancelled

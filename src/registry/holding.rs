@@ -1,9 +1,10 @@
 //! What the request paths ask of the in-place layout's keys: where a
 //! namespace's bytes are, and how it comes to hold bytes already stored.
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use tokio::{join, try_join};
-use tracing::error;
+use tracing::{error, warn};
 
 use angos_oci::{Digest, Namespace, UploadSessionId};
 use angos_storage::BoxedReader;
@@ -259,7 +260,16 @@ pub async fn finish_upload(
     );
     finished.and(named)?;
     let (uploaded, size) = (Placement::Id(id), session.progress.size);
-    hold_upload(collector, blob, uploaded, size, shared, now).await
+    let (key, object) = (id.closed_path(), blob_store.object_store());
+    let (held, marked) = join!(
+        hold_upload(collector, blob, uploaded, size, shared, now),
+        object.put_volatile(&key, Bytes::new()),
+    );
+    // It only spares the listings of open uploads a read.
+    if let Err(e) = marked {
+        warn!("Failed to mark upload '{key}': {e}");
+    }
+    held
 }
 
 /// Move the `size` bytes that a session of the former layout staged for `blob`

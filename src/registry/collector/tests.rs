@@ -90,8 +90,8 @@ enum Missing {
 }
 
 /// Parks the calls whose order can matter and lets the others through: no race
-/// test fills the lost and found or reads the catalog, and of the queue's keys
-/// only those of pending jobs decide what runs.
+/// test fills the lost and found, reads the catalog or lists the open uploads,
+/// and of the queue's keys only those of pending jobs decide what runs.
 struct Contended(Gate);
 
 #[async_trait]
@@ -99,7 +99,9 @@ impl StoreHook for Contended {
     async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
         match &op {
             StoreOp::ListChildren { prefix } if prefix.starts_with(LOST_AND_FOUND_PREFIX) => Ok(()),
-            StoreOp::Put { key } if key.starts_with("v2/cat/") => Ok(()),
+            StoreOp::Put { key } if key.starts_with("v2/cat/") || key.ends_with("/closed") => {
+                Ok(())
+            }
             // The manifests' own bodies: no job of these tests looks at them.
             StoreOp::Put { key } if MANIFEST_DIRS.iter().any(|dir| key.starts_with(dir)) => Ok(()),
             StoreOp::Get { key } | StoreOp::Head { key } | StoreOp::List { prefix: key }

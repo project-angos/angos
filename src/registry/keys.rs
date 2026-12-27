@@ -288,6 +288,12 @@ impl BlobId {
         format!("{}/session", self.upload_dir())
     }
 
+    /// The empty key that tells a listing that the upload is finished. Only the
+    /// session does for sure.
+    pub fn closed_path(self) -> String {
+        format!("{}/closed", self.upload_dir())
+    }
+
     /// The storage backend's own part of [`Self::upload_dir`].
     pub fn scratch_dir(self) -> String {
         format!("{}/scratch", self.upload_dir())
