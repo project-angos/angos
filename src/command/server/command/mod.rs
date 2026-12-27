@@ -4,6 +4,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use argh::FromArgs;
 use async_trait::async_trait;
+use tokio::join;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -171,15 +172,13 @@ impl Command {
     }
 
     pub async fn shutdown_with_timeout(&self, grace: Duration) {
-        // Stops accepting first, so the in-flight exchanges drain against a
-        // server nothing new is arriving at.
-        self.listener.shutdown(grace).await;
-        // Cancellation races only the claim, so this drains the job in flight
-        // rather than killing it at process exit.
-        self.in_process_loops
-            .load_full()
-            .shutdown_with_timeout(grace)
-            .await;
+        // Both stop taking new work at once and share one grace period, which
+        // the requests and the jobs in flight get to finish.
+        let loops = self.in_process_loops.load_full();
+        join!(
+            self.listener.shutdown(grace),
+            loops.shutdown_with_timeout(grace)
+        );
 
         if let Some(refresh) = &self.pending_refresh {
             refresh.shutdown.cancel();

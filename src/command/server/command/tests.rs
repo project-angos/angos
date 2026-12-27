@@ -159,6 +159,52 @@ async fn test_command_shutdown_drains_in_flight_async_delivery() {
     );
 }
 
+/// A job claimed while the connections drain would only start its own grace
+/// period then, so the loops stop claiming as soon as shutdown begins.
+#[tokio::test]
+async fn shutdown_claims_no_job_while_deliveries_drain() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(1500)))
+        .mount(&server)
+        .await;
+    let (config, _blobs, _meta) = tempdir_config(&format!(
+        r#"
+        event_webhooks = ["slow_hook"]
+
+        [event_webhook.slow_hook]
+        url = "{}"
+        policy = "async"
+        events = ["manifest.push"]
+    "#,
+        server.uri()
+    ));
+    let StoreContext { metadata_store, .. } =
+        bootstrap::maintenance_context(&config).await.unwrap();
+    let queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
+    // Deferred by a second, the job comes due while the delivery drains.
+    queue
+        .enqueue(JobEnvelope::try_new(Queue::Index, "test.foreign", "lock", &()).unwrap())
+        .await
+        .unwrap();
+    let claimed = queue.claim_one(Queue::Index).await.unwrap().claimed;
+    queue.defer(claimed.unwrap()).await.unwrap();
+
+    let command = Command::try_new(&config).await.unwrap();
+    context(&command)
+        .registry
+        .dispatch_events(&[create_test_event()])
+        .await
+        .unwrap();
+    command.shutdown_with_timeout(Duration::from_secs(10)).await;
+
+    assert_eq!(
+        queue.count_pending(Queue::Index, 0).await.unwrap(),
+        1,
+        "a job that came due during shutdown must be left to the next process"
+    );
+}
+
 fn create_tls_config() -> (
     Configuration,
     TempDir,
