@@ -35,8 +35,8 @@ impl Backend {
     ///
     /// # Errors
     /// Returns [`Error::Configuration`] when multipart sizing constraints
-    /// (part size and copy chunk size both between 5 MiB and 5 GiB) are
-    /// violated, or when the underlying HTTP client fails to initialise.
+    /// (part size and copy chunk size both between 5 MiB and 5 GiB, copy
+    /// threshold at most 5 GiB) are violated, or when the underlying HTTP client fails to initialise.
     pub fn try_new(config: &BackendConfig) -> Result<Self, Error> {
         let transport = &config.transport;
         let constraints = [
@@ -55,6 +55,10 @@ impl Backend {
             (
                 transport.multipart_copy_chunk_size >= ByteSize::mib(5),
                 "Multipart copy chunk size must be at least 5MiB",
+            ),
+            (
+                transport.multipart_copy_threshold <= ByteSize::gib(5),
+                "Multipart copy threshold must be at most 5GiB",
             ),
             (
                 transport.circuit_breaker_threshold > 0,
@@ -124,11 +128,12 @@ mod tests {
     /// timeout expires every request: both make the client answer nothing.
     #[test]
     fn test_try_new_rejects_out_of_range_settings() {
-        let overrides: [fn(&mut BackendConfig); 7] = [
+        let overrides: [fn(&mut BackendConfig); 8] = [
             |c| c.transport.multipart_part_size = ByteSize::mib(4),
             |c| c.transport.multipart_part_size = ByteSize::gib(6),
             |c| c.transport.multipart_copy_chunk_size = ByteSize::mib(4),
             |c| c.transport.multipart_copy_chunk_size = ByteSize::gib(6),
+            |c| c.transport.multipart_copy_threshold = ByteSize::gib(6),
             |c| c.transport.circuit_breaker_threshold = 0,
             |c| c.transport.operation_timeout_secs = 0,
             |c| c.transport.operation_attempt_timeout_secs = 0,

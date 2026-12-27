@@ -104,6 +104,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `angos reconcile scan --force` and `angos reconcile index --force` no longer lose an item that already has an ordinary job pending.
 - Reclaiming unused layer listings spares one that an index job wrote within `gc_grace_secs`, so it no longer breaks a listing under construction.
 - `angos scrub` quarantines a blob reference whose namespace is invalid, which used to keep its blob forever.
+- The server refuses at startup an S3 `presign_ttl_secs` of 0 or above 604,800 (7 days) and a `multipart_copy_threshold` above 5 GiB, which S3 rejects on every request.
 
 ### Security
 

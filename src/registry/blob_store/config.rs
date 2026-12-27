@@ -18,7 +18,7 @@ use angos_storage::s3::{Backend as StorageS3Backend, DEFAULT_RANGE_CONCURRENCY};
 use angos_storage::{ObjectStore, PresignedStore};
 
 use crate::registry::Error;
-use crate::registry::blob_store::{BlobStore, DEFAULT_PRESIGN_TTL_SECS};
+use crate::registry::blob_store::{BlobStore, DEFAULT_PRESIGN_TTL};
 use crate::registry::s3_connection::S3ConnectionConfig;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -77,8 +77,38 @@ pub struct TransportFields {
     pub multipart_uniform_parts: bool,
     /// Max concurrent range chains a truncated children/flat scan fans out to.
     pub children_scan_concurrency: usize,
-    /// Lifetime, in seconds, of a generated presigned download URL.
-    pub presign_ttl_secs: u64,
+    pub presign_ttl_secs: PresignTtl,
+}
+
+/// Lifetime, in seconds, of a generated presigned download URL. S3 refuses one
+/// above seven days, and a URL living 0 seconds is expired when issued.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "u64")]
+pub struct PresignTtl(Duration);
+
+impl PresignTtl {
+    const MAX_SECS: u64 = 604_800;
+}
+
+impl TryFrom<u64> for PresignTtl {
+    type Error = String;
+
+    fn try_from(secs: u64) -> Result<Self, Self::Error> {
+        if (1..=Self::MAX_SECS).contains(&secs) {
+            Ok(Self(Duration::from_secs(secs)))
+        } else {
+            Err(format!(
+                "presign_ttl_secs must be between 1 and {}, got {secs}",
+                Self::MAX_SECS
+            ))
+        }
+    }
+}
+
+impl Default for PresignTtl {
+    fn default() -> Self {
+        Self(DEFAULT_PRESIGN_TTL)
+    }
 }
 
 impl Default for TransportFields {
@@ -87,7 +117,7 @@ impl Default for TransportFields {
             client: TransportConfig::default(),
             multipart_uniform_parts: false,
             children_scan_concurrency: DEFAULT_RANGE_CONCURRENCY,
-            presign_ttl_secs: DEFAULT_PRESIGN_TTL_SECS,
+            presign_ttl_secs: PresignTtl::default(),
         }
     }
 }
@@ -115,7 +145,7 @@ impl BlobStoreConfig {
                 let backend = Arc::new(config.build().map_err(|e| Error::Internal(e.to_string()))?);
                 let object: Arc<dyn ObjectStore> = backend.clone();
                 let presign: Arc<dyn PresignedStore> = backend;
-                let ttl = Duration::from_secs(config.transport.presign_ttl_secs);
+                let PresignTtl(ttl) = config.transport.presign_ttl_secs;
                 Ok(BlobStore::new(object, Some((presign, ttl))))
             }
         }
@@ -130,6 +160,13 @@ mod tests {
     use angos_secret::Secret;
 
     use super::*;
+
+    #[test]
+    fn a_presigned_url_lives_between_one_second_and_seven_days() {
+        for (secs, valid) in [(0, false), (1, true), (604_800, true), (604_801, false)] {
+            assert_eq!(PresignTtl::try_from(secs).is_ok(), valid, "{secs} s");
+        }
+    }
 
     #[tokio::test]
     async fn fs_backend_builds() {
