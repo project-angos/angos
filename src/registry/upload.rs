@@ -612,7 +612,7 @@ mod tests {
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 
     use crate::registry::blob_store::BlobStore;
-    use crate::registry::keys::NamespaceExt;
+    use crate::registry::keys::{DigestExt, NamespaceExt};
     use crate::registry::metadata_store::LinkKind;
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::registry::test_utils::{
@@ -1798,6 +1798,61 @@ mod tests {
                 "a body that hashes to something else must be refused, got {result:?}"
             );
             assert!(registry.blob_store.read(&claimed).await.is_err());
+        })
+        .await;
+    }
+
+    /// What a chunk cut short had already stored, several parts of it on S3,
+    /// gives way to the chunk sent again at the same offset.
+    #[tokio::test]
+    async fn a_chunk_cut_short_can_be_sent_again() {
+        for_each_backend(async |test_case| {
+            let registry = test_case.registry();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
+            let session_id = UploadSessionId::generate();
+            registry
+                .blob_store
+                .create_upload(namespace, &session_id, None)
+                .await
+                .unwrap();
+            let patch = |body: Vec<Result<Bytes, IoError>>| {
+                registry.handle_patch_upload(
+                    PatchUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        content_range: None,
+                        content_length: None,
+                    },
+                    StreamReader::new(stream::iter(body)),
+                )
+            };
+            let chunk = |byte: u8, parts: usize| Bytes::from(vec![byte; parts * FULL_CHUNK]);
+
+            patch(vec![Ok(chunk(b'a', 1))]).await.unwrap();
+            let cut = IoError::from(ErrorKind::ConnectionReset);
+            assert!(patch(vec![Ok(chunk(b'x', 3)), Err(cut)]).await.is_err());
+            patch(vec![Ok(chunk(b'b', 1))]).await.unwrap();
+
+            let content = [&chunk(b'a', 1)[..], &chunk(b'b', 1)[..], b"end"].concat();
+            let digest = Digest::sha256_of_bytes(&content);
+            registry
+                .handle_complete_upload(
+                    None,
+                    CompleteUploadRequest {
+                        namespace: namespace.clone(),
+                        session_id: session_id.clone(),
+                        digest: digest.clone(),
+                        content_range: None,
+                        content_length: Some(3),
+                    },
+                    Cursor::new(b"end".to_vec()),
+                )
+                .await
+                .unwrap();
+
+            let blob_path = digest.blob_path();
+            let stored = registry.blob_store.object_store().get(&blob_path).await;
+            assert!(stored.unwrap() == content, "the blob must be what was sent");
         })
         .await;
     }

@@ -101,7 +101,12 @@ impl GateStore {
         let body = Bytes::from(vec![0u8; MULTIPART_SEED_BYTES]);
         let len = body.len() as u64;
         self.objects
-            .write_upload(key, Box::pin(stream::once(async { Ok(body) })), Some(len))
+            .write_upload(
+                key,
+                0,
+                Box::pin(stream::once(async { Ok(body) })),
+                Some(len),
+            )
             .await?;
         Ok(())
     }

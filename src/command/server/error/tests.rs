@@ -42,6 +42,7 @@ fn owes_a_spec_code(error: &registry::Error) -> bool {
         | registry::Error::ManifestBodyTooLarge { .. }
         | registry::Error::BlobBodyTooLarge { .. }
         | registry::Error::ChunkTooSmall { .. }
+        | registry::Error::BlobUploadInvalid
         | registry::Error::ManifestInvalid(_)
         | registry::Error::ManifestUnknown
         | registry::Error::NameInvalid
@@ -181,6 +182,12 @@ fn registry_refusals() -> Vec<(registry::Error, u16, &'static str, Option<&'stat
             413,
             "BLOB_UPLOAD_INVALID",
             Some("blob body exceeds supported size limit of 42 bytes"),
+        ),
+        (
+            registry::Error::BlobUploadInvalid,
+            400,
+            "BLOB_UPLOAD_INVALID",
+            Some("upload lost bytes it had stored: start it again"),
         ),
         (
             registry::Error::ChunkTooSmall { min: 42 },

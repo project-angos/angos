@@ -388,7 +388,12 @@ async fn complete_upload_rejects_size_divergence() {
         let upload_key = namespace.upload_path(&session_id);
         store
             .object
-            .write_upload(&upload_key, frame(&tail), Some(tail.len() as u64))
+            .write_upload(
+                &upload_key,
+                content.len() as u64,
+                frame(&tail),
+                Some(tail.len() as u64),
+            )
             .await
             .unwrap();
 
@@ -409,36 +414,19 @@ async fn complete_upload_rejects_size_divergence() {
     .await;
 }
 
-/// A write that durably stores bytes it never checkpoints leaves the staging
-/// object longer than the session hashed. The next append must catch the
-/// surplus and fail the session closed, never carry it to the promoting PUT.
+/// Bytes the store lost can never hash to the digest, so the session ends
+/// there and the client starts another.
 #[tokio::test]
-async fn append_fails_closed_on_size_divergence() {
+async fn an_append_after_lost_bytes_ends_the_session() {
     for_each_backend(async |tc| {
         let store = tc.blob_store();
         let store = store.as_ref();
-        let namespace = &Namespace::try_new("test/append-divergence").unwrap();
+        let namespace = &Namespace::try_new("test/lost-bytes").unwrap();
         let session_id = &UploadSessionId::generate();
-        store
-            .create_upload(namespace, session_id, None)
-            .await
-            .unwrap();
-        store
-            .append_upload(
-                namespace,
-                session_id,
-                store.read_session(namespace, session_id).await.unwrap(),
-                Box::new(Cursor::new(b"hashed prefix".to_vec())),
-                Some(13),
-            )
-            .await
-            .unwrap();
-
-        // A tail the session never hashed, planted straight into the staging object.
-        let upload_key = namespace.upload_path(session_id);
+        stage(store, namespace, session_id, b"stored", Algorithm::Sha256).await;
         store
             .object
-            .write_upload(&upload_key, frame(b"orphaned tail"), Some(13))
+            .abort_upload(&namespace.upload_path(session_id))
             .await
             .unwrap();
 
@@ -453,8 +441,8 @@ async fn append_fails_closed_on_size_divergence() {
             .await
             .map(|_| ());
         assert!(
-            matches!(outcome, Err(Error::DigestInvalid)),
-            "an append over an orphaned tail must fail closed: {outcome:?}"
+            matches!(outcome, Err(Error::BlobUploadInvalid)),
+            "{outcome:?}"
         );
         assert!(
             matches!(

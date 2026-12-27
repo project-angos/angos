@@ -1,6 +1,6 @@
 //! Filesystem [`ObjectStore`]: each key is a path under the root, writes are
 //! temp-file plus rename, and deletes prune the directories they empty, as S3
-//! has none. An upload is an append-mode file at its key.
+//! has none. An upload is a file at its key, written at the offset it resumes.
 
 use std::fs::{File, FileType, hard_link};
 use std::io::{self, Error as IoError, ErrorKind, Read, SeekFrom, Write};
@@ -499,23 +499,29 @@ impl ObjectStore for Backend {
     async fn write_upload(
         &self,
         key: &str,
+        offset: u64,
         body: ByteStream,
         len: Option<u64>,
     ) -> Result<u64, Error> {
         let path = self.full_path(key);
         ensure_parent(&path).await?;
         let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+            .create(offset == 0)
+            .write(true)
             .open(&path)
             .await
             .map_err(|e| backend_error("open", &path, &e))?;
-        let current = file.metadata().await?.len();
-        if len == Some(0) {
-            return Ok(current);
+        if file.metadata().await?.len() < offset {
+            return Err(Error::NotFound);
         }
+        file.set_len(offset).await?;
+        file.seek(SeekFrom::Start(offset)).await?;
         let mut reader = StreamReader::new(body.map_err(IoError::other));
-        let written = async_copy(&mut reader, &mut file).await?;
+        let copied = async_copy(&mut reader, &mut file).await;
+        // Even after a failure: a write still in flight would land over the
+        // bytes of the retry.
+        file.flush().await?;
+        let written = copied?;
         if let Some(expected) = len
             && written != expected
         {
@@ -523,18 +529,17 @@ impl ObjectStore for Backend {
                 "fs upload short body: expected {expected} bytes, got {written}",
             )));
         }
-        file.flush().await?;
         // The bytes are the object: a manifest committed over an upload the
         // page cache had not written back would name a truncated blob.
         if self.sync_to_disk {
             file.sync_all().await?;
         }
-        current
+        offset
             .checked_add(written)
             .ok_or_else(|| Error::Backend("upload size overflow".to_string()))
     }
 
-    async fn complete_upload(&self, key: &str) -> Result<(), Error> {
+    async fn complete_upload(&self, key: &str, _size: u64) -> Result<(), Error> {
         // The data is already at `key`; only an upload with no writes needs
         // its empty object created.
         match self.head(key).await {
@@ -546,7 +551,7 @@ impl ObjectStore for Backend {
 
     async fn promote_upload(&self, key: &str, destination: &str, size: u64) -> Result<(), Error> {
         // Never a rename: a write that opened the staging file before the
-        // promotion would keep appending to the published blob through it.
+        // promotion would keep writing to the published blob through it.
         let dst = self.full_path(destination);
         let staged = self.full_path(key);
         copy_into_place(staged, dst.clone(), self.sync_to_disk, Some(size)).await?;

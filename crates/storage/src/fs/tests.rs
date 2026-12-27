@@ -62,14 +62,14 @@ async fn delete_prunes_empty_ancestors_up_to_root() {
     assert!(dir.path().join("tags/live/current").exists());
 }
 
-/// A write that opened the staging file before the promotion, or appended
+/// A write that opened the staging file before the promotion, or wrote
 /// after the caller's size check, must not reach the promoted blob.
 #[tokio::test]
 async fn promote_upload_publishes_only_verified_bytes() {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(backend(&dir));
     store
-        .write_upload("up/data", frame(b"verified"), Some(8))
+        .write_upload("up/data", 0, frame(b"verified"), Some(8))
         .await
         .unwrap();
 
@@ -83,11 +83,11 @@ async fn promote_upload_publishes_only_verified_bytes() {
     }));
     let writer = spawn({
         let store = store.clone();
-        async move { store.write_upload("up/data", body, Some(4)).await }
+        async move { store.write_upload("up/data", 8, body, Some(4)).await }
     });
     opened_rx.await.unwrap();
     store
-        .write_upload("up/data", frame(b"tail"), Some(4))
+        .write_upload("up/data", 8, frame(b"tail"), Some(4))
         .await
         .unwrap();
 

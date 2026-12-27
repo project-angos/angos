@@ -187,13 +187,13 @@ async fn upload_uniform_round_trip() {
     for chunk in &chunks {
         let len = chunk.len() as u64;
         total = store
-            .write_upload(&key, frame(chunk), Some(len))
+            .write_upload(&key, total, frame(chunk), Some(len))
             .await
             .unwrap();
     }
     let expected_total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
     assert_eq!(total, expected_total);
-    store.complete_upload(&key).await.unwrap();
+    store.complete_upload(&key, total).await.unwrap();
     let assembled = store.get(&key).await.unwrap();
     assert_eq!(assembled.len() as u64, expected_total);
     let mut expected = Vec::with_capacity(assembled.len());
@@ -213,14 +213,17 @@ async fn upload_unknown_length_emits_part_size_parts() {
     // Two 10 MiB parts and a 3 MiB remainder.
     let data: Vec<u8> = (0..23 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
 
-    let total = store.write_upload(&key, frame(&data), None).await.unwrap();
+    let total = store
+        .write_upload(&key, 0, frame(&data), None)
+        .await
+        .unwrap();
     assert_eq!(total, data.len() as u64);
     assert_eq!(
         committed_part_sizes(&store, &key).await,
         vec![PART, PART],
         "chunked uploads flush part_size parts, not 5 MiB parts"
     );
-    store.complete_upload(&key).await.unwrap();
+    store.complete_upload(&key, total).await.unwrap();
     assert_eq!(store.get(&key).await.unwrap(), data);
 }
 
@@ -240,7 +243,7 @@ async fn upload_reads_its_body_under_a_part_buffer() {
             );
             Ok(Bytes::from_static(b"body"))
         }));
-        store.write_upload(&key, body, len).await.unwrap();
+        store.write_upload(&key, 0, body, len).await.unwrap();
     }
 }
 
@@ -253,7 +256,7 @@ async fn complete_upload_takes_no_part_buffer() {
         let key = format!("up/complete-buffer/{}/data", Uuid::new_v4());
         let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
         store
-            .write_upload(&key, frame(&data), Some(size))
+            .write_upload(&key, 0, frame(&data), Some(size))
             .await
             .unwrap();
 
@@ -263,7 +266,7 @@ async fn complete_upload_takes_no_part_buffer() {
             .acquire_many_owned(u32::try_from(PART_BUFFERS).unwrap())
             .await
             .unwrap();
-        timeout(Duration::from_secs(30), store.complete_upload(&key))
+        timeout(Duration::from_secs(30), store.complete_upload(&key, size))
             .await
             .expect("completing must not wait for a part buffer")
             .unwrap();
@@ -282,11 +285,11 @@ async fn upload_uniform_mixed_known_then_chunked_stays_uniform() {
 
     let first_len = first.len() as u64;
     store
-        .write_upload(&key, frame(&first), Some(first_len))
+        .write_upload(&key, 0, frame(&first), Some(first_len))
         .await
         .unwrap();
     let total = store
-        .write_upload(&key, frame(&second), None)
+        .write_upload(&key, first.len() as u64, frame(&second), None)
         .await
         .unwrap();
     assert_eq!(total, (first.len() + second.len()) as u64);
@@ -297,7 +300,7 @@ async fn upload_uniform_mixed_known_then_chunked_stays_uniform() {
         "mixing a known-length and a chunked PATCH must keep all non-final parts at part_size, got {sizes:?}"
     );
 
-    store.complete_upload(&key).await.unwrap();
+    store.complete_upload(&key, total).await.unwrap();
     let mut expected = first;
     expected.extend_from_slice(&second);
     assert_eq!(store.get(&key).await.unwrap(), expected);
@@ -314,16 +317,16 @@ async fn upload_nonuniform_known_then_chunked_round_trips() {
 
     let first_len = first.len() as u64;
     store
-        .write_upload(&key, frame(&first), Some(first_len))
+        .write_upload(&key, 0, frame(&first), Some(first_len))
         .await
         .unwrap();
     let total = store
-        .write_upload(&key, frame(&second), None)
+        .write_upload(&key, first.len() as u64, frame(&second), None)
         .await
         .unwrap();
     assert_eq!(total, (first.len() + second.len()) as u64);
 
-    store.complete_upload(&key).await.unwrap();
+    store.complete_upload(&key, total).await.unwrap();
     let mut expected = first;
     expected.extend_from_slice(&second);
     assert_eq!(store.get(&key).await.unwrap(), expected);
@@ -336,7 +339,10 @@ async fn upload_unknown_length_small_chunked_body_round_trips() {
     let key = format!("up/chunked-small/{}/data", Uuid::new_v4());
     let data: Vec<u8> = (0..1024 * 1024u32).map(|i| (i % 251) as u8).collect();
 
-    let total = store.write_upload(&key, frame(&data), None).await.unwrap();
+    let total = store
+        .write_upload(&key, 0, frame(&data), None)
+        .await
+        .unwrap();
     assert_eq!(total, data.len() as u64);
     assert!(
         !has_open_multipart(&store, &key).await,
@@ -353,7 +359,7 @@ async fn upload_unknown_length_small_chunked_body_round_trips() {
         "the body must be staged directly at the committed offset"
     );
 
-    store.complete_upload(&key).await.unwrap();
+    store.complete_upload(&key, total).await.unwrap();
     assert_eq!(store.get(&key).await.unwrap(), data);
 }
 
@@ -364,13 +370,16 @@ async fn upload_unknown_length_resumes_across_writes() {
     let first: Vec<u8> = vec![0x41; 7 * 1024 * 1024]; // 1 part + 2 MiB staged
     let second: Vec<u8> = vec![0x42; 6 * 1024 * 1024]; // combined 8 MiB staged -> 1 part + 3 MiB
 
-    store.write_upload(&key, frame(&first), None).await.unwrap();
+    store
+        .write_upload(&key, 0, frame(&first), None)
+        .await
+        .unwrap();
     let total = store
-        .write_upload(&key, frame(&second), None)
+        .write_upload(&key, first.len() as u64, frame(&second), None)
         .await
         .unwrap();
     assert_eq!(total, (first.len() + second.len()) as u64);
-    store.complete_upload(&key).await.unwrap();
+    store.complete_upload(&key, total).await.unwrap();
 
     let mut expected = first.clone();
     expected.extend_from_slice(&second);
@@ -387,7 +396,7 @@ async fn upload_nonuniform_flushes_at_configured_part_size_not_min() {
     let first: Vec<u8> = (0..6 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let first_len = first.len() as u64;
     let total = store
-        .write_upload(&key, frame(&first), Some(first_len))
+        .write_upload(&key, 0, frame(&first), Some(first_len))
         .await
         .unwrap();
     assert_eq!(
@@ -418,7 +427,7 @@ async fn upload_nonuniform_flushes_at_configured_part_size_not_min() {
     let second: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let second_len = second.len() as u64;
     store
-        .write_upload(&key, frame(&second), Some(second_len))
+        .write_upload(&key, first.len() as u64, frame(&second), Some(second_len))
         .await
         .unwrap();
 
@@ -432,7 +441,10 @@ async fn upload_nonuniform_flushes_at_configured_part_size_not_min() {
         "a multipart upload must now be open"
     );
 
-    store.complete_upload(&key).await.unwrap();
+    store
+        .complete_upload(&key, first_len + second_len)
+        .await
+        .unwrap();
     let assembled = store.get(&key).await.unwrap();
     let mut expected = first;
     expected.extend_from_slice(&second);

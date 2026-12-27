@@ -302,26 +302,58 @@ macro_rules! object_store_conformance {
                 let (store, _guard) = $fixture;
                 assert_eq!(
                     store
-                        .write_upload("up/blob", frame(b"hello "), Some(6))
+                        .write_upload("up/blob", 0, frame(b"hello "), Some(6))
                         .await
                         .unwrap(),
                     6
                 );
                 assert_eq!(
                     store
-                        .write_upload("up/blob", frame(b"world"), Some(5))
+                        .write_upload("up/blob", 6, frame(b"world"), Some(5))
                         .await
                         .unwrap(),
                     11
                 );
-                store.complete_upload("up/blob").await.unwrap();
+                store.complete_upload("up/blob", 11).await.unwrap();
                 assert_eq!(store.get("up/blob").await.unwrap(), b"hello world");
+            }
+
+            /// A failed write may have stored bytes nobody committed, so the next
+            /// one at the same offset replaces them.
+            #[tokio::test]
+            async fn upload_write_replaces_what_follows_its_offset() {
+                let (store, _guard) = $fixture;
+                for (offset, body) in [(0, "hello "), (6, "failed write"), (6, "world")] {
+                    let total = store
+                        .write_upload("up/retry", offset, frame(body.as_bytes()), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(total, offset + body.len() as u64);
+                }
+                store.complete_upload("up/retry", 11).await.unwrap();
+                assert_eq!(store.get("up/retry").await.unwrap(), b"hello world");
+            }
+
+            #[tokio::test]
+            async fn upload_write_past_what_is_stored_is_not_found() {
+                let (store, _guard) = $fixture;
+                store
+                    .write_upload("up/gap", 0, frame(b"hello"), None)
+                    .await
+                    .unwrap();
+                for key in ["up/gap", "up/never-written"] {
+                    let error = store
+                        .write_upload(key, 6, frame(b"world"), None)
+                        .await
+                        .expect_err("a write must not leave a gap");
+                    assert_eq!(error, Error::NotFound, "{key}");
+                }
             }
 
             #[tokio::test]
             async fn upload_complete_with_no_writes_creates_empty_object() {
                 let (store, _guard) = $fixture;
-                store.complete_upload("up/empty").await.unwrap();
+                store.complete_upload("up/empty", 0).await.unwrap();
                 assert_eq!(store.get("up/empty").await.unwrap(), b"");
             }
 
@@ -329,13 +361,13 @@ macro_rules! object_store_conformance {
             async fn upload_complete_rerun_preserves_object() {
                 let (store, _guard) = $fixture;
                 store
-                    .write_upload("up/rerun", frame(b"payload"), Some(7))
+                    .write_upload("up/rerun", 0, frame(b"payload"), Some(7))
                     .await
                     .unwrap();
-                store.complete_upload("up/rerun").await.unwrap();
+                store.complete_upload("up/rerun", 7).await.unwrap();
                 assert_eq!(store.get("up/rerun").await.unwrap(), b"payload");
 
-                store.complete_upload("up/rerun").await.unwrap();
+                store.complete_upload("up/rerun", 7).await.unwrap();
                 assert_eq!(store.get("up/rerun").await.unwrap(), b"payload");
             }
 
@@ -343,7 +375,7 @@ macro_rules! object_store_conformance {
             async fn upload_rejects_a_body_longer_than_declared() {
                 let (store, _guard) = $fixture;
                 let error = store
-                    .write_upload("up/long", frame(b"hello world"), Some(5))
+                    .write_upload("up/long", 0, frame(b"hello world"), Some(5))
                     .await
                     .expect_err("a body longer than declared must be rejected");
                 let message = error.to_string();
@@ -357,7 +389,7 @@ macro_rules! object_store_conformance {
             async fn upload_abort_leaves_no_object() {
                 let (store, _guard) = $fixture;
                 store
-                    .write_upload("up/abort", frame(b"partial"), Some(7))
+                    .write_upload("up/abort", 0, frame(b"partial"), Some(7))
                     .await
                     .unwrap();
                 store.abort_upload("up/abort").await.unwrap();
@@ -369,19 +401,19 @@ macro_rules! object_store_conformance {
                 let (store, _guard) = $fixture;
                 assert_eq!(
                     store
-                        .write_upload("up/chunked", frame(b"hello "), None)
+                        .write_upload("up/chunked", 0, frame(b"hello "), None)
                         .await
                         .unwrap(),
                     6
                 );
                 assert_eq!(
                     store
-                        .write_upload("up/chunked", frame(b"world"), None)
+                        .write_upload("up/chunked", 6, frame(b"world"), None)
                         .await
                         .unwrap(),
                     11
                 );
-                store.complete_upload("up/chunked").await.unwrap();
+                store.complete_upload("up/chunked", 11).await.unwrap();
                 assert_eq!(store.get("up/chunked").await.unwrap(), b"hello world");
             }
 
@@ -389,17 +421,17 @@ macro_rules! object_store_conformance {
             async fn upload_chunked_empty_write_returns_committed_size() {
                 let (store, _guard) = $fixture;
                 store
-                    .write_upload("up/chunked-empty", frame(b"data"), None)
+                    .write_upload("up/chunked-empty", 0, frame(b"data"), None)
                     .await
                     .unwrap();
                 assert_eq!(
                     store
-                        .write_upload("up/chunked-empty", frame(b""), None)
+                        .write_upload("up/chunked-empty", 4, frame(b""), None)
                         .await
                         .unwrap(),
                     4
                 );
-                store.complete_upload("up/chunked-empty").await.unwrap();
+                store.complete_upload("up/chunked-empty", 4).await.unwrap();
                 assert_eq!(store.get("up/chunked-empty").await.unwrap(), b"data");
             }
         }
