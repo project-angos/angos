@@ -364,6 +364,7 @@ mod tests {
     use arc_swap::ArcSwap;
     use async_trait::async_trait;
     use humantime::Duration as HumanDuration;
+    use serde_json::json;
     use tempfile::TempDir;
     use tokio::spawn;
     use tokio::time::{sleep, timeout};
@@ -480,8 +481,7 @@ mod tests {
             ),
         ] {
             let envelope =
-                JobEnvelope::try_new(foreign_queue, foreign_kind, "lock", &serde_json::json!({}))
-                    .unwrap();
+                JobEnvelope::try_new(foreign_queue, foreign_kind, "lock", &json!({})).unwrap();
             let handler = context.components_for(queue).unwrap().handler;
             let err = handler
                 .execute(&envelope)

@@ -582,6 +582,7 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::Cursor;
     use std::str::FromStr;
     use std::sync::Arc;
@@ -2360,7 +2361,7 @@ mod tests {
         let session_file = test_case
             .blob_root()
             .join(namespace.upload_session_path(&session_id));
-        std::fs::write(&session_file, b"not-a-valid-session-record").unwrap();
+        fs::write(&session_file, b"not-a-valid-session-record").unwrap();
 
         let empty_stream = Cursor::new(Vec::new());
         let result = registry
@@ -2389,7 +2390,7 @@ mod tests {
             "upload data should NOT be deleted when hash state is corrupted"
         );
 
-        let preserved_content = std::fs::read(&upload_file_path).unwrap();
+        let preserved_content = fs::read(&upload_file_path).unwrap();
         assert_eq!(
             preserved_content, content,
             "original upload content should be preserved"

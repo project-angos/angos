@@ -9,7 +9,7 @@
 //! buffer and input cursor in locals, an 11-bit lookup with a bit-by-bit
 //! fallback. It matches `miniz_oxide`'s speed on a real layer.
 
-use std::io::{self, Read};
+use std::io::{Error, ErrorKind, Read};
 use std::mem;
 use std::sync::Arc;
 
@@ -59,13 +59,13 @@ pub struct Checkpoint {
     pub window: Vec<u8>,
 }
 
-fn invalid(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("deflate: {what}"))
+fn invalid(what: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, format!("deflate: {what}"))
 }
 
-fn unexpected_end() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::UnexpectedEof,
+fn unexpected_end() -> Error {
+    Error::new(
+        ErrorKind::UnexpectedEof,
         "deflate: unexpected end of stream",
     )
 }
@@ -86,7 +86,7 @@ fn copy_match(
     mut pos: u64,
     distance: u64,
     mut length: u64,
-) -> io::Result<u64> {
+) -> Result<u64, Error> {
     if distance > pos || distance > WINDOW as u64 {
         return Err(invalid("distance too far back"));
     }
@@ -121,7 +121,7 @@ struct Huffman {
 }
 
 impl Huffman {
-    fn try_new(lengths: &[u8]) -> io::Result<Self> {
+    fn try_new(lengths: &[u8]) -> Result<Self, Error> {
         let mut counts = [0u16; MAX_CODE_BITS + 1];
         for &length in lengths {
             counts[usize::from(length)] += 1;
@@ -208,7 +208,7 @@ impl<R: Read> BitReader<R> {
 
     /// Slides the chunk's unread tail to its front and reads more behind it,
     /// so [`FAST_INPUT`] bytes are ahead unless the input has ended.
-    fn top_up(&mut self) -> io::Result<()> {
+    fn top_up(&mut self) -> Result<(), Error> {
         if self.len - self.pos >= FAST_INPUT || self.eof {
             return Ok(());
         }
@@ -222,19 +222,19 @@ impl<R: Read> BitReader<R> {
                     break;
                 }
                 Ok(n) => self.len += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     }
 
-    fn next_input_byte(&mut self) -> io::Result<Option<u8>> {
+    fn next_input_byte(&mut self) -> Result<Option<u8>, Error> {
         if self.pos == self.len {
             self.len = loop {
                 match self.input.read(&mut self.buf) {
                     Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
                 }
             };
@@ -251,7 +251,7 @@ impl<R: Read> BitReader<R> {
 
     /// Tops the bit buffer up to at least 56 bits, as far as the input goes:
     /// seven bytes at once from the buffered input, one at a time at its end.
-    fn refill(&mut self) -> io::Result<()> {
+    fn refill(&mut self) -> Result<(), Error> {
         while self.nbits < 56 {
             if self.pos + 8 <= self.len {
                 let bytes = usize::try_from((63 - self.nbits) / 8).unwrap_or(0);
@@ -279,7 +279,7 @@ impl<R: Read> BitReader<R> {
         Ok(())
     }
 
-    fn take(&mut self, n: u32) -> io::Result<u32> {
+    fn take(&mut self, n: u32) -> Result<u32, Error> {
         if self.nbits < n {
             self.refill()?;
             if self.nbits < n {
@@ -302,21 +302,21 @@ impl<R: Read> BitReader<R> {
 
     /// A whole byte, from the bit buffer when aligned bits are pending and
     /// straight from the input otherwise; `None` at the end of input.
-    fn next_byte_or_end(&mut self) -> io::Result<Option<u8>> {
+    fn next_byte_or_end(&mut self) -> Result<Option<u8>, Error> {
         if self.nbits >= 8 {
             return Ok(Some(u8::try_from(self.take(8)?).unwrap_or(u8::MAX)));
         }
         self.next_input_byte()
     }
 
-    fn next_byte(&mut self) -> io::Result<u8> {
+    fn next_byte(&mut self) -> Result<u8, Error> {
         self.next_byte_or_end()?.ok_or_else(unexpected_end)
     }
 
     /// One symbol: a table lookup nearly always, the canonical walk for a
     /// code longer than the table or at the very end of the input.
     #[inline]
-    fn decode(&mut self, table: &Huffman) -> io::Result<u16> {
+    fn decode(&mut self, table: &Huffman) -> Result<u16, Error> {
         // A short buffer near the end of input is fine: the last symbols of a
         // stream can be shorter than the table width.
         if self.nbits < FAST_BITS {
@@ -335,7 +335,7 @@ impl<R: Read> BitReader<R> {
 
     /// One bit at a time over the canonical code (puff's decode).
     #[cold]
-    fn decode_slow(&mut self, table: &Huffman) -> io::Result<u16> {
+    fn decode_slow(&mut self, table: &Huffman) -> Result<u16, Error> {
         let mut code: i64 = 0;
         let mut first: i64 = 0;
         let mut index: i64 = 0;
@@ -417,7 +417,7 @@ struct Block {
 
 impl Block {
     /// The fixed codes of RFC 1951 3.2.6.
-    fn fixed() -> io::Result<Self> {
+    fn fixed() -> Result<Self, Error> {
         let mut literals = [8u8; 288];
         literals[144..256].fill(9);
         literals[256..280].fill(7);
@@ -458,7 +458,7 @@ impl<R: Read> Inflater<R> {
     ///
     /// Never in practice: allocating the 64 KiB ring and building the fixed
     /// codes are all that can fail, and the stream itself is read lazily.
-    pub fn try_new(input: R, checkpoint_every: u64) -> io::Result<Self> {
+    pub fn try_new(input: R, checkpoint_every: u64) -> Result<Self, Error> {
         // Built on the heap: a 64 KiB array would land on the stack first.
         let ring = vec![0u8; RING]
             .into_boxed_slice()
@@ -485,7 +485,7 @@ impl<R: Read> Inflater<R> {
     /// # Errors
     ///
     /// As [`Inflater::try_new`].
-    pub fn resume(input: R, checkpoint: &Checkpoint) -> io::Result<Self> {
+    pub fn resume(input: R, checkpoint: &Checkpoint) -> Result<Self, Error> {
         let mut inflater = Self::try_new(input, u64::MAX)?;
         inflater.bits.consumed = checkpoint.in_offset;
         inflater.pos = checkpoint.out_offset;
@@ -518,14 +518,14 @@ impl<R: Read> Inflater<R> {
     ///
     /// An input read error, a malformed stream, or a stream that ends before
     /// `n` bytes were produced.
-    pub fn skip(&mut self, mut n: u64) -> io::Result<()> {
+    pub fn skip(&mut self, mut n: u64) -> Result<(), Error> {
         let mut scratch = [0u8; 8192];
         while n > 0 {
             let want = usize::try_from(n).map_or(scratch.len(), |n| n.min(scratch.len()));
             let read = self.read(&mut scratch[..want])?;
             if read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
                     "deflate: stream ends before the requested offset",
                 ));
             }
@@ -535,7 +535,7 @@ impl<R: Read> Inflater<R> {
     }
 
     /// The rest of a gzip member header, `id1` already read.
-    fn read_member_header(&mut self, id1: u8) -> io::Result<()> {
+    fn read_member_header(&mut self, id1: u8) -> Result<(), Error> {
         if (id1, self.bits.next_byte()?) != (0x1f, 0x8b) {
             return Err(invalid("not a gzip stream"));
         }
@@ -584,7 +584,7 @@ impl<R: Read> Inflater<R> {
         self.last_checkpoint = self.pos;
     }
 
-    fn start_block(&mut self) -> io::Result<()> {
+    fn start_block(&mut self) -> Result<(), Error> {
         if let Some(bit) = self.resume_bit.take() {
             let byte = self.bits.next_byte()?;
             self.bits.bits = u64::from(byte) >> bit;
@@ -618,7 +618,7 @@ impl<R: Read> Inflater<R> {
         Ok(())
     }
 
-    fn read_dynamic_tables(&mut self) -> io::Result<()> {
+    fn read_dynamic_tables(&mut self) -> Result<(), Error> {
         let hlit = self.bits.take(5)? as usize + 257;
         let hdist = self.bits.take(5)? as usize + 1;
         let hclen = self.bits.take(4)? as usize + 4;
@@ -678,7 +678,7 @@ impl<R: Read> Inflater<R> {
     /// back around the rare slow path and at the end, so they stay in
     /// registers. Leaves the block in [`State::Huffman`] for the checked
     /// loop when the window or the input runs short.
-    fn run_fast(&mut self, block: &Block) -> io::Result<()> {
+    fn run_fast(&mut self, block: &Block) -> Result<(), Error> {
         let limit = self.served + WINDOW as u64;
         let mut pos = self.pos;
         let ring = &mut self.ring;
@@ -755,7 +755,7 @@ impl<R: Read> Inflater<R> {
 
     /// The checked loop, for the last bytes before the window cap or the end
     /// of input: every read may find the input short.
-    fn run_checked(&mut self, block: &Block) -> io::Result<()> {
+    fn run_checked(&mut self, block: &Block) -> Result<(), Error> {
         let limit = self.served + WINDOW as u64;
         let mut pos = self.pos;
         let ring = &mut self.ring;
@@ -787,7 +787,7 @@ impl<R: Read> Inflater<R> {
 
     /// Decodes until [`WINDOW`] bytes wait to be read, a block ends or the
     /// stream does; the cap keeps the ring's history intact behind `served`.
-    fn fill(&mut self) -> io::Result<()> {
+    fn fill(&mut self) -> Result<(), Error> {
         while self.pos - self.served < WINDOW as u64 {
             match self.state {
                 State::MemberStart => {
@@ -846,7 +846,7 @@ impl<R: Read> Inflater<R> {
 }
 
 impl<R: Read> Read for Inflater<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         if buf.is_empty() {
             return Ok(0);
         }

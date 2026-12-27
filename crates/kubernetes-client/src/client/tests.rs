@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use rcgen::{CertificateParams, KeyPair};
 use serde_json::{Value, json};
+use tempfile::tempdir;
 use tokio::spawn;
 use tokio::sync::mpsc::channel;
 use tokio::time::{Instant, sleep, timeout};
@@ -42,7 +43,7 @@ fn events(lines: &[Value]) -> String {
 #[tokio::test]
 async fn in_cluster_lists_in_its_namespace_with_the_current_token() {
     let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let ca = CertificateParams::new(vec![])
         .unwrap()
         .self_signed(&KeyPair::generate().unwrap())

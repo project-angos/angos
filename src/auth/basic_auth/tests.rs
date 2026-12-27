@@ -5,6 +5,7 @@ use argon2::{
     Algorithm, Argon2, Params, PasswordHash as Argon2PasswordHash, PasswordHasher, Version,
 };
 use serde::Deserialize;
+use tokio::spawn;
 
 use crate::auth::basic_auth::{Config, REJECTION_FLOOR};
 use crate::auth::{AuthResult, BasicAuthValidator, Error};
@@ -103,7 +104,7 @@ fn no_timing_guard_without_identities() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_verification_leaves_the_runtime_free() {
     let auth = BasicAuthValidator::try_new(&build_test_config().identity).unwrap();
-    let other = tokio::spawn(async {});
+    let other = spawn(async {});
 
     let result = auth
         .authenticate(

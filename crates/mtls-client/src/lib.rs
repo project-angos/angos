@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use reqwest::{Certificate, Client, ClientBuilder, Identity};
 use rustls::RootCertStore;
-use rustls_native_certs::CertificateResult;
+use rustls_native_certs::{CertificateResult, load_native_certs};
 use serde::Deserialize;
 use tracing::warn;
 
@@ -151,7 +151,7 @@ pub fn trusted_roots(server_ca_bundle: Option<&Pem>) -> Result<Vec<Certificate>,
         .map(load_certificate_bundle)
         .transpose()?
         .unwrap_or_default();
-    collect_roots(rustls_native_certs::load_native_certs(), configured)
+    collect_roots(load_native_certs(), configured)
 }
 
 /// The parsable system roots followed by `configured`: one bad system entry is
@@ -223,6 +223,7 @@ mod tests {
     use reqwest::{Certificate, Client};
     use rustls::pki_types::CertificateDer;
     use rustls_native_certs::CertificateResult;
+    use tempfile::tempdir;
 
     use angos_secret::Secret;
 
@@ -280,7 +281,7 @@ mod tests {
     #[test]
     fn load_certificate_bundle_rejects_invalid_pem() {
         let content = "-----BEGIN INVALID CERTIFICATE-----LOLNOP-----END CERTIFICATE-----";
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
         let file_path = tmp_dir.path().join("test.txt");
         fs::write(&file_path, content).unwrap();
 
@@ -292,7 +293,7 @@ mod tests {
     fn rustls_tls_builds_with_and_without_ca_bundle() {
         assert!(build_client(Client::builder(), &ClientTls::default()).is_ok());
 
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
         let file_path = tmp_dir.path().join("bundle.pem");
         fs::write(&file_path, &FIXTURES.ca_bundle).unwrap();
 
@@ -360,7 +361,7 @@ mod tests {
     /// the key would be skipped.
     #[test]
     fn load_identity_accepts_a_certificate_without_a_trailing_newline() {
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
         let cert_file_path = tmp_dir.path().join("certificate.pem");
         fs::write(&cert_file_path, FIXTURES.client_cert.trim_end()).unwrap();
 

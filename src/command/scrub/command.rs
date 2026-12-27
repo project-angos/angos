@@ -16,7 +16,7 @@ use crate::command::bootstrap::{self, StoreContext};
 use crate::command::maintenance::Error;
 use crate::command::maintenance::executor::{ActionSink, Executor, run_job_store, run_sink};
 use crate::command::maintenance::walk;
-use crate::command::reconcile;
+use crate::command::reconcile::index;
 use crate::command::scrub::validate::{Pass, Validator};
 use crate::configuration::Configuration;
 use crate::registry::Registry;
@@ -114,7 +114,7 @@ impl Command {
         self.walk_pass(Pass::Blob, "").await?;
         // Listings and queued jobs are derived state the walk leaves alone;
         // which of them still resolve is decided against the configuration.
-        reconcile::index::reclaim_unused_listings(
+        index::reclaim_unused_listings(
             self.blob_store.clone(),
             &self.metadata_store,
             self.repositories.clone(),

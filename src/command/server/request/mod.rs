@@ -1,4 +1,4 @@
-use std::io;
+use std::io::Error as IoError;
 
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
@@ -186,7 +186,7 @@ fn parse_content_length(value: &HeaderValue) -> Result<u64, Error> {
 }
 
 pub fn incoming_into_async_read(incoming: Incoming) -> impl AsyncRead {
-    let stream = incoming.into_data_stream().map_err(io::Error::other);
+    let stream = incoming.into_data_stream().map_err(IoError::other);
     StreamReader::new(stream)
 }
 
