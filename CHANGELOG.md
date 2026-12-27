@@ -87,6 +87,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A chunk refused for its range has its body read, up to 64 MiB, before the `416`, so the client sees the answer instead of a connection reset.
 - A manifest pushed while `angos scrub` deletes an unused manifest with the same digest stays, instead of going with the old one after the push answered `201`.
 - An upload goes on after the connection breaks or the server dies in the middle of a chunk, on a filesystem store too: the client asks for the upload status and sends the rest to any server. After the death of a server that request waits about 20 seconds, to be sure that the first one is dead.
+- The web UI's page titles show `Angos`, the default registry name, until the configuration loads, instead of `angos`.
 
 ### Security
 

@@ -10,7 +10,7 @@ interface UiConfig {
 	oidc?: OidcConfig;
 }
 
-let config: UiConfig = $state({ name: 'angos' });
+let config: UiConfig = $state({ name: 'Angos' });
 let loaded = false;
 
 export async function loadConfig(): Promise<void> {
