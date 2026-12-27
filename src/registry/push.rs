@@ -29,8 +29,8 @@ use crate::registry::metadata_store::{LinkKind, MetadataStore};
 /// How long a push waits for a step of the collector that keeps one of its
 /// blobs from being held, and how often it asks. The step is a few calls; one
 /// that crashed is in the way for longer than any request.
-const RECLAIM_PATIENCE: Duration = Duration::from_secs(5);
-const RECLAIM_PAUSE: Duration = Duration::from_millis(500);
+pub const RECLAIM_PATIENCE: Duration = Duration::from_secs(5);
+pub const RECLAIM_PAUSE: Duration = Duration::from_millis(500);
 
 /// A manifest to store in a namespace, whatever the layout, and what goes with
 /// it.

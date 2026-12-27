@@ -1,5 +1,6 @@
 use chrono::Utc;
 use tokio::io::{AsyncRead, AsyncReadExt, Take, copy, sink};
+use tokio::time::{Instant, sleep};
 use tokio::try_join;
 use tracing::{instrument, warn};
 
@@ -15,9 +16,13 @@ use crate::event_webhook::event::{Event, EventActor, EventSubject};
 use crate::registry::blob_ownership::{GrantOutcome, grant_existing, promote_and_grant};
 use crate::registry::blob_store::hashing::{Hasher, HashingReader};
 use crate::registry::blob_store::in_place_upload::{Appended, InPlaceSession};
-use crate::registry::holding::{any_grant, finish_staged, finish_upload, grant_again, mount};
+use crate::registry::collector::Mounted;
+use crate::registry::holding::{
+    any_grant, finish_staged, finish_upload, grant_again, hold_shared, holds_bytes, mount,
+};
 use crate::registry::keys::{BlobId, Placement, UniqueId};
 use crate::registry::metadata_store::grants::Grant;
+use crate::registry::push::{RECLAIM_PATIENCE, RECLAIM_PAUSE};
 use crate::registry::{Error, Registry, repository_name};
 
 /// Caps the namespaces a from-less mount reads off the blob index and
@@ -50,6 +55,44 @@ where
     Err(error)
 }
 
+/// Reads the body of a blob that is stored already, purely to confirm that it is
+/// `digest`. A declared length drains at most one byte past it, rejecting an
+/// over-long body as soon as the surplus appears.
+async fn verify_body<S>(
+    digest: &Digest,
+    content_length: Option<u64>,
+    stream: S,
+) -> Result<(), Error>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut reader = HashingReader::new(stream, Hasher::for_algorithm(digest.algorithm()));
+    match content_length {
+        Some(expected) => {
+            // Draining faults are I/O; only the read-vs-declared
+            // comparison is a length mismatch.
+            let read = copy(
+                &mut (&mut reader).take(expected.saturating_add(1)),
+                &mut sink(),
+            )
+            .await?;
+            if read != expected {
+                return Err(Error::RangeNotSatisfiable);
+            }
+        }
+        None => {
+            copy(&mut reader, &mut sink()).await?;
+        }
+    }
+
+    let upload_digest = reader.into_hasher().digest(digest.algorithm())?;
+    if &upload_digest != digest {
+        warn!("Expected digest '{digest}', got '{upload_digest}'");
+        return Err(Error::DigestInvalid);
+    }
+    Ok(())
+}
+
 /// The session a request writes to, for the case that it can never complete.
 #[derive(Clone, Copy)]
 enum OpenUpload<'a> {
@@ -73,34 +116,7 @@ impl Registry {
             return Ok(false);
         }
 
-        // Nothing to store, so the body is hashed into a sink purely to
-        // confirm it matches. A declared length drains at most one byte past
-        // it, rejecting an over-long body as soon as the surplus appears.
-        let mut reader =
-            HashingReader::new(&mut *stream, Hasher::for_algorithm(digest.algorithm()));
-        match content_length {
-            Some(expected) => {
-                // Draining faults are I/O; only the read-vs-declared
-                // comparison is a length mismatch.
-                let read = copy(
-                    &mut (&mut reader).take(expected.saturating_add(1)),
-                    &mut sink(),
-                )
-                .await?;
-                if read != expected {
-                    return Err(Error::RangeNotSatisfiable);
-                }
-            }
-            None => {
-                copy(&mut reader, &mut sink()).await?;
-            }
-        }
-
-        let upload_digest = reader.into_hasher().digest(digest.algorithm())?;
-        if &upload_digest != digest {
-            warn!("Expected digest '{digest}', got '{upload_digest}'");
-            return Err(Error::DigestInvalid);
-        }
+        verify_body(digest, content_length, stream).await?;
 
         // The pre-existing bytes may be old, so the guarded grant catches a
         // mid-flight reclaim. The body is already drained, so neither miss may
@@ -639,6 +655,15 @@ impl Registry {
         let stream = self
             .admit_chunk(upload, committed, range, length, stream)
             .await?;
+        if committed == 0
+            && let Some(shared) = &shared
+            && let Some(size) = self.stored_size(digest, &shared.1).await?
+        {
+            verify_body(digest, length, stream).await?;
+            return self
+                .complete_stored(id, session, (namespace, digest), size, shared)
+                .await;
+        }
         let algorithm = Some(digest.algorithm());
         let Appended {
             session, hasher, ..
@@ -657,6 +682,54 @@ impl Registry {
         }
         let blob = (namespace, digest);
         finish_upload(&self.collector, blob, id, session, shared, Utc::now()).await?;
+        Ok(())
+    }
+
+    /// The size of the bytes that `grant` names, if they are there and, as far as
+    /// anyone can tell, still will be once a client has sent them all.
+    async fn stored_size(&self, digest: &Digest, grant: &Grant) -> Result<Option<u64>, Error> {
+        let (Some(size), placement) = (grant.key.size(), grant.key.placement()) else {
+            return Ok(None);
+        };
+        let store = &self.metadata_store;
+        let (there, reclaiming) = try_join!(
+            holds_bytes(&self.blob_store, digest, placement, size),
+            store.reclaiming(digest, placement, Utc::now()),
+        )?;
+        Ok((there && !reclaiming).then_some(size))
+    }
+
+    /// Close upload `id`, which wrote nothing, once its body proved to be the
+    /// `size` bytes of `blob` that `shared` names.
+    async fn complete_stored(
+        &self,
+        id: BlobId,
+        mut session: InPlaceSession,
+        blob: (&Namespace, &Digest),
+        size: u64,
+        shared: &(Namespace, Grant),
+    ) -> Result<(), Error> {
+        // The collector may only be looking whether the bytes can go.
+        let patience = Instant::now() + RECLAIM_PATIENCE;
+        loop {
+            match hold_shared(&self.collector, blob, size, shared, Utc::now()).await? {
+                Mounted::Grant(_) => break,
+                Mounted::Reclaiming if Instant::now() < patience => sleep(RECLAIM_PAUSE).await,
+                // The body is read, so only the client can send it again.
+                Mounted::Reclaiming | Mounted::Gone => {
+                    return Err(Error::ReclamationInProgress(
+                        "blob bytes were reclaimed during upload; retry".to_string(),
+                    ));
+                }
+            }
+        }
+        // It takes no claim, for it deletes nothing: another request may be at
+        // work on the upload, and the sweeper finds out what became of it. The
+        // same request run again finds that the namespace holds the blob.
+        session.cancelled = true;
+        if let Err(e) = self.blob_store.put_in_place_session(id, &session).await {
+            warn!("Failed to end surplus upload '{}': {e}", id.upload_dir());
+        }
         Ok(())
     }
 

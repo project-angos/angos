@@ -407,6 +407,21 @@ async fn a_request_waits_for_few_calls_in_a_row() {
         asked.iter().position(puts).unwrap()
     };
     assert!(put("_jobs/pending/") < put(".grant."), "{asked:?}");
+
+    // What 1.14 answers after ten calls, the `POST` included.
+    let another = &repo("another");
+    let session_id = start_upload(registry, another).await;
+    let (stored, asked, closed) = calls
+        .in_a_row(Box::pin(close(
+            registry,
+            another,
+            &session_id,
+            digest,
+            content,
+        )))
+        .await;
+    closed.unwrap();
+    assert_eq!(stored, 8, "PUT of a stored blob: {asked:?}");
 }
 
 /// The same of manifests, which cost no more calls than they did in the layout
@@ -1006,7 +1021,8 @@ impl StoreHook for Dies {
     }
 }
 
-/// What an upload brought of a blob that the store has already goes at once.
+/// A body that the store has already is only read to check it, and what came in
+/// chunks before the closing request told goes at once.
 #[tokio::test]
 async fn a_blob_the_store_has_is_not_kept_twice() {
     for_each_backend_in(&[BlobLayout::InPlace], async |case| {
@@ -1023,14 +1039,20 @@ async fn a_blob_the_store_has_is_not_kept_twice() {
             }
             copies
         };
-        let (registry, blob_store) = (case.registry(), case.blob_store());
+        let calls = Calls::default();
+        let blob_store = Arc::new(BlobStore::new(calls.over(&object), None));
+        let registry = &*create_test_registry(blob_store.clone(), case.metadata_store());
 
         for namespace in [app, &repo("other")] {
             let whole = &start_upload(registry, namespace).await;
-            close(registry, namespace, whole, digest, content)
-                .await
-                .unwrap();
-            assert_eq!(copies().await, 1);
+            let wrong = close(registry, namespace, whole, digest, b"another").await;
+            assert!(matches!(wrong, Err(Error::DigestInvalid)), "{wrong:?}");
+            let (asked, closed) = calls
+                .of(close(registry, namespace, whole, digest, content))
+                .await;
+            closed.unwrap();
+            let mut on_data = asked.iter().filter(|call| call.contains(DATA_ROOT));
+            assert!(on_data.all(|call| call.starts_with("Head ")), "{asked:?}");
 
             let chunked = &start_upload(registry, namespace).await;
             patch(registry, namespace, chunked, content).await.unwrap();
@@ -1051,6 +1073,29 @@ async fn a_blob_the_store_has_is_not_kept_twice() {
         }
         let open = blob_store.open_in_place_uploads().await.unwrap();
         assert!(open.is_empty(), "{open:?}");
+    })
+    .await;
+}
+
+/// A server that died while it looked whether the bytes can go is in the way of
+/// everyone who would hold them, and for longer than a client tries.
+#[tokio::test]
+async fn an_upload_counts_on_no_bytes_that_may_go() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let (registry, store) = (case.registry(), &case.metadata_store());
+        let (app, content) = (&repo("app"), b"a layer");
+        let digest = &upload_blob(registry, &repo("other"), content).await;
+        let placement = grants(store, digest).await[0];
+        let nonce = UniqueId::generate();
+        let reclaim = ReclaimEntry { nonce, placement };
+        store.put_reclaim(digest, &reclaim).await.unwrap();
+
+        let session_id = &start_upload(registry, app).await;
+        close(registry, app, session_id, digest, content)
+            .await
+            .unwrap();
+        let own = store.list_own(app, digest).await.unwrap().grants();
+        assert_ne!(own[0].key.placement(), placement);
     })
     .await;
 }
@@ -1823,4 +1868,44 @@ async fn a_store_that_does_not_say_its_layout_soon_takes_no_writes() {
     close(registry, app, session_id, layer, &LAYER[3..])
         .await
         .unwrap();
+}
+
+/// The collector looks whether the bytes can go while the client still sends its
+/// body, and takes its marker back, for another namespace holds them.
+#[tokio::test]
+async fn a_push_of_a_stored_blob_waits_for_a_look_of_the_collector() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let (registry, store) = (case.registry(), &case.metadata_store());
+        let (app, content) = (&repo("app"), b"a layer");
+        let digest = &upload_blob(registry, &repo("other"), content).await;
+        let placement = grants(store, digest).await[0];
+        let session_id = &start_upload(registry, app).await;
+        let request = CompleteUploadRequest {
+            namespace: app.clone(),
+            session_id: session_id.clone(),
+            digest: digest.clone(),
+            content_range: None,
+            content_length: Some(content.len() as u64),
+        };
+        let (body, mut client) = duplex(1024);
+        let look = async {
+            // The request has seen by then that the bytes are there.
+            sleep(Duration::from_millis(500)).await;
+            let nonce = UniqueId::generate();
+            let reclaim = ReclaimEntry { nonce, placement };
+            store.put_reclaim(digest, &reclaim).await.unwrap();
+            client.write_all(content).await.unwrap();
+            client.shutdown().await.unwrap();
+            sleep(Duration::from_millis(300)).await;
+            store.delete_reclaim(digest, &reclaim).await.unwrap();
+        };
+
+        let closing = registry.handle_complete_upload(None, request, body);
+        let (closed, ()) = join!(closing, look);
+
+        closed.unwrap();
+        assert_eq!(stored(registry, app, digest).await.unwrap(), content);
+        assert_eq!(grants(store, digest).await, [placement; 2]);
+    })
+    .await;
 }

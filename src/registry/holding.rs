@@ -451,7 +451,7 @@ pub async fn grant_again(
 }
 
 /// Whether the bytes of `digest` at `placement` are there, all `size` of them.
-async fn holds_bytes(
+pub async fn holds_bytes(
     blob_store: &BlobStore,
     digest: &Digest,
     placement: Placement,

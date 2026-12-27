@@ -32,7 +32,7 @@ use crate::registry::keys::{
 use crate::registry::metadata_store::LinkKind;
 use crate::registry::metadata_store::uses::Uses;
 use crate::registry::push::{Push, Relied};
-use crate::registry::test_utils::put_blob_direct;
+use crate::registry::test_utils::{put_blob_direct, start_upload};
 
 /// Preemptions to allow beyond those each test asks for, to look deeper than
 /// the test suite can afford to.
@@ -535,6 +535,50 @@ async fn a_finished_upload_races_the_deletion_of_the_bytes_it_would_share() {
                     client.push_held(&uploader, &MANIFEST).await
                 }),
                 collect("collect", &site, &["gc.close", "gc.bytes"]),
+            ]
+        })
+        .await;
+    }
+}
+
+/// The body is all of the layer, which the store has already. Whoever held it may
+/// let it go meanwhile, but only once the bytes went too does the client have to
+/// send the layer again, which then is stored.
+#[tokio::test(start_paused = true)]
+async fn an_upload_of_a_stored_layer_races_the_deletion_of_its_bytes() {
+    for (uploader, steps) in [
+        ("test-repo/guest", &["gc.close"][..]),
+        ("test-repo/guest", &["gc.close", "gc.bytes"]),
+        ("test-repo/owner", &["gc.close", "gc.bytes"]),
+    ] {
+        let scenario = format!("whole layer of {uploader} and {steps:?}");
+        explore(&scenario, 1, async |site| {
+            let owner = Namespace::try_new("test-repo/owner").unwrap();
+            let grant = site.seed(&owner, Held::InPlace).await;
+            site.condemn(&owner, grant.id()).await;
+            let uploader = Namespace::try_new(uploader).unwrap();
+            let registry = site.registry();
+            let session_id = start_upload(&registry, &uploader).await;
+            let (client, bytes) = (site.clone(), grant.placement().path(&LAYER_DIGEST));
+            vec![
+                task("upload", async move {
+                    let upload = || close(&registry, &uploader, &session_id, &LAYER_DIGEST, LAYER);
+                    match upload().await {
+                        Err(Error::ReclamationInProgress(e)) => {
+                            let there = client.blob_store.object_store().exists(&bytes).await?;
+                            let store = client.metadata_store.object_store();
+                            let reclaims = store.list(&LAYER_DIGEST.reclaim_dir(), 1, None).await?;
+                            // A job that crashed is in the way for longer than a request.
+                            if there && reclaims.items.is_empty() {
+                                return Err(Error::ReclamationInProgress(e));
+                            }
+                            upload().await?;
+                        }
+                        closed => closed?,
+                    }
+                    client.push_held(&uploader, &MANIFEST).await
+                }),
+                collect("collect", &site, steps),
             ]
         })
         .await;
