@@ -1206,8 +1206,8 @@ async fn describe_reads_an_elf_binary_past_its_head() {
     assert_eq!(details, Some(demo_elf_details()));
     assert_eq!(*reads.borrow(), [(2048, 112), (3073, 63)]);
 
-    let none = elf::describe(b"#!/bin/sh\n", |_, _| async { Ok::<_, ()>(Vec::new()) });
-    assert_eq!(none.await, Ok(None));
+    let none = elf::describe(b"#!/bin/sh\n", |_, _| async { Ok::<_, ()>(Vec::new()) }).await;
+    assert_eq!(none, Ok(None));
 }
 
 /// A forged table repeating every segment a detail is read from costs one
