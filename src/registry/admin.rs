@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::Range;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -821,10 +821,7 @@ impl Registry {
         let mut analyses = HashMap::with_capacity(revisions.len());
         let mut unread = Vec::new();
         {
-            let cache = self
-                .manifest_analyses
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let cache = self.manifest_analyses.lock().await;
             for digest in revisions {
                 match cache.get(digest) {
                     Some(cached) => {
@@ -847,10 +844,7 @@ impl Registry {
             .await;
 
         cache_analyses(
-            &mut self
-                .manifest_analyses
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
+            &mut *self.manifest_analyses.lock().await,
             &read,
             self.config.revision_cache_entries.get(),
         );

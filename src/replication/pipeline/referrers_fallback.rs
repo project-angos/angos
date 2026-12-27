@@ -5,10 +5,10 @@
 //! each other's update.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::warn;
 
@@ -24,8 +24,8 @@ const REFERRERS_MERGE_HTTP_TIMEOUT: Duration = Duration::from_mins(1);
 /// Per-subject merge mutexes, keyed by `namespace:subject`. In-process only,
 /// which covers this path because the queue drains each store from a single
 /// worker process pool.
-static SUBJECT_LOCKS: LazyLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
+static SUBJECT_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
 
 /// Merges the referrer `manifest` (`size` bytes, whose subject is `subject`) into the
 /// subject's fallback tag (`<alg>-<hash>` of the subject digest), an image index
@@ -130,7 +130,7 @@ async fn with_subject_lock(
 ) -> Result<(), Error> {
     let key = format!("replication-referrers:{namespace}:{subject}");
     let lock = {
-        let mut locks = SUBJECT_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut locks = SUBJECT_LOCKS.lock().await;
         locks.entry(key.clone()).or_default().clone()
     };
     let result = {
@@ -140,7 +140,7 @@ async fn with_subject_lock(
     // Drop our clone, then forget the entry when no other job holds one, so
     // the map does not grow with every subject ever merged.
     drop(lock);
-    let mut locks = SUBJECT_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut locks = SUBJECT_LOCKS.lock().await;
     if locks.get(&key).is_some_and(|l| Arc::strong_count(l) == 1) {
         locks.remove(&key);
     }

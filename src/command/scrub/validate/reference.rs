@@ -3,7 +3,6 @@
 //! has been re-issued before entries are pruned against the links.
 
 use std::hash::BuildHasher;
-use std::sync::PoisonError;
 
 use tracing::{debug, warn};
 
@@ -33,10 +32,8 @@ impl Validator {
         // Witness for blob GC, an enumeration independent of the per-blob
         // listing, of every key this walk leaves in place.
         if !matches!(dangling, Ok(true)) {
-            self.seen_refs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.hasher.hash_one(digest));
+            let hash = self.hasher.hash_one(digest);
+            self.seen_refs.lock().await.insert(hash);
             return dangling.map(|_| ());
         }
         self.emit(Action::RemoveBlobIndexLink {

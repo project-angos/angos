@@ -7,12 +7,12 @@
 //! and a re-run of a converged manifest costs one no-op HEAD.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join;
 use futures_util::stream::{self, StreamExt};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, info, instrument, warn};
 
 use angos_oci::manifest_accept_types;
@@ -272,7 +272,7 @@ async fn push_child_once(
 ) -> Result<(), Error> {
     let cell = pushed
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+        .await
         .entry(child.clone())
         .or_default()
         .clone();

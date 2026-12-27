@@ -13,9 +13,10 @@ mod tests;
 
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
 
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use angos_storage::Error as StorageError;
@@ -238,10 +239,8 @@ impl Validator {
 
     /// Claim a once-per-container emission. Returns `false` when another key
     /// of the same container already claimed it.
-    pub fn claim(&self, token: &str) -> bool {
-        self.handled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(self.hasher.hash_one(token))
+    pub async fn claim(&self, token: &str) -> bool {
+        let hash = self.hasher.hash_one(token);
+        self.handled.lock().await.insert(hash)
     }
 }
