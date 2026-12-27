@@ -9,7 +9,8 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::http1;
 use hyper::header::{
-    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE,
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue,
+    WWW_AUTHENTICATE,
 };
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -25,6 +26,7 @@ use tracing_opentelemetry::layer as otel_layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::Registry as TracingRegistry;
 
+use angos_oci::Namespace;
 use angos_transport::ResponseBody;
 
 use crate::command::server::error::Error;
@@ -41,6 +43,7 @@ use crate::command::server::server_context::tests::{
 use crate::command::server::{ServerContext, serve_request};
 use crate::identity::{Action, ClientIdentity, RequestScheme};
 use crate::metrics_provider;
+use crate::registry::test_utils::upload_blob;
 use crate::test_fixtures::configuration::load_config;
 
 /// A 401 relayed from a pull-through upstream is that registry's refusal, so
@@ -68,6 +71,61 @@ fn only_our_own_denial_carries_the_bearer_challenge() {
         Some(challenge.clone()),
     );
     assert_eq!(ours.headers().get(WWW_AUTHENTICATE), Some(&challenge));
+}
+
+/// hyper sends a length only for a body that knows its own, and keeps the one a
+/// `HEAD` states for a body it does not send.
+#[tokio::test]
+async fn every_buffered_response_states_its_length() {
+    let context = create_test_server_context_from_config(&load_config(
+        r#"
+        [global.access_policy]
+        default = "allow"
+        "#,
+    ))
+    .await;
+    let namespace = Namespace::try_new("test-repo/app").unwrap();
+    let digest = upload_blob(&context.registry, &namespace, b"content").await;
+
+    let (client, server) = duplex(64 * 1024);
+    let timeouts = RequestTimeouts {
+        handshake: Duration::from_secs(10),
+        query: Duration::from_secs(10),
+        grace: Duration::from_secs(1),
+    };
+    spawn(serve_request(
+        TokioIo::new(server),
+        Arc::new(ArcSwap::from_pointee(context)),
+        None,
+        Arc::new(timeouts),
+        "127.0.0.1:1".parse().unwrap(),
+        RequestScheme::Http,
+        CancellationToken::new(),
+    ));
+    let (mut sender, connection) = http1::handshake(TokioIo::new(client)).await.unwrap();
+    spawn(connection);
+
+    let blob = format!("/v2/{namespace}/blobs/{digest}");
+    for (method, path, status, length) in [
+        (Method::GET, "/healthz", StatusCode::OK, "15"),
+        (Method::GET, "/v2/", StatusCode::OK, "0"),
+        (Method::HEAD, blob.as_str(), StatusCode::OK, "7"),
+        (Method::GET, blob.as_str(), StatusCode::OK, "7"),
+    ] {
+        let request = Request::builder()
+            .method(&method)
+            .uri(path)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), status, "{method} {path}");
+        assert_eq!(
+            response.headers().get(CONTENT_LENGTH).unwrap(),
+            length,
+            "{method} {path}"
+        );
+        response.into_body().collect().await.unwrap();
+    }
 }
 
 /// The query timeout counts from each request's start, so a keep-alive

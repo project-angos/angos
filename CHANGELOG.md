@@ -83,6 +83,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `angos scrub` applies `--concurrency` to its filesystem listing reclaim instead of handling one namespace and one listing at a time.
 - The scanner service stops on `SIGTERM` and kills the scans in flight instead of leaving their scanner processes behind; the registry retries their jobs.
 - A chunk refused for its range has its body read, up to 64 MiB, before the `416`, so the client sees the answer instead of a connection reset.
+- JSON and empty responses carry a `Content-Length` instead of going out chunked.
 
 ### Security
 

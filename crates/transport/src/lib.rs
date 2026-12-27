@@ -12,7 +12,7 @@ use futures_util::{Stream, StreamExt};
 use http::header::{CONTENT_TYPE, InvalidHeaderValue};
 use http::{Error as HttpError, HeaderMap, HeaderValue, Response, StatusCode};
 use http_body_util::{Full, StreamBody};
-use hyper::body::{Body, Frame};
+use hyper::body::{Body, Frame, SizeHint};
 use serde::Serialize;
 use serde_json::Error as JsonError;
 use tokio::io::AsyncRead;
@@ -127,6 +127,22 @@ impl Body for ResponseBody {
             ResponseBody::Empty => Poll::Ready(None),
             ResponseBody::Fixed(body) => Pin::new(body).poll_frame(cx).map_err(IoError::other),
             ResponseBody::Streaming(body) => Pin::new(body).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            ResponseBody::Empty => true,
+            ResponseBody::Fixed(body) => body.is_end_stream(),
+            ResponseBody::Streaming(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            ResponseBody::Empty => SizeHint::with_exact(0),
+            ResponseBody::Fixed(body) => body.size_hint(),
+            ResponseBody::Streaming(body) => Body::size_hint(body),
         }
     }
 }
