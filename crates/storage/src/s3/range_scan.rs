@@ -167,8 +167,9 @@ fn retain_range(
     saw_hi
 }
 
-/// Every key under `prefix`, unordered; a truncated first page fans out into
-/// `(lo, hi]` ranges. Keys sharing a long common prefix still drain serially.
+/// Every key under `prefix`, unordered; what follows a truncated first page fans
+/// out into `(lo, hi]` ranges. Keys sharing a long common prefix still drain
+/// serially.
 pub fn scan_all_keys<'a>(
     backend: &'a Backend,
     prefix: &'a str,
@@ -177,15 +178,18 @@ pub fn scan_all_keys<'a>(
     Box::pin(
         stream::once(async move {
             let page = backend.list(prefix, RANGE_PAGE_SIZE, None).await?;
+            let last = page.items.last().cloned();
+            let listed = stream::iter(page.items.into_iter().map(Ok));
             if page.next_token.is_none() {
-                let settled: KeyStream<'a> = Box::pin(stream::iter(page.items.into_iter().map(Ok)));
-                return Ok::<KeyStream<'a>, Error>(settled);
+                return Ok::<KeyStream<'a>, Error>(Box::pin(listed));
             }
-            let ranges = partition_ranges(None, split_bounds(""), None);
+            let mut bounds = split_bounds("");
+            bounds.retain(|bound| last.as_ref().is_none_or(|last| bound > last));
+            let ranges = partition_ranges(last, bounds, None);
             let fanned = stream::iter(ranges)
                 .map(move |(lo, hi)| drain_key_range(backend, prefix, lo, hi))
                 .flatten_unordered(concurrency);
-            Ok(Box::pin(fanned) as KeyStream<'a>)
+            Ok(Box::pin(listed.chain(fanned)) as KeyStream<'a>)
         })
         .try_flatten(),
     )
