@@ -387,9 +387,9 @@ v2/ref/sha256/ab/cdef.../team/backend!own
 ```
 
 Blob indexes separate metadata cleanup from blob data deletion. Manifest deletion removes manifest
-links and may reclaim the manifest body itself, but config and layer blobs are retained while they
-are still owned by a namespace. Explicit blob deletion refuses digests that are still referenced by
-manifests; once the remaining references are gone, the final delete removes the shared blob data.
+links, but config and layer blobs are retained while they are still owned by a namespace. Explicit
+blob deletion refuses digests that are still referenced by manifests. Once nothing references a blob
+or a manifest body any more, `angos scrub` removes its data.
 
 **Benefits:**
 

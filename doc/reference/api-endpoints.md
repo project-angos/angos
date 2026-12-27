@@ -134,7 +134,7 @@ On an S3 blob store, once a `PATCH` was shorter than `OCI-Chunk-Min-Length`, a f
 PUT /v2/{namespace}/blobs/uploads/{uuid}?digest={digest}
 ```
 
-Complete the upload with final digest. A final chunk sent with a `Content-Length` uses that chunk size; a final chunk sent chunked (a body without `Content-Length`) is streamed to EOF. With no body, the upload is treated as zero length.
+Complete the upload with final digest. A final chunk sent with a `Content-Length` uses that chunk size; a final chunk sent chunked (a body without `Content-Length`) is streamed to EOF. A `PUT` with no body completes the upload with the chunks Angos already has.
 
 ```
 DELETE /v2/{namespace}/blobs/uploads/{uuid}
@@ -184,8 +184,8 @@ DELETE /v2/{namespace}/manifests/{reference}
 Delete a manifest by tag or digest, answering `202 Accepted`. Deleting by tag removes only that
 tag. Deleting by digest also removes tags pointing at the digest; the manifest body's bytes are
 reclaimed by the next `angos scrub` sweep once no namespace references it. Config and layer blobs
-remain owned by the namespace until they are deleted through the blob endpoint or scrubbed as
-orphans.
+remain owned by the namespace until a client deletes them through the blob endpoint, or until
+`angos prune` [finds that no retention rule keeps them](../how-to/run-storage-maintenance.md#what-prune-does).
 
 #### Replication request header
 
@@ -649,6 +649,8 @@ Query parameters:
 }
 ```
 
+`started_at` is when Angos last stored bytes of the upload, or when the upload began if it has none.
+
 ### List Jobs
 
 ```
@@ -662,7 +664,7 @@ admin API).
 Query parameters:
 - `n` - Maximum number of results (default 150)
 - `after` - Pagination cursor: the `next` value from the previous page
-- `queue` - Queue to administer: `cache` (default) or `replication`
+- `queue` - Queue to administer: `cache` (default), `replication`, `scan` or `index`
 
 An unknown `queue` value, or any malformed query value (for example a non-numeric or zero `n`), rejects the
 request rather than silently falling back to the default `cache` queue: the `GET` listings return
@@ -772,8 +774,10 @@ Use this for Kubernetes readiness probes to detect when a replica is unable to s
 
 **Service Unavailable Response (503):**
 ```json
-{"status":"not_ready","error":"storage backend not ready: ..."}
+{"status":"not_ready","error":"storage backend not ready"}
 ```
+
+The log of the server names the cause.
 
 ### Prometheus Metrics
 
@@ -897,31 +901,35 @@ Errors follow OCI Distribution error format:
 {
   "errors": [
     {
-      "code": "MANIFEST_UNKNOWN",
-      "message": "manifest unknown",
-      "detail": "sha256:abc123..."
+      "code": "MANIFEST_INVALID",
+      "message": "Provided digest does not match computed digest",
+      "detail": {"request_id": "4bf92f3577b34da6a3ce929d0e0e4736"}
     }
   ]
 }
 ```
+
+`message` is `null` where the code says it all, and in every 5XX answer. `detail` is there only when
+[tracing](configuration.md#tracing-observabilitytracing) is on, and gives the trace ID that the log
+of the server names.
 
 ### Error Codes
 
 | Code                  | HTTP Status  | Description               |
 |-----------------------|--------------|---------------------------|
 | `BLOB_UNKNOWN`        | 404          | Blob does not exist       |
-| `BLOB_UPLOAD_INVALID` | 413          | Blob upload exceeds `global.max_blob_size` |
+| `BLOB_UPLOAD_INVALID` | 413, or 400 for a short chunk | Blob upload exceeds `global.max_blob_size`, or a chunk shorter than `OCI-Chunk-Min-Length` follows another short one |
 | `BLOB_UPLOAD_UNKNOWN` | 404          | Upload session not found  |
-| `DIGEST_INVALID`      | 400          | Invalid digest format     |
+| `DIGEST_INVALID`      | 400          | Uploaded blob does not match its digest, or malformed referrers request |
 | `MANIFEST_BLOB_UNKNOWN` | 404        | Manifest reference is missing |
 | `MANIFEST_INVALID`    | 400, or 413 when the body exceeds `global.max_manifest_size` | Invalid manifest content  |
 | `MANIFEST_UNKNOWN`    | 404          | Manifest does not exist   |
 | `NAME_INVALID`        | 400          | Invalid repository name   |
 | `NAME_UNKNOWN`        | 404          | Repository not found      |
 | `SIZE_INVALID`        | 416          | Requested range not satisfiable |
-| `UNAUTHORIZED`        | 401          | Authentication required   |
-| `DENIED`              | 403, 405, or 409 | Access denied by policy, a still-referenced blob (405), or a write rejected such as an immutable tag that cannot be overwritten (409) |
-| `UNSUPPORTED`         | 400          | Unsupported operation, and the code carried by any other malformed request |
+| `UNAUTHORIZED`        | 401          | Authentication required, or access denied by policy |
+| `DENIED`              | 403, 405, or 409 | Pull refused by the upstream registry (403), a still-referenced blob (405), or a write rejected such as an immutable tag that cannot be overwritten (409) |
+| `UNSUPPORTED`         | 400, 405, or 422 | Unsupported operation, and the code carried by any other malformed request; also `POST /token` (405) and a layer that cannot be indexed (422) |
 | `REPLICATION_SUPERSEDED` | 409       | Replication write rejected by last-writer-wins (the local copy is strictly newer) |
 
 The spec fixes the `code` of a 4XX body to the identifiers above; `REPLICATION_SUPERSEDED` is the one exception, and only ever answers a replication write (a manifest `PUT` or `DELETE` carrying `X-Angos-Source-Timestamp`). A 5XX body carries `INTERNAL_ERROR`, `PROVIDER_UNAVAILABLE`, `RECLAMATION_IN_PROGRESS` (a `503` with `Retry-After`, answering a write that races an active blob reclamation), or `UPSTREAM_UNAVAILABLE` (a `503` answering a pull-through pull of uncached content that no upstream was available to serve), which the rule does not cover.

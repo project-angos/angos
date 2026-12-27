@@ -93,7 +93,7 @@ finish on the components they started with.
 
 | Flag                         | Default   | Description                                            |
 |------------------------------|-----------|--------------------------------------------------------|
-| `--queue <name>`             | `cache` and `replication` | Queue to drain. With no `--queue` the worker drains both the `cache` (pull-through cache-fill) and `replication` queues, each on its own pool. Repeatable (`--queue cache --queue replication`) to scale or isolate queues independently. |
+| `--queue <name>`             | every configured queue | Queue to drain. With no `--queue` the worker drains the `cache` (pull-through cache-fill), `replication` and `index` queues, and `scan` when `[global.scan]` is configured, each on its own pool. Repeatable (`--queue cache --queue replication`) to scale or isolate queues independently. |
 | `--poll-interval <duration>` | `1s`      | Minimum wait between claim attempts when no ready job is found. While the queue has no ready job, the wait doubles up to 15 seconds (or `--poll-interval` if it is larger), plus jitter, so a new job can wait that long. A backed-off job that becomes ready sooner cuts the wait short. |
 
 ### Example: server + worker pods

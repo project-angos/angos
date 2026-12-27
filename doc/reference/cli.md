@@ -82,7 +82,7 @@ Scrub streams every object key in both stores (blob and metadata), categorizes i
 - Removes tags whose target manifest blob is missing, revisions whose manifest blob is missing, orphan referrer records, and stale blob-index entries.
 - Reclaims the filesystem listings of layers no image an index policy applies to uses, the same pass as [`reconcile index`](#reconcile-index); images outside those repositories index again when opened, except in a pull-through repository without an index policy.
 - Deletes queued jobs, pending or dead-lettered, whose downstream or repository is no longer configured; [`reconcile`](#reconcile) re-issues the work if the configuration returns.
-- Deletes objects whose content is unreadable (a job record or access entry that does not parse).
+- Deletes objects whose content is unreadable (a job record, access entry or upload session that does not parse).
 - Reclaims blobs with no references, past the reclamation grace period and fenced by a `v2/gc/` run marker at apply time, so it is safe alongside a live server.
 - Moves any key that matches no known angos layout to `_lost_and_found/` in the same store, preserving its bytes for inspection. This covers every retired shape, including the pre-1.7 link files and the transaction engine's `.tx-*` keys. Emptying that prefix is the operator's job. With `--delete-unknown` such keys are deleted outright instead.
 
@@ -277,7 +277,7 @@ finish on the components they started with.
 
 | Option | Default | Description |
 |---|---|---|
-| `--queue <name>` | every configured queue | Queue to drain: `cache`, `replication` or `scan`. Repeatable; each queue runs its own worker pool sized by `max_concurrent_cache_jobs`, `max_concurrent_replication_jobs` or `max_concurrent_scan_jobs`. |
+| `--queue <name>` | every configured queue | Queue to drain: `cache`, `replication`, `scan` or `index`. Repeatable; each queue runs its own worker pool sized by `max_concurrent_cache_jobs`, `max_concurrent_replication_jobs`, `max_concurrent_scan_jobs` or `max_concurrent_index_jobs`. |
 | `--poll-interval <duration>` | `1s` | Minimum idle sleep between claim attempts. While the queue has no ready job, the sleep doubles up to 15 seconds (or `--poll-interval` if it is larger), plus jitter. A backed-off job that becomes ready sooner cuts the sleep short. |
 
 **Example:**

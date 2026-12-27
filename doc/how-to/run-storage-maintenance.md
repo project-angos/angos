@@ -36,7 +36,7 @@ Before applying a cross-key repair, scrub confirms the inconsistency is settled 
 | Dangling references | Removes tags and revisions whose manifest blob is missing, and orphan referrer records |
 | Emptied namespaces | Removes the catalog index key of a namespace holding no revision or tag, so it leaves the admin listings; a namespace that gains content again is re-indexed by the push |
 | Invalid names | Deletes upload directories whose namespace violates the OCI grammar (nothing can address them) |
-| Corrupt content | Deletes job records and access entries whose content does not parse |
+| Corrupt content | Deletes job records, access entries and upload sessions whose content does not parse |
 | Orphan blobs | Reclaims blobs with no live references, past a grace period and fenced by a `v2/gc/` run marker at apply time |
 | Filesystem listings | Reclaims the listings of layers no image an index policy applies to uses, as `reconcile index` does; an image opened outside those repositories indexes again, except in a pull-through repository without an index policy |
 | Orphan jobs | Deletes queued jobs, pending or dead-lettered, whose downstream or repository is no longer configured; `reconcile` re-issues the work if the configuration returns |
@@ -246,8 +246,8 @@ See [Configure Retention Policies](configure-retention-policies.md) for detailed
 | Blob | `scrub`: not referenced by any manifest |
 | Upload | `prune`: broken session or older than the `-u` window |
 | Grant-only blob | `prune`: no manifest reference, past the `-u` window, and no retention rule keeps it |
-| Queued job | `prune`: downstream or repository not configured |
-| Corrupt object | `scrub`: content does not parse (job record, access entry) |
+| Queued job | `scrub`: downstream or repository not configured |
+| Corrupt object | `scrub`: content does not parse (job record, access entry, upload session) |
 | Unrecognized key | `scrub`: quarantined to `_lost_and_found/` |
 | Whole namespace | `prune`: not owned by any configured `[repository]` (revisions, tags, in-flight uploads, plus the namespace's blob-ownership grants) |
 
