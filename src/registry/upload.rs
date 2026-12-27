@@ -17,6 +17,7 @@ use crate::registry::blob_store::hashing::{Hasher, HashingReader};
 use crate::registry::blob_store::in_place_upload::{Appended, InPlaceSession};
 use crate::registry::holding::{any_grant, finish_staged, finish_upload, grant_again, mount};
 use crate::registry::keys::{BlobId, Placement, UniqueId};
+use crate::registry::metadata_store::grants::Grant;
 use crate::registry::{Error, Registry, repository_name};
 
 /// Caps the namespaces a from-less mount reads off the blob index and
@@ -580,6 +581,40 @@ impl Registry {
             return self.complete_again(id, blob, &session).await;
         }
 
+        let closed = self
+            .complete_open(id, request, session, shared, stream)
+            .await;
+        if !matches!(
+            closed,
+            Err(Error::RangeNotSatisfiable | Error::DigestInvalid)
+        ) {
+            return closed;
+        }
+        // The server of the first request may have died after it closed the
+        // upload and before the session told so.
+        match self.blob_store.closed_session(id).await? {
+            Some(session) if session.digest.as_ref() == Some(digest) => {
+                self.blob_store.put_in_place_session(id, &session).await?;
+                self.complete_again(id, blob, &session).await
+            }
+            _ => closed,
+        }
+    }
+
+    /// Close upload `id`, whose `session` names no digest yet. `shared` is as in
+    /// [`hold_upload`](crate::registry::holding::hold_upload).
+    async fn complete_open<S>(
+        &self,
+        id: BlobId,
+        request: &CompleteUploadRequest,
+        session: InPlaceSession,
+        shared: Option<(Namespace, Grant)>,
+        stream: S,
+    ) -> Result<(), Error>
+    where
+        S: AsyncRead + Unpin + Send + Sync + 'static,
+    {
+        let (namespace, digest) = (&request.namespace, &request.digest);
         let (range, length) = (request.content_range, request.content_length);
         let committed = session.progress.size;
         // Refused before the body is stored, or the session would report an
@@ -609,6 +644,7 @@ impl Registry {
             self.abort_upload_quietly(upload).await;
             return Err(Error::DigestInvalid);
         }
+        let blob = (namespace, digest);
         finish_upload(&self.collector, blob, id, session, shared, Utc::now()).await?;
         Ok(())
     }
@@ -622,7 +658,11 @@ impl Registry {
         session: &InPlaceSession,
     ) -> Result<(), Error> {
         let progress = &session.progress;
-        match self.blob_store.finish_in_place(id, progress).await {
+        let finished = async {
+            let closed = self.blob_store.close_in_place(id, session).await?;
+            self.blob_store.finish_in_place(id, progress, closed).await
+        };
+        match finished.await {
             Ok(()) => {}
             // Its bytes are gone, or a cancel came first.
             Err(Error::NotFound | Error::RangeNotSatisfiable) => {

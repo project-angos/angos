@@ -132,8 +132,8 @@ mod tests {
 
     use angos_storage::{
         BoxedReader, ByteStream, ChildrenPage, Claim, Error as StorageError, IsCurrent,
-        MultipartUploadPage, ObjectMeta, ObjectStore, Page, PendingMultipartUpload, UploadProgress,
-        UploadTarget,
+        MultipartUploadPage, ObjectMeta, ObjectStore, Page, PendingMultipartUpload, Taken,
+        UploadProgress, UploadTarget,
     };
 
     use angos_oci::Digest;
@@ -286,7 +286,7 @@ mod tests {
             &self,
             _target: UploadTarget<'_>,
             _progress: &UploadProgress,
-            _current: &IsCurrent<'_>,
+            _closed: Taken,
         ) -> Result<(), StorageError> {
             unimplemented!("not reached by orphan listing")
         }

@@ -236,7 +236,9 @@ pub async fn any_grant(
 /// Make what upload `id` wrote, which its caller found to be `blob`, a blob of
 /// the namespace.
 ///
-/// The session names the digest before any grant exists: it is what tells the
+/// Of the requests that close it only one goes on, or grants under two digests
+/// could name bytes that the collector takes when either has no use any more. The
+/// session names the digest before any grant exists: it is what tells the
 /// sweeper to have the grant evaluated, for no manifest may ever follow.
 pub async fn finish_upload(
     collector: &Collector,
@@ -250,12 +252,11 @@ pub async fn finish_upload(
     let blob_store = &collector.blob_store;
     session.last_activity = now;
     session.digest = Some(digest.clone());
+    let closed = blob_store.close_in_place(id, &session).await?;
     let (named, finished) = join!(
         blob_store.put_in_place_session(id, &session),
-        blob_store.finish_in_place(id, &session.progress),
+        blob_store.finish_in_place(id, &session.progress, closed),
     );
-    // Not before the session names it: the sweeper cannot tell otherwise what a
-    // finish that failed left.
     finished.and(named)?;
     let (uploaded, size) = (Placement::Id(id), session.progress.size);
     hold_upload(collector, blob, uploaded, size, shared, now).await

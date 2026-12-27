@@ -20,12 +20,10 @@ use tokio::task::{spawn_blocking, yield_now};
 use tokio_util::io::StreamReader;
 
 use crate::object::verified_move;
-use crate::upload_session::{
-    Closing, check_length, claim_key, close_upload, new_tail, non_empty, pending_key, tail_key,
-};
+use crate::upload_session::{check_length, claim_key, new_tail, non_empty, pending_key, tail_key};
 use crate::{
     BoxedReader, ByteStream, Children, ChildrenPage, Claim, Error, IsCurrent, KeyStream,
-    ObjectMeta, ObjectStore, Page, UploadProgress, UploadTarget,
+    ObjectMeta, ObjectStore, Page, Taken, UploadProgress, UploadTarget,
 };
 
 /// Prefix of in-flight write temporaries, which listings skip: a reader would
@@ -664,10 +662,9 @@ impl ObjectStore for Backend {
         &self,
         target: UploadTarget<'_>,
         progress: &UploadProgress,
-        current: &IsCurrent<'_>,
+        closed: Taken,
     ) -> Result<(), Error> {
         let size = progress.size;
-        let closed = close_upload(self, target, progress, Closing::Finish, Some(current)).await?;
         if size == 0 {
             return self.put(target.key, Bytes::new()).await;
         }

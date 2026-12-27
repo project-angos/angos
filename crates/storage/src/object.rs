@@ -6,7 +6,7 @@ use futures_util::Stream;
 use tracing::warn;
 
 use crate::BoxedReader;
-use crate::claim::{Claim, IsCurrent};
+use crate::claim::{Claim, IsCurrent, Taken};
 use crate::error::Error;
 use crate::pagination::paginated;
 use crate::types::{Children, ChildrenPage, ObjectMeta, Page};
@@ -24,7 +24,7 @@ pub type KeyStream<'a> = Pin<Box<dyn Stream<Item = Result<String, Error>> + Send
 /// An upload comes in two shapes. One is addressed by its key alone:
 /// `write_upload` per chunk, then `complete_upload` or `abort_upload`. The other
 /// writes its bytes once, where they stay: `append_upload` per chunk, then
-/// `finish_upload` or `cancel_upload`, the caller keeping the
+/// `close_upload` and `finish_upload`, or `cancel_upload`, the caller keeping the
 /// [`UploadProgress`] in between, and `discard_upload` for what they leave.
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
@@ -168,7 +168,7 @@ pub trait ObjectStore: Send + Sync {
     /// in [`Self::write_upload`]; an empty body changes nothing, `None`.
     ///
     /// Each offset is written once: a second append from the same progress, or
-    /// one after [`Self::finish_upload`] or [`Self::cancel_upload`], fails with
+    /// one after [`Self::close_upload`] or [`Self::cancel_upload`], fails with
     /// [`Error::UploadConflict`].
     ///
     /// A failed append gives its offset back, best effort, for a retry from the
@@ -184,28 +184,45 @@ pub trait ObjectStore: Send + Sync {
         current: &IsCurrent<'_>,
     ) -> Result<Option<(UploadProgress, Claim)>, Error>;
 
-    /// Makes `target.key` hold exactly the `progress.size` bytes appended, empty
-    /// when there are none, and closes the upload to appends. It copies the
-    /// object only where a dead request may still write to it.
+    /// Closes the upload to appends, and to every other `record`, which has to
+    /// tell `progress` and what the object is to be known as. So whoever refers
+    /// to the object can do it by one record alone, that of
+    /// [`closing_record`](crate::closing_record), however many requests race.
     ///
-    /// It may run again after a failure or a success: `Ok` always says that the
-    /// object is there, and it stays until the caller deletes it. Fails with
-    /// [`Error::UploadConflict`] once the upload was cancelled or finished from
-    /// another progress. `current` is as in [`Self::append_upload`].
+    /// It may run again with the same record. Fails with
+    /// [`Error::UploadConflict`] once the upload went on, was cancelled or was
+    /// closed with another record. `current` is as in [`Self::append_upload`].
     ///
     /// The upload stays closed for as long as `target.scratch` exists, so
-    /// delete that only once no append that read `progress` can still run.
+    /// delete that only once no request that read `progress` can still run.
+    async fn close_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        record: &[u8],
+        current: &IsCurrent<'_>,
+    ) -> Result<Taken, Error> {
+        let closing = Closing::Finish(record);
+        close_upload(self, target, progress, closing, Some(current)).await
+    }
+
+    /// Makes `target.key` hold exactly the `progress.size` bytes appended, empty
+    /// when there are none, once [`Self::close_upload`] answered `closed`. It
+    /// copies the object only where a dead request may still write to it.
+    ///
+    /// Both may run again after a failure or a success: `Ok` always says that
+    /// the object is there, and it stays until the caller deletes it.
     async fn finish_upload(
         &self,
         target: UploadTarget<'_>,
         progress: &UploadProgress,
-        current: &IsCurrent<'_>,
+        closed: Taken,
     ) -> Result<(), Error>;
 
-    /// Closes the upload to appends and to [`Self::finish_upload`], then deletes
+    /// Closes the upload to appends and to [`Self::close_upload`], then deletes
     /// what it wrote but for what keeps it closed, which is left to
     /// [`Self::discard_upload`]. Fails with [`Error::UploadConflict`], and deletes
-    /// nothing, when an append past `progress` or a finish came first.
+    /// nothing, when an append past `progress` or a closing came first.
     async fn cancel_upload(
         &self,
         target: UploadTarget<'_>,
@@ -217,8 +234,8 @@ pub trait ObjectStore: Send + Sync {
 
     /// Deletes the object, the scratch directory and whatever else the upload
     /// left, whoever may still be using it: only for an upload no request can be
-    /// at work on, and none that [`is_finished`](crate::is_finished) may have
-    /// others refer to. Idempotent.
+    /// at work on, and none that others may refer to, as
+    /// [`closing_record`](crate::closing_record) tells. Idempotent.
     async fn discard_upload(&self, target: UploadTarget<'_>) -> Result<(), Error>;
 
     /// In-flight multipart uploads store-wide; empty on backends without them.

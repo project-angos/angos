@@ -10,7 +10,7 @@ use futures_util::TryStreamExt;
 use crate::upload_session::{Closing, check_length, claim_key, close_upload, non_empty};
 use crate::{
     BoxedReader, ByteStream, ChildrenPage, Claim, Error, IsCurrent, ObjectMeta, ObjectStore, Page,
-    UploadProgress, UploadTarget,
+    Taken, UploadProgress, UploadTarget,
 };
 
 /// Trails the bytes of an in-place upload until it is finished, as a failed
@@ -272,13 +272,22 @@ impl ObjectStore for MemoryStore {
         Ok(Some((progress, claim)))
     }
 
+    async fn close_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        record: &[u8],
+        _current: &IsCurrent<'_>,
+    ) -> Result<Taken, Error> {
+        close_upload(self, target, progress, Closing::Finish(record), None).await
+    }
+
     async fn finish_upload(
         &self,
         target: UploadTarget<'_>,
         progress: &UploadProgress,
-        _current: &IsCurrent<'_>,
+        _closed: Taken,
     ) -> Result<(), Error> {
-        close_upload(self, target, progress, Closing::Finish, None).await?;
         let mut state = self.state();
         let data = match progress.size {
             0 => Bytes::new(),

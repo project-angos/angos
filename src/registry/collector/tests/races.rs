@@ -11,14 +11,16 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use tokio::io::empty;
 use tokio::time::sleep;
+use tokio::try_join;
 
-use angos_oci::Namespace;
+use angos_oci::{Digest, Namespace};
 use angos_storage::test_util::{Explorer, Gate, ListingStep, Task, World};
 
 use super::{
-    CACHE_INDEX, Crash, EVERY_HOLD, Held, IMAGE, LAYER, LAYER_DIGEST, MANIFEST, Missing,
-    OTHER_IMAGE, OTHER_MANIFEST, OldReference, Site, keys, pushed,
+    CACHE_INDEX, Crash, EVERY_HOLD, Held, IMAGE, LAYER, LAYER_DIGEST, LAYER_SHA512, MANIFEST,
+    Missing, OTHER_IMAGE, OTHER_MANIFEST, OldReference, Site, close, keys, open, pushed,
 };
 use crate::command::maintenance::categorize::{KeyCategory, categorize};
 use crate::jobs::Queue;
@@ -54,6 +56,17 @@ impl Site {
             })
             .collect();
         lines.sort_unstable();
+        for key in &blobs {
+            if let KeyCategory::UploadSession { id } = categorize(key) {
+                let (session, closed) = try_join!(
+                    self.blob_store.in_place_session(id),
+                    self.blob_store.closed_session(id),
+                )
+                .map_err(|e| e.to_string())?;
+                let named = [session, closed].map(|session| session?.digest);
+                lines.push(format!("{key} {named:?}"));
+            }
+        }
         for key in keys(self.metadata.as_ref()).await? {
             let young = self.metadata_store.key_may_be_in_flight(&key, self.now);
             lines.push(format!("{key} {}", young.await.map_err(|e| e.to_string())?));
@@ -582,6 +595,80 @@ async fn a_repeated_closing_request_races_the_deletion_of_its_blob() {
                 site.consume("gc.bytes").await
             }),
         ]
+    })
+    .await;
+}
+
+/// One closes the upload as the layer, which a second namespace then shares, the
+/// other as what the upload held before its last bytes or as the layer by its
+/// other name, which it deletes. The sweeper comes last, and must not look for
+/// the grants on the bytes under the digest of the one refused.
+#[tokio::test(start_paused = true)]
+async fn two_closing_requests_of_different_digests_race_each_other() {
+    let (first, rest) = LAYER.split_at(9);
+    let of_the_first = Digest::sha256_of_bytes(first);
+    for (chunk, rest, other) in [(first, rest, &of_the_first), (LAYER, b"", &LAYER_SHA512)] {
+        let scenario = format!("close as the layer and as {other}");
+        explore(&scenario, 2, async |site| {
+            let [owner, guest] = ["test-repo/owner", "test-repo/guest"]
+                .map(|name| Namespace::try_new(name).unwrap());
+            for namespace in [&owner, &guest] {
+                site.metadata_store.set_uses_known(namespace).await.unwrap();
+            }
+            let registry = site.registry();
+            let session_id = open(&registry, &owner, chunk).await;
+            let refused = |closed: Result<(), Error>| match closed {
+                Ok(()) => Ok(false),
+                Err(Error::RangeNotSatisfiable | Error::DigestInvalid) => Ok(true),
+                Err(e) => Err(e),
+            };
+            let (client, uploaded_to) = (site.clone(), owner.clone());
+            let (server, upload) = (registry.clone(), session_id.clone());
+            let other = other.clone();
+            vec![
+                task("close, mount and push", async move {
+                    let closed = close(&server, &uploaded_to, &upload, &LAYER_DIGEST, rest).await;
+                    if !refused(closed)? && client.mount(&guest, &uploaded_to).await?.is_some() {
+                        client.push_held(&guest, &MANIFEST).await?;
+                    }
+                    Ok(())
+                }),
+                task("close as another and delete", async move {
+                    let closed = close(&registry, &owner, &session_id, &other, empty()).await;
+                    if !refused(closed)? {
+                        let collector = &site.collector;
+                        collector.delete_blob(&owner, &other, site.now).await?;
+                    }
+                    Ok(())
+                }),
+            ]
+        })
+        .await;
+    }
+}
+
+/// A client that repeats its closing request too early is answered as the first
+/// one, wherever that is and even if its server died there.
+#[tokio::test(start_paused = true)]
+async fn a_closing_request_races_its_own_repetition() {
+    explore("close and close again", 2, async |site| {
+        let owner = Namespace::try_new("test-repo/owner").unwrap();
+        site.metadata_store.set_uses_known(&owner).await.unwrap();
+        let registry = site.registry();
+        let session_id = open(&registry, &owner, LAYER).await;
+        [
+            (site.clone(), "close"),
+            (site.moment_later(), "close again"),
+        ]
+        .map(|(client, name)| {
+            let (registry, owner) = (registry.clone(), owner.clone());
+            let session_id = session_id.clone();
+            task(name, async move {
+                close(&registry, &owner, &session_id, &LAYER_DIGEST, empty()).await?;
+                client.push_held(&owner, &MANIFEST).await
+            })
+        })
+        .into()
     })
     .await;
 }

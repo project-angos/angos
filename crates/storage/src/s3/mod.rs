@@ -17,7 +17,6 @@ use std::time::Duration;
 use angos_s3_client::{Backend as S3Backend, Error as S3Error, UploadedPart};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures_util::future::join;
 use futures_util::{StreamExt, stream};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::spawn;
@@ -33,7 +32,7 @@ use crate::upload_session::{
 use crate::{
     BoxedReader, ByteStream, Children, ChildrenPage, Claim, Error, IsCurrent, KeyStream,
     MultipartUploadPage, ObjectMeta, ObjectStore, Page, PendingMultipartUpload, PresignedStore,
-    UploadProgress, UploadTarget,
+    Taken, UploadProgress, UploadTarget,
 };
 
 mod range_scan;
@@ -490,7 +489,7 @@ impl Backend {
     /// For when another request took the first claim, which is the object itself:
     /// creates the key of claim 0, where that request proves that it lives, so
     /// that [`Claim::take`] can watch it; a late proof must never overwrite the
-    /// object. Fails with [`Error::UploadConflict`] once the upload was closed.
+    /// object. Fails with [`Error::UploadConflict`] once the upload was cancelled.
     async fn follow_first_claim(&self, target: UploadTarget<'_>) -> Result<(), Error> {
         let cancelled = Closing::Cancel.claim(&UploadProgress::default());
         let held = self.client.get_object(target.key, None).await;
@@ -505,9 +504,12 @@ impl Backend {
                 .take(held.content_length)
                 .read_to_end(&mut content)
                 .await?;
-            // Empty when it was finished.
-            if content.is_empty() || content == cancelled {
+            if content == cancelled {
                 return Err(Error::UploadConflict);
+            }
+            // Finished, and claim 0 tells with which record.
+            if content.is_empty() {
+                return Ok(());
             }
         }
         let first = claim_key(target, 0);
@@ -892,45 +894,41 @@ impl ObjectStore for Backend {
             .await
     }
 
+    async fn close_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        record: &[u8],
+        current: &IsCurrent<'_>,
+    ) -> Result<Taken, Error> {
+        // A first append claims the object, so before one the closing has to,
+        // with a content no client can have sent. The object is empty once the
+        // upload is finished: the claims tell with which record.
+        if progress.size == 0 && !self.claim(target.key, proof(), SameBody::Own).await? {
+            self.follow_first_claim(target).await?;
+        }
+        let closing = Closing::Finish(record);
+        close_upload(self, target, progress, closing, Some(current)).await
+    }
+
     async fn finish_upload(
         &self,
         target: UploadTarget<'_>,
         progress: &UploadProgress,
-        current: &IsCurrent<'_>,
+        closed: Taken,
     ) -> Result<(), Error> {
         let key = target.key;
-        let close = close_upload(self, target, progress, Closing::Finish, Some(current));
         if progress.size == 0 {
-            // Empty when an earlier finish made it, for no append does.
-            if !self.claim(key, Bytes::new(), SameBody::Own).await? {
-                self.follow_first_claim(target).await?;
-                close.await?;
-                self.client.put_object(key, Bytes::new()).await?;
-            }
-            return Ok(());
-        }
-
-        let there = match (&progress.upload_id, &progress.tail) {
-            // The short first body is the object already, unless it was deleted:
-            // by no cancel any more once the claim is taken.
-            (None, None) => {
-                let (closed, there) = join(close, self.holds(key, progress.size)).await;
-                closed?;
-                there?
-            }
-            // What is there may be the body of a request that died, as long as
-            // this one.
-            (None, Some(_)) => {
-                close.await?;
-                false
-            }
-            (Some(_), _) => close.await?.again && self.holds(key, progress.size).await?,
-        };
-        if there {
-            return Ok(());
+            return self.put(key, Bytes::new()).await;
         }
         match (&progress.upload_id, &progress.tail) {
+            // The short first body is the object already, unless it was deleted:
+            // by no cancel any more once the claim is taken.
+            (None, None) if self.holds(key, progress.size).await? => Ok(()),
             (None, None) => Err(Error::NotFound),
+            (Some(_), _) if closed.again && self.holds(key, progress.size).await? => Ok(()),
+            // What is there may be the body of a request that died, as long as
+            // this one.
             (None, Some(tail)) => {
                 let _permit = self.reserve_part_buffer().await?;
                 let data = self.client.read(&tail_key(target, tail)).await?;

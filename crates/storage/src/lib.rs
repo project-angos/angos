@@ -20,7 +20,7 @@ mod tests;
 
 use tokio::io::AsyncRead;
 
-pub use crate::claim::{Claim, IsCurrent};
+pub use crate::claim::{Claim, IsCurrent, Taken};
 pub use crate::error::Error;
 pub use crate::object::{KeyStream, ObjectStore};
 pub use crate::pagination::paginated;
@@ -28,7 +28,7 @@ pub use crate::presigned::PresignedStore;
 pub use crate::types::{Children, ChildrenPage, ObjectMeta, Page};
 pub use crate::upload_session::{
     ByteStream, MultipartUploadPage, PendingMultipartUpload, UploadProgress, UploadTarget,
-    is_finished,
+    closing_record,
 };
 
 /// Boxed `AsyncRead` returned by [`ObjectStore::get_stream`].

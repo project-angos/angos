@@ -4,7 +4,7 @@
 mod races;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
+use std::io::{Cursor, Error as IoError};
 use std::iter;
 use std::num::NonZeroU64;
 use std::str;
@@ -15,14 +15,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
-use futures_util::TryStreamExt;
+use futures_util::{TryStreamExt, stream};
 use serde_json::json;
+use tokio::io::{AsyncRead, empty};
+use tokio::sync::Notify;
 use tokio::time::{Instant, advance, sleep};
-use tokio::try_join;
+use tokio::{join, try_join};
+use tokio_util::io::StreamReader;
 use tracing::Level;
 use tracing::subscriber::set_default;
 
-use angos_oci::{Digest, Manifest, Namespace, Tag};
+use angos_oci::request::{CompleteUploadRequest, PatchUploadRequest};
+use angos_oci::{Algorithm, Digest, Manifest, Namespace, Tag, UploadSessionId};
 use angos_storage::test_util::{Gate, HookedStore, ListingStep, MemoryStore, StoreHook, StoreOp};
 use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -34,7 +38,6 @@ use crate::jobs::store::{
     parse_not_before,
 };
 use crate::jobs::{JobState, Queue};
-use crate::registry::Error;
 use crate::registry::blob_store::BlobStore;
 use crate::registry::blob_store::in_place_upload::InPlaceSession;
 use crate::registry::holding::{
@@ -42,7 +45,7 @@ use crate::registry::holding::{
 };
 use crate::registry::keys::{
     BlobId, DigestExt, GrantId, LAYOUT_KEY, LOST_AND_FOUND_PREFIX, NamespaceExt, OWN_ROOT,
-    OwnEntry, Placement, ReclaimEntry, UP_ROOT, USE_ROOT, UniqueId, UseEntry,
+    OwnEntry, Placement, ReclaimEntry, USE_ROOT, UniqueId, UseEntry,
 };
 use crate::registry::manifest::ReferencePolicy;
 use crate::registry::metadata_store::grants::{GrantKey, GrantState};
@@ -51,9 +54,11 @@ use crate::registry::metadata_store::uses::Uses;
 use crate::registry::metadata_store::{LinkKind, MetadataStore, Settings};
 use crate::registry::push::{Push, PushedManifest, store_manifest};
 use crate::registry::test_utils::{
-    BlobLayout, RegistryTestCase, counting_metadata_store, for_each_backend_in, put_blob_direct,
-    switch_to_in_place_blobs,
+    BlobLayout, RegistryTestCase, counting_metadata_store, create_test_repositories,
+    for_each_backend_in, put_blob_direct, start_upload, stored, switch_to_in_place_blobs,
+    upload_blob,
 };
+use crate::registry::{Error, Registry, RegistryConfig, RepositoryResolver};
 use crate::test_fixtures::logging::LogCapture;
 
 /// Also a manifest that names nothing: a manifest may be the layer of another.
@@ -85,9 +90,8 @@ enum Missing {
 }
 
 /// Parks the calls whose order can matter and lets the others through: no race
-/// test fills the lost and found, reads the catalog or sends two requests for
-/// one upload, and of the queue's keys only those of pending jobs decide what
-/// runs.
+/// test fills the lost and found or reads the catalog, and of the queue's keys
+/// only those of pending jobs decide what runs.
 struct Contended(Gate);
 
 #[async_trait]
@@ -96,10 +100,8 @@ impl StoreHook for Contended {
         match &op {
             StoreOp::ListChildren { prefix } if prefix.starts_with(LOST_AND_FOUND_PREFIX) => Ok(()),
             StoreOp::Put { key } if key.starts_with("v2/cat/") => Ok(()),
-            StoreOp::Get { key } if key.starts_with(UP_ROOT) => Ok(()),
             // The manifests' own bodies: no job of these tests looks at them.
             StoreOp::Put { key } if MANIFEST_DIRS.iter().any(|dir| key.starts_with(dir)) => Ok(()),
-            StoreOp::FinishUpload { .. } => Ok(()),
             StoreOp::Get { key } | StoreOp::Head { key } | StoreOp::List { prefix: key }
                 if key.starts_with("_jobs/") =>
             {
@@ -115,6 +117,9 @@ impl StoreHook for Contended {
 
 /// Hashed once, not in every schedule.
 static LAYER_DIGEST: LazyLock<Digest> = LazyLock::new(|| Digest::sha256_of_bytes(LAYER));
+/// The layer by its other name, which a client may close the same upload with.
+static LAYER_SHA512: LazyLock<Digest> =
+    LazyLock::new(|| Digest::from_bytes(Algorithm::Sha512, LAYER));
 static MANIFEST: LazyLock<Digest> = LazyLock::new(|| Digest::sha256_of_bytes(&IMAGE.body));
 static OTHER_MANIFEST: LazyLock<Digest> =
     LazyLock::new(|| Digest::sha256_of_bytes(&OTHER_IMAGE.body));
@@ -500,6 +505,17 @@ impl<S: ObjectStore + ?Sized> Site<S> {
             .unwrap();
     }
 
+    /// The registry that clients of this site talk to.
+    fn registry(&self) -> Arc<Registry> {
+        let resolver = RepositoryResolver::try_new(create_test_repositories()).unwrap();
+        Registry::new(
+            self.blob_store.clone(),
+            self.metadata_store.clone(),
+            Arc::new(resolver),
+            RegistryConfig::new(self.jobs.clone()),
+        )
+    }
+
     /// Finish the upload `id`, holding bytes already granted to anyone rather
     /// than its own if it can.
     async fn finish_upload(&self, namespace: &Namespace, id: BlobId) -> Result<(), Error> {
@@ -750,19 +766,20 @@ impl<S: ObjectStore + ?Sized> Site<S> {
     async fn audit(&self) -> Result<(), String> {
         let store = &self.metadata_store;
         let old = |id: UniqueId| !store.settings.may_be_in_flight(id.created_at(), self.now);
+        let mut elsewhere = BTreeSet::new();
         for key in keys(self.metadata.as_ref()).await? {
             let evaluate = match categorize(&key) {
                 KeyCategory::Own {
+                    digest,
                     namespace,
                     entry: entry @ (OwnEntry::Condemned { id, .. } | OwnEntry::Closing(id)),
-                    ..
                 } => {
                     let grants = store
-                        .grants(&namespace, &LAYER_DIGEST)
+                        .grants(&namespace, &digest)
                         .await
                         .map_err(|e| e.to_string())?;
                     if grants.grants().iter().all(|grant| grant.key.id() != id) {
-                        let deleted = store.delete_own(&namespace, &LAYER_DIGEST, &entry).await;
+                        let deleted = store.delete_own(&namespace, &digest, &entry).await;
                         deleted.map_err(|e| e.to_string())?;
                     }
                     None
@@ -784,12 +801,23 @@ impl<S: ObjectStore + ?Sized> Site<S> {
                         .map_err(|e| e.to_string())?;
                     None
                 }
-                KeyCategory::Own { namespace, .. } => Some(namespace),
+                KeyCategory::Own {
+                    digest,
+                    namespace,
+                    entry,
+                } => {
+                    if let OwnEntry::Grant { placement, .. } = entry
+                        && digest != *LAYER_DIGEST
+                    {
+                        elsewhere.insert(placement.path(&digest));
+                    }
+                    Some((namespace, digest))
+                }
                 KeyCategory::BlobRef {
                     namespace: raw,
+                    digest,
                     link: LinkKind::Blob(_),
-                    ..
-                } => Some(Namespace::try_new(&raw).unwrap()),
+                } => Some((Namespace::try_new(&raw).unwrap(), digest)),
                 KeyCategory::Use {
                     namespace, entry, ..
                 } if old(entry.nonce) => {
@@ -804,15 +832,16 @@ impl<S: ObjectStore + ?Sized> Site<S> {
                 }
                 _ => None,
             };
-            if let Some(owner) = evaluate {
+            if let Some((owner, digest)) = evaluate {
                 self.collector
-                    .evaluate(&owner, &LAYER_DIGEST, self.now)
+                    .evaluate(&owner, &digest, self.now)
                     .await
                     .map_err(|e| e.to_string())?;
             }
         }
-        for key in self.blobs().await? {
-            let placement = match categorize(&key) {
+        // Those granted as another blob are not judged by the grants of this one.
+        for key in self.blobs().await?.difference(&elsewhere) {
+            let placement = match categorize(key) {
                 KeyCategory::PlacedData { id } => Placement::Id(id),
                 _ => Placement::Digest,
             };
@@ -928,6 +957,40 @@ impl<S: ObjectStore + ?Sized> Site<S> {
         }
         Ok(())
     }
+}
+
+/// Open an upload that has `chunk` so far.
+async fn open(registry: &Registry, namespace: &Namespace, chunk: &'static [u8]) -> UploadSessionId {
+    let session_id = start_upload(registry, namespace).await;
+    let request = PatchUploadRequest {
+        namespace: namespace.clone(),
+        session_id: session_id.clone(),
+        content_range: None,
+        content_length: Some(chunk.len() as u64),
+    };
+    registry.handle_patch_upload(request, chunk).await.unwrap();
+    session_id
+}
+
+/// Close an upload as `digest`, with `body` for its last bytes.
+async fn close(
+    registry: &Registry,
+    namespace: &Namespace,
+    session_id: &UploadSessionId,
+    digest: &Digest,
+    body: impl AsyncRead + Unpin + Send + Sync + 'static,
+) -> Result<(), Error> {
+    let request = CompleteUploadRequest {
+        namespace: namespace.clone(),
+        session_id: session_id.clone(),
+        digest: digest.clone(),
+        content_range: None,
+        content_length: None,
+    };
+    registry
+        .handle_complete_upload(None, request, body)
+        .await
+        .map(|_| ())
 }
 
 /// Run `test` on every backend, over a store whose collector runs.
@@ -1100,7 +1163,101 @@ async fn a_granted_upload_keeps_its_bytes_whatever_its_session_says() {
 
         site.sweep_sessions().await.unwrap();
         assert!(site.readable(&owner).await.unwrap());
-        site.check_invariants().await.unwrap();
+        site.check(Crash::None).await.unwrap();
+        assert!(site.blobs().await.unwrap().is_empty());
+    })
+    .await;
+}
+
+/// A closing request that read the session before another one closed the upload
+/// must not have the sweeper look for grants under a digest of its own.
+#[tokio::test]
+async fn a_late_closing_request_costs_nobody_the_bytes_of_the_upload() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let mut site = Site::over(case);
+        let registry = case.registry();
+        let [app, other] =
+            ["app", "other"].map(|name| Namespace::try_new(&format!("test-repo/{name}")).unwrap());
+        let (first, rest) = LAYER.split_at(9);
+        let session_id = open(registry, &app, first).await;
+
+        let (reads, goes_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let end = {
+            let (reads, goes_on) = (reads.clone(), goes_on.clone());
+            async move {
+                reads.notify_one();
+                goes_on.notified().await;
+                Ok::<_, IoError>(Bytes::new())
+            }
+        };
+        let end = StreamReader::new(Box::pin(stream::once(end)));
+        let short = Digest::sha256_of_bytes(first);
+        let late = close(registry, &app, &session_id, &short, end);
+        let others = async {
+            reads.notified().await;
+            let closed = close(registry, &app, &session_id, &LAYER_DIGEST, rest).await;
+            closed.unwrap();
+            goes_on.notify_one();
+        };
+        let (late, ()) = join!(late, others);
+        assert!(matches!(late, Err(Error::RangeNotSatisfiable)), "{late:?}");
+
+        upload_blob(registry, &other, LAYER).await;
+        site.push_held(&other, &MANIFEST).await.unwrap();
+        site.now = Utc::now();
+        site.sweep_sessions().await.unwrap();
+        let window = site.metadata_store.settings.request_window();
+        site.run_until(site.now + window * 3).await.unwrap();
+        assert_eq!(
+            stored(registry, &other, &LAYER_DIGEST).await.unwrap(),
+            LAYER
+        );
+    })
+    .await;
+}
+
+/// The bytes would have a grant under either digest, and go with the one that
+/// is deleted.
+#[tokio::test]
+async fn two_closing_requests_at_once_store_one_blob() {
+    for_each_backend_in(&[BlobLayout::InPlace], async |case| {
+        let mut site = Site::over(case);
+        let registry = case.registry();
+        let [app, other] =
+            ["app", "other"].map(|name| Namespace::try_new(&format!("test-repo/{name}")).unwrap());
+        let session_id = open(registry, &app, LAYER).await;
+        let (sha256, sha512) = join!(
+            close(registry, &app, &session_id, &LAYER_DIGEST, empty()),
+            close(registry, &app, &session_id, &LAYER_SHA512, empty()),
+        );
+        let (stored_as, not_as) = if sha256.is_ok() {
+            (&*LAYER_DIGEST, &*LAYER_SHA512)
+        } else {
+            (&*LAYER_SHA512, &*LAYER_DIGEST)
+        };
+
+        let mounted = mount(
+            &site.collector,
+            (&other, stored_as),
+            &app,
+            Access::Referenced,
+            Utc::now(),
+        );
+        assert!(mounted.await.unwrap().is_some());
+        site.now = Utc::now();
+        let deleted = site.collector.delete_blob(&app, not_as, site.now).await;
+        let window = site.metadata_store.settings.request_window();
+        site.run_until(site.now + window * 5).await.unwrap();
+        assert_eq!(stored(registry, &other, stored_as).await.unwrap(), LAYER);
+        assert!(matches!(deleted, Err(Error::BlobUnknown)), "{deleted:?}");
+        let refused = sha256.and(sha512);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::RangeNotSatisfiable | Error::DigestInvalid)
+            ),
+            "{refused:?}"
+        );
     })
     .await;
 }

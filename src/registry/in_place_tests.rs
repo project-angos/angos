@@ -375,13 +375,13 @@ async fn a_request_waits_for_few_calls_in_a_row() {
     patched.unwrap();
     assert_eq!(chunk, 3, "PATCH: {asked:?}");
     let (put, asked, closed) = calls
-        .in_a_row(close(registry, app, &session_id, digest, b""))
+        .in_a_row(Box::pin(close(registry, app, &session_id, digest, b"")))
         .await;
     closed.unwrap();
-    assert_eq!(put, 3, "PUT: {asked:?}");
+    assert_eq!(put, 4, "PUT: {asked:?}");
     assert_eq!(
         (post, post + chunk + put),
-        (1, 7),
+        (1, 8),
         "a push in three requests"
     );
 
@@ -971,37 +971,92 @@ async fn a_closing_request_can_be_repeated() {
         // Not an error, but too late.
         cancel(registry, app, session_id).await.unwrap();
         assert!(stored(registry, app, digest).await.unwrap() == layer);
+
+        // The first one may still be at work.
+        let session_id = &start_upload(registry, app).await;
+        patch(registry, app, session_id, LAYER).await.unwrap();
+        let digest = &Digest::sha256_of_bytes(LAYER);
+        let (first, again) = join!(
+            close(registry, app, session_id, digest, b""),
+            close(registry, app, session_id, digest, b""),
+        );
+        first.and(again).unwrap();
+        assert_eq!(stored(registry, app, digest).await.unwrap(), LAYER);
     })
     .await;
 }
 
-/// The bytes are in, but the request failed before the namespace held them.
+/// Fails the first write that shows `at`, and every call after it.
+#[derive(Clone)]
+struct Dies {
+    at: &'static str,
+    dead: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl StoreHook for Dies {
+    async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
+        if op.writes() && format!("{op:?}").contains(self.at) {
+            self.dead.store(true, Ordering::SeqCst);
+        }
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(StorageError::Backend("dead".to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// The server dies once it closed the upload and before the namespace holds the
+/// bytes, when only the claim may tell what they are. The client sends the end
+/// of its blob to another one again, or asks for the lost answer without.
 #[tokio::test]
 async fn a_closing_request_cut_off_before_its_grant_can_be_repeated() {
     for_each_backend_in(&[BlobLayout::InPlace], async |case| {
-        // Its session, its bytes, and what the namespace holds.
-        for root in [UP_ROOT, DATA_ROOT, OWN_ROOT] {
-            let app = &repo("app");
-            let content = root.as_bytes();
-            let digest = &Digest::sha256_of_bytes(content);
-            let session_id = &start_upload(case.registry(), app).await;
-            patch(case.registry(), app, session_id, content)
-                .await
-                .unwrap();
+        for (cut, at) in ["/session", "FinishUpload", ".grant."].iter().enumerate() {
+            for (sent, end) in [("sent", ""), ("sent", "end"), ("", "end"), ("", "")] {
+                for sent_again in [true, false] {
+                    let context = format!("{at}, '{sent}' and '{end}', again: {sent_again}");
+                    let app = &repo(&format!("cut{cut}/0{sent}{end}-{sent_again}"));
+                    // Not the same blob twice, or a later one takes these bytes.
+                    let sent = sent.replace("sent", &context);
+                    let end = end.replace("end", &context);
+                    let whole = [&sent[..], &end].concat();
+                    let digest = &Digest::sha256_of_bytes(&whole);
+                    let session_id = &start_upload(case.registry(), app).await;
+                    if !sent.is_empty() {
+                        patch(case.registry(), app, session_id, sent.as_bytes())
+                            .await
+                            .unwrap();
+                    }
 
-            let cut_off = |object: &Arc<dyn ObjectStore>| -> Arc<dyn ObjectStore> {
-                let failed = AtomicBool::new(false);
-                Arc::new(HookedStore::new(object.clone(), FailsOnce { root, failed }))
-            };
-            let blob_store = BlobStore::new(cut_off(case.blob_store().object_store()), None);
-            let metadata_store = metadata_store_over(cut_off(case.metadata_store().object_store()));
-            assert!(metadata_store.switched().await);
-            let registry = &*create_test_registry(Arc::new(blob_store), metadata_store);
-            let closed = close(registry, app, session_id, digest, b"").await;
-            assert!(matches!(closed, Err(Error::Internal(_))), "{closed:?}");
-            assert!(stored(registry, app, digest).await.is_err());
-            close(registry, app, session_id, digest, b"").await.unwrap();
-            assert_eq!(stored(registry, app, digest).await.unwrap(), content);
+                    let hook = Dies {
+                        at,
+                        dead: Arc::default(),
+                    };
+                    let dying = |object: &Arc<dyn ObjectStore>| -> Arc<dyn ObjectStore> {
+                        Arc::new(HookedStore::new(object.clone(), hook.clone()))
+                    };
+                    let blob_store = BlobStore::new(dying(case.blob_store().object_store()), None);
+                    let metadata_store =
+                        metadata_store_over(dying(case.metadata_store().object_store()));
+                    assert!(metadata_store.switched().await);
+                    let server = &*create_test_registry(Arc::new(blob_store), metadata_store);
+                    let closed = close(server, app, session_id, digest, end.as_bytes()).await;
+                    assert!(
+                        matches!(closed, Err(Error::Internal(_))),
+                        "{context}: {closed:?}"
+                    );
+
+                    let registry = case.registry();
+                    assert!(stored(registry, app, digest).await.is_err(), "{context}");
+                    let end = if sent_again { &end[..] } else { "" };
+                    close(registry, app, session_id, digest, end.as_bytes())
+                        .await
+                        .unwrap_or_else(|e| panic!("{context}: {e}"));
+                    let stored = stored(registry, app, digest).await.unwrap();
+                    assert_eq!(stored, whole.as_bytes(), "{context}");
+                }
+            }
         }
     })
     .await;
@@ -1169,8 +1224,9 @@ async fn cancelling_a_finished_upload_is_no_error_and_leaves_its_bytes() {
         patch(registry, app, session_id, LAYER).await.unwrap();
         let id = BlobId::try_from(session_id).unwrap();
         let session = blob_store.in_place_session(id).await.unwrap().unwrap();
+        let closed = blob_store.close_in_place(id, &session).await.unwrap();
         blob_store
-            .finish_in_place(id, &session.progress)
+            .finish_in_place(id, &session.progress, closed)
             .await
             .unwrap();
 

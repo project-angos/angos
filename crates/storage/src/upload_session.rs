@@ -16,33 +16,34 @@ use crate::object::ObjectStore;
 /// inline.
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, IoError>> + Send + 'static>>;
 
+/// What the claims that close an upload begin with, unlike those of an append.
+const FINISH: &[u8] = b"finish ";
+const CANCEL: &[u8] = b"cancel ";
+
 /// Who closes an upload: what each writes under the claim it takes tells it from
 /// the other, and from an append's.
 #[derive(Clone, Copy, Debug)]
-pub enum Closing {
-    Finish,
+pub enum Closing<'a> {
+    /// With the record of [`ObjectStore::close_upload`].
+    Finish(&'a [u8]),
     Cancel,
 }
 
-impl Closing {
-    /// No two appends leave the same number of claims behind, so this tells also
-    /// which bytes are meant.
+impl Closing<'_> {
     pub fn claim(self, progress: &UploadProgress) -> Bytes {
-        format!("{} {}", self.word(), progress.claims).into()
+        match self {
+            Closing::Finish(record) => [FINISH, record].concat().into(),
+            // No two appends leave the same number of claims behind, so this
+            // tells also which bytes are meant.
+            Closing::Cancel => [CANCEL, progress.claims.to_string().as_bytes()]
+                .concat()
+                .into(),
+        }
     }
 
     /// Whether a claim that holds `held` closed the upload.
     pub fn closes(held: &[u8]) -> bool {
-        [Closing::Finish, Closing::Cancel]
-            .iter()
-            .any(|closing| held.starts_with(closing.word().as_bytes()))
-    }
-
-    fn word(self) -> &'static str {
-        match self {
-            Closing::Finish => "finish",
-            Closing::Cancel => "cancel",
-        }
+        held.starts_with(FINISH) || held.starts_with(CANCEL)
     }
 }
 
@@ -152,7 +153,7 @@ pub async fn close_upload(
     store: &(impl ObjectStore + ?Sized),
     target: UploadTarget<'_>,
     progress: &UploadProgress,
-    closing: Closing,
+    closing: Closing<'_>,
     current: Option<&IsCurrent<'_>>,
 ) -> Result<Taken, Error> {
     let name = |number| claim_key(target, number);
@@ -160,33 +161,30 @@ pub async fn close_upload(
     take(store, &name, progress.claims, &content, current).await
 }
 
-/// Whether a finish closed the upload at `target`, whatever its caller recorded
-/// of it: something may refer to the object then.
+/// The record that [`ObjectStore::close_upload`] closed the upload at `target`
+/// with, whatever its caller stored elsewhere: something may refer to the object
+/// then. `None` for an upload that is open or was cancelled.
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails to answer.
-pub async fn is_finished(
+pub async fn closing_record(
     store: &(impl ObjectStore + ?Sized),
     target: UploadTarget<'_>,
-) -> Result<bool, Error> {
+) -> Result<Option<Vec<u8>>, Error> {
     let mut last: Option<u64> = None;
     let mut names = store.list_in_order(target.scratch);
     while let Some(name) = names.try_next().await? {
         let number = name.strip_prefix("chunk.");
         last = last.max(number.and_then(|number| number.parse().ok()));
     }
-    let finished = match last {
-        // Nothing follows the claim of the closing.
-        Some(number) => store
-            .get(&claim_key(target, number))
-            .await
-            .map(|claim| claim.starts_with(Closing::Finish.word().as_bytes())),
-        // No append makes an empty object.
-        None => store.head(target.key).await.map(|object| object.size == 0),
+    let Some(last) = last else {
+        return Ok(None);
     };
-    match finished {
-        Err(Error::NotFound) => Ok(false),
-        finished => finished,
+    // Nothing follows the claim of the closing.
+    match store.get(&claim_key(target, last)).await {
+        Ok(claim) => Ok(claim.strip_prefix(FINISH).map(<[u8]>::to_vec)),
+        Err(Error::NotFound) => Ok(None),
+        Err(e) => Err(e),
     }
 }

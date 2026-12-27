@@ -7,7 +7,7 @@ use futures_util::stream::{self, StreamExt};
 use tracing::warn;
 
 use angos_oci::{Digest, Namespace};
-use angos_storage::{UploadTarget, is_finished};
+use angos_storage::UploadTarget;
 
 use super::{CONCURRENCY, Collector, GcJob, Holders};
 use crate::metrics_provider::metrics_provider;
@@ -79,13 +79,14 @@ impl Collector {
                 key: &key,
                 scratch: &scratch,
             };
-            if let Some(digest) = &session.digest {
+            let mut named = session.digest;
+            if named.is_none() {
+                let closed = self.blob_store.closed_session(id).await?;
+                named = closed.and_then(|closed| closed.digest);
+            }
+            if let Some(digest) = named {
                 let namespace = &session.namespace;
-                self.settle_upload(namespace, digest, id, now).await?;
-            } else if is_finished(object.as_ref(), target).await? {
-                // The write that named the digest was lost, or an older one came
-                // after it. A grant may be there all the same.
-                warn!("Leaving '{key}' to scrub: it is finished, but its session is not");
+                self.settle_upload(namespace, &digest, id, now).await?;
             } else {
                 object.discard_upload(target).await?;
             }

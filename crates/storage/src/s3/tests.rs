@@ -21,8 +21,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 use tokio::{join, select, spawn, try_join};
 use uuid::Uuid;
-use wiremock::matchers::{method, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{header_exists, method, path_regex, query_param};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::{
     MAX_PART_SIZE, MIN_PART_SIZE, PART_BUFFERS, PartPlan, next_part_number,
@@ -826,16 +826,21 @@ async fn in_place_upload_never_copies_the_object() {
     store.copy("up/a", "up/b").await.unwrap();
     assert_eq!(recorder.take(), ["HEAD a", "PUT b COPY"]);
 
+    // No chunk at all.
+    let store = backend();
+    InPlaceUpload::new(&store).finish().await.unwrap();
+    assert_eq!(
+        recorder.take(),
+        ["PUT data", "PUT scratch/chunk.0", "PUT data"]
+    );
+
     // One short chunk.
     let store = backend();
     let mut upload = InPlaceUpload::new(&store);
     upload.append(frame(b"short"), Some(5)).await.unwrap();
     assert_eq!(recorder.take(), ["PUT data"]);
     upload.finish().await.unwrap();
-    // Side by side, so in any order.
-    let mut requests = recorder.take();
-    requests.sort_unstable();
-    assert_eq!(requests, ["HEAD data", "PUT scratch/chunk.1"]);
+    assert_eq!(recorder.take(), ["PUT scratch/chunk.1", "HEAD data"]);
 
     // Two short ones, which no part can hold before the last.
     let store = backend();
@@ -1267,7 +1272,51 @@ async fn in_place_upload_outlives_a_dead_request() {
         let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
         in_place_upload_is_finished_after_a_death(&store, start).await;
     });
-    join!(join_all(appends), join_all(finishes));
+    // One that died once it had claimed the object, which says nothing of it.
+    let half_closed = async {
+        let store = backend_with(/* uniform_parts= */ true, MIN_PART_SIZE);
+        let upload = InPlaceUpload::new(&store);
+        store.put("up/data", proof()).await.unwrap();
+        assert_eq!(upload.is_closed_by_it().await, None);
+        upload.finish().await.unwrap();
+        assert_eq!(upload.is_closed_by_it().await, Some(true));
+        assert_eq!(upload.object().await, b"");
+    };
+    join!(join_all(appends), join_all(finishes), half_closed);
+}
+
+/// The run that took the empty object first may finish between any two looks of
+/// another one at it.
+#[tokio::test]
+async fn in_place_finish_of_an_empty_upload_may_be_overtaken_at_any_look() {
+    for looks_before in 1..=3 {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path_regex("/up/data$"))
+            .and(header_exists("if-none-match"))
+            .respond_with(ResponseTemplate::new(412))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        for (content, looks) in [(proof(), looks_before), (Bytes::new(), u64::MAX)] {
+            let object = ResponseTemplate::new(200)
+                .insert_header("content-length", content.len())
+                .set_body_bytes(content);
+            Mock::given(|request: &Request| request.url.path().ends_with("/up/data"))
+                .respond_with(object)
+                .up_to_n_times(looks)
+                .mount(&server)
+                .await;
+        }
+
+        let client = Arc::new(S3Backend::try_new(&mock_config(server.uri())).expect("s3 client"));
+        let store = Backend::builder(client).build();
+        let finished = InPlaceUpload::new(&store).finish().await;
+        assert_eq!(finished, Ok(()), "after {looks_before} looks");
+    }
 }
 
 /// A part of a dead request that lands late replaces one of the upload's own,

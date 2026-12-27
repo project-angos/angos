@@ -18,7 +18,10 @@ use tokio::io::AsyncRead;
 use tracing::instrument;
 
 use angos_oci::{Algorithm, Digest, Namespace};
-use angos_storage::{Claim, Error as StorageError, Page, UploadProgress, UploadTarget, paginated};
+use angos_storage::{
+    Claim, Error as StorageError, Page, Taken, UploadProgress, UploadTarget, closing_record,
+    paginated,
+};
 
 use crate::registry::Error;
 use crate::registry::blob_store::BlobStore;
@@ -37,8 +40,8 @@ pub struct InPlaceSession {
     /// Whether the last chunk was below [`BlobStore::min_chunk_size`].
     #[serde(default)]
     short_chunk: bool,
-    /// What the closing request found the bytes to be. From then on a grant may
-    /// name them.
+    /// What the closing request found the bytes to be, once it closed the upload
+    /// for every other one. From then on a grant may name them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<Digest>,
     /// Nothing can be asked of it any more. The sweeper deletes what keeps it
@@ -224,23 +227,58 @@ impl BlobStore {
         })
     }
 
-    /// Make the bytes of upload `id` the blob they are to be.
-    #[instrument(skip(self, progress))]
+    /// Close upload `id` as the blob that `session` names, and never as another
+    /// one: the claim that does it holds the session.
+    #[instrument(skip(self, session))]
+    pub async fn close_in_place(
+        &self,
+        id: BlobId,
+        session: &InPlaceSession,
+    ) -> Result<Taken, Error> {
+        let (key, scratch) = (id.data_path(), id.scratch_dir());
+        let target = UploadTarget {
+            key: &key,
+            scratch: &scratch,
+        };
+        let record = serde_json::to_vec(session)?;
+        let current = || self.is_at(id, &session.progress);
+        Ok(self
+            .object
+            .close_upload(target, &session.progress, &record, &current)
+            .await?)
+    }
+
+    /// The session that closed upload `id`, `None` while no closing request did.
+    /// The stored one may not tell: the server died before it wrote that, or an
+    /// older one landed late.
+    pub async fn closed_session(&self, id: BlobId) -> Result<Option<InPlaceSession>, Error> {
+        let (key, scratch) = (id.data_path(), id.scratch_dir());
+        let target = UploadTarget {
+            key: &key,
+            scratch: &scratch,
+        };
+        let Some(record) = closing_record(self.object.as_ref(), target).await? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&record)
+            .map(Some)
+            .map_err(|e| Error::Corrupt(format!("closed upload session: {e}")))
+    }
+
+    /// Make the bytes of upload `id` the blob that it was `closed` as.
+    #[instrument(skip(self, progress, closed))]
     pub async fn finish_in_place(
         &self,
         id: BlobId,
         progress: &UploadProgress,
+        closed: Taken,
     ) -> Result<(), Error> {
         let (key, scratch) = (id.data_path(), id.scratch_dir());
         let target = UploadTarget {
             key: &key,
             scratch: &scratch,
         };
-        let current = || self.is_at(id, progress);
-        Ok(self
-            .object
-            .finish_upload(target, progress, &current)
-            .await?)
+        Ok(self.object.finish_upload(target, progress, closed).await?)
     }
 
     /// Delete the bytes of upload `id`, unless it went on or was finished

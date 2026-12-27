@@ -16,7 +16,7 @@ pub use memory::MemoryStore;
 
 use crate::{
     BoxedReader, ByteStream, Children, ChildrenPage, Claim, Error, IsCurrent, MultipartUploadPage,
-    ObjectMeta, ObjectStore, Page, UploadProgress, UploadTarget,
+    ObjectMeta, ObjectStore, Page, Taken, UploadProgress, UploadTarget,
 };
 
 /// Single-frame [`ByteStream`] over `body`.
@@ -68,6 +68,9 @@ pub enum StoreOp<'a> {
     AppendUpload {
         key: &'a str,
     },
+    CloseUpload {
+        key: &'a str,
+    },
     FinishUpload {
         key: &'a str,
     },
@@ -108,14 +111,17 @@ impl StoreOp<'_> {
             | StoreOp::WriteUpload { key }
             | StoreOp::CompleteUpload { key }
             | StoreOp::AbortUpload { key }
-            | StoreOp::AppendUpload { key }
             | StoreOp::FinishUpload { key }
-            | StoreOp::CancelUpload { key }
             | StoreOp::DiscardUpload { key } => Some(key),
             StoreOp::DeletePrefix { prefix }
             | StoreOp::List { prefix }
             | StoreOp::ListChildren { prefix } => Some(prefix),
-            StoreOp::Copy { .. } | StoreOp::ListMultipartUploads => None,
+            // The first three claim the upload beside its object.
+            StoreOp::AppendUpload { .. }
+            | StoreOp::CloseUpload { .. }
+            | StoreOp::CancelUpload { .. }
+            | StoreOp::Copy { .. }
+            | StoreOp::ListMultipartUploads => None,
         }
     }
 }
@@ -337,16 +343,31 @@ impl<H: StoreHook> ObjectStore for HookedStore<H> {
             .await
     }
 
+    async fn close_upload(
+        &self,
+        target: UploadTarget<'_>,
+        progress: &UploadProgress,
+        record: &[u8],
+        current: &IsCurrent<'_>,
+    ) -> Result<Taken, Error> {
+        self.hook
+            .before(StoreOp::CloseUpload { key: target.key })
+            .await?;
+        self.inner
+            .close_upload(target, progress, record, current)
+            .await
+    }
+
     async fn finish_upload(
         &self,
         target: UploadTarget<'_>,
         progress: &UploadProgress,
-        current: &IsCurrent<'_>,
+        closed: Taken,
     ) -> Result<(), Error> {
         self.hook
             .before(StoreOp::FinishUpload { key: target.key })
             .await?;
-        self.inner.finish_upload(target, progress, current).await
+        self.inner.finish_upload(target, progress, closed).await
     }
 
     async fn cancel_upload(

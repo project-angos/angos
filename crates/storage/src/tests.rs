@@ -7,7 +7,7 @@ use futures_util::{FutureExt, StreamExt, stream};
 use tokio::time::timeout;
 
 use crate::test_util::frame;
-use crate::{ByteStream, Error, ObjectStore, UploadProgress, UploadTarget, is_finished};
+use crate::{ByteStream, Error, ObjectStore, UploadProgress, UploadTarget, closing_record};
 
 /// One in-place upload under the directory `up`, whose progress goes through
 /// JSON between two calls as a stored session does. A clone is another request
@@ -18,6 +18,8 @@ pub struct InPlaceUpload<'a> {
     pub progress: UploadProgress,
     /// What the last append stored.
     pub session: Arc<Mutex<UploadProgress>>,
+    /// What [`Self::finish`] is to have the object known as.
+    pub name: &'static str,
 }
 
 impl<'a> InPlaceUpload<'a> {
@@ -31,6 +33,7 @@ impl<'a> InPlaceUpload<'a> {
             store,
             progress: UploadProgress::default(),
             session: Arc::default(),
+            name: "blob",
         }
     }
 
@@ -60,10 +63,18 @@ impl<'a> InPlaceUpload<'a> {
         Ok(())
     }
 
+    fn record(&self) -> Vec<u8> {
+        serde_json::to_vec(&(self.name, &self.progress)).unwrap()
+    }
+
     pub async fn finish(&self) -> Result<(), Error> {
         let current = || self.is_current();
+        let closed = self
+            .store
+            .close_upload(Self::TARGET, &self.progress, &self.record(), &current)
+            .await?;
         self.store
-            .finish_upload(Self::TARGET, &self.progress, &current)
+            .finish_upload(Self::TARGET, &self.progress, closed)
             .await
     }
 
@@ -75,8 +86,10 @@ impl<'a> InPlaceUpload<'a> {
         self.store.discard_upload(Self::TARGET).await
     }
 
-    pub async fn is_finished(&self) -> bool {
-        is_finished(self.store, Self::TARGET).await.unwrap()
+    /// Whether this is the request that closed the upload; `None` when none did.
+    pub async fn is_closed_by_it(&self) -> Option<bool> {
+        let record = closing_record(self.store, Self::TARGET).await.unwrap();
+        record.map(|record| record == self.record())
     }
 
     /// The object as readers see it.
@@ -853,21 +866,52 @@ macro_rules! object_store_conformance {
             }
 
             #[tokio::test]
-            async fn in_place_finish_can_be_told_without_the_progress() {
+            async fn in_place_closing_can_be_told_without_the_progress() {
                 for chunks in [&[][..], &[&b"short"[..]], &[b"two ", b"chunks"]] {
                     for finishes in [false, true] {
                         let (store, _guard) = $fixture;
                         let mut upload = InPlaceUpload::new(&store);
                         for chunk in chunks {
                             upload.append(frame(chunk), None).await.unwrap();
-                            assert!(!upload.is_finished().await);
+                            assert_eq!(upload.is_closed_by_it().await, None);
                         }
                         if finishes {
                             upload.finish().await.unwrap();
                         } else {
                             upload.cancel().await.unwrap();
                         }
-                        assert_eq!(upload.is_finished().await, finishes);
+                        assert_eq!(upload.is_closed_by_it().await, finishes.then_some(true));
+                    }
+                }
+            }
+
+            /// Whoever refers to the object does it by the name it was finished
+            /// as, and whoever deletes it looks for references by that alone.
+            #[tokio::test]
+            async fn in_place_upload_is_finished_as_one_thing_only() {
+                for chunks in [&[][..], &[&b"short"[..]], &[b"two ", b"chunks"]] {
+                    for at_once in [false, true] {
+                        let (store, _guard) = $fixture;
+                        let mut upload = InPlaceUpload::new(&store);
+                        for chunk in chunks {
+                            upload.append(frame(chunk), None).await.unwrap();
+                        }
+                        let mut other = upload.clone();
+                        other.name = "another blob";
+                        let ends = if at_once {
+                            join!(upload.finish(), other.finish())
+                        } else {
+                            (upload.finish().await, other.finish().await)
+                        };
+                        let (winner, loser) = match ends {
+                            (Ok(()), Err(Error::UploadConflict)) => (upload, other),
+                            (Err(Error::UploadConflict), Ok(())) if at_once => (other, upload),
+                            ends => panic!("one must win and the other conflict: {ends:?}"),
+                        };
+                        winner.finish().await.unwrap();
+                        assert_eq!(loser.finish().await, Err(Error::UploadConflict));
+                        assert_eq!(winner.is_closed_by_it().await, Some(true));
+                        assert_eq!(winner.object().await, chunks.concat());
                     }
                 }
             }

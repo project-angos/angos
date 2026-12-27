@@ -180,6 +180,7 @@ impl Claim {
 }
 
 /// The claim a request got.
+#[derive(Debug)]
 pub struct Taken {
     pub number: u64,
     /// When its creation was asked for.
