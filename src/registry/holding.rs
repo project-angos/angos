@@ -3,6 +3,7 @@
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures_util::{StreamExt, TryStreamExt};
 use tokio::{join, try_join};
 use tracing::{error, warn};
 
@@ -203,31 +204,43 @@ pub async fn local_blob(
 
 /// A grant of `digest` in any namespace, for a client that proved to have the
 /// bytes or a job that works for them all: `namespace`'s own if that is as good.
-/// One page is enough: missing a grant costs a second copy.
+/// Of the others it takes the first open one, and one page is enough: missing a
+/// grant costs a second copy.
 pub async fn any_grant(
     metadata_store: &MetadataStore,
     namespace: Option<&Namespace>,
     digest: &Digest,
 ) -> Result<Option<(Namespace, Grant)>, Error> {
-    let page = metadata_store
-        .object_store()
-        .list(&digest.own_dir(), LIST_PAGE, None)
-        .await?;
-    let mut listings: Vec<(Namespace, OwnListing)> = Vec::new();
-    for key in &page.items {
-        let Some((holder, entry)) = parse_holder_key::<OwnEntry>(key) else {
-            continue;
-        };
-        // Keys list by namespace.
-        match listings.last_mut() {
-            Some((last, listing)) if *last == holder => listing.insert(&entry),
-            _ => {
-                let mut listing = OwnListing::default();
+    let own = async {
+        match namespace {
+            Some(namespace) => metadata_store.list_own(namespace, digest).await,
+            None => Ok(OwnListing::default()),
+        }
+    };
+    let others = async {
+        let mut listings: Vec<(Namespace, OwnListing)> = Vec::new();
+        let dir = digest.own_dir();
+        let keys = metadata_store.object_store().list_in_order(&dir);
+        let mut keys = keys.take(usize::from(LIST_PAGE));
+        while let Some(key) = keys.try_next().await? {
+            let Some((holder, entry)) = parse_holder_key::<OwnEntry>(&key) else {
+                continue;
+            };
+            // Keys list by namespace, and the markers of a grant before it.
+            if listings.last().is_none_or(|(last, _)| *last != holder) {
+                listings.push((holder, OwnListing::default()));
+            }
+            if let Some((_, listing)) = listings.last_mut() {
                 listing.insert(&entry);
-                listings.push((holder, listing));
+                if open_grant(listing).is_some() {
+                    break;
+                }
             }
         }
-    }
+        Ok(listings)
+    };
+    let (own, mut listings) = try_join!(own, others)?;
+    listings.extend(namespace.map(|namespace| (namespace.clone(), own)));
     Ok(listings
         .into_iter()
         .filter_map(|(holder, listing)| Some((holder, listing.grants().into_iter().next()?)))
@@ -1051,6 +1064,9 @@ mod tests {
             assert_eq!(found().await, Some(open));
             // One of its own spares the namespace a second one.
             let own = owner.grant(Placement::Digest).await;
+            assert_eq!(found().await, Some(own));
+            // However many others list before it.
+            Holder::new(case, "first").grant(Placement::Digest).await;
             assert_eq!(found().await, Some(own));
         })
         .await;
