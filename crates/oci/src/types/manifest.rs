@@ -247,7 +247,7 @@ mod tests {
     }
 
     fn media_type(value: &str) -> MediaType {
-        MediaType::new(value).unwrap()
+        MediaType::try_new(value).unwrap()
     }
 
     fn demo_manifest() -> Manifest {
@@ -775,7 +775,7 @@ mod tests {
                 layers: layers
                     .into_iter()
                     .map(|annotations| Descriptor {
-                        media_type: MediaType::new(MEDIA_TYPE_CONFIG).unwrap(),
+                        media_type: MediaType::try_new(MEDIA_TYPE_CONFIG).unwrap(),
                         digest: valid_digest(),
                         size: 1,
                         annotations,

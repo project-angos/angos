@@ -53,7 +53,7 @@ impl GateStore {
                         .unwrap_or_else(|_| "us-east-1".to_string()),
                     ..BackendConfig::default()
                 };
-                let client = S3Client::new(&config)?;
+                let client = S3Client::try_new(&config)?;
                 Arc::new(S3Store::builder(Arc::new(client)).build())
             }
             other => {

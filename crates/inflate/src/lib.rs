@@ -121,7 +121,7 @@ struct Huffman {
 }
 
 impl Huffman {
-    fn new(lengths: &[u8]) -> io::Result<Self> {
+    fn try_new(lengths: &[u8]) -> io::Result<Self> {
         let mut counts = [0u16; MAX_CODE_BITS + 1];
         for &length in lengths {
             counts[usize::from(length)] += 1;
@@ -422,8 +422,8 @@ impl Block {
         literals[144..256].fill(9);
         literals[256..280].fill(7);
         Ok(Self {
-            literals: Huffman::new(&literals)?,
-            distances: Huffman::new(&[5u8; 30])?,
+            literals: Huffman::try_new(&literals)?,
+            distances: Huffman::try_new(&[5u8; 30])?,
         })
     }
 }
@@ -458,7 +458,7 @@ impl<R: Read> Inflater<R> {
     ///
     /// Never in practice: allocating the 64 KiB ring and building the fixed
     /// codes are all that can fail, and the stream itself is read lazily.
-    pub fn new(input: R, checkpoint_every: u64) -> io::Result<Self> {
+    pub fn try_new(input: R, checkpoint_every: u64) -> io::Result<Self> {
         // Built on the heap: a 64 KiB array would land on the stack first.
         let ring = vec![0u8; RING]
             .into_boxed_slice()
@@ -484,9 +484,9 @@ impl<R: Read> Inflater<R> {
     ///
     /// # Errors
     ///
-    /// As [`Inflater::new`].
+    /// As [`Inflater::try_new`].
     pub fn resume(input: R, checkpoint: &Checkpoint) -> io::Result<Self> {
-        let mut inflater = Self::new(input, u64::MAX)?;
+        let mut inflater = Self::try_new(input, u64::MAX)?;
         inflater.bits.consumed = checkpoint.in_offset;
         inflater.pos = checkpoint.out_offset;
         inflater.served = checkpoint.out_offset;
@@ -626,7 +626,7 @@ impl<R: Read> Inflater<R> {
         for &index in &CODE_LENGTH_ORDER[..hclen] {
             code_lengths[index] = u8::try_from(self.bits.take(3)?).unwrap_or(u8::MAX);
         }
-        let code_length_code = Huffman::new(&code_lengths)?;
+        let code_length_code = Huffman::try_new(&code_lengths)?;
         let mut lengths = vec![0u8; hlit + hdist];
         let mut i = 0;
         while i < lengths.len() {
@@ -666,8 +666,8 @@ impl<R: Read> Inflater<R> {
             return Err(invalid("block has no end-of-block code"));
         }
         self.block = Some(Arc::new(Block {
-            literals: Huffman::new(&lengths[..hlit])?,
-            distances: Huffman::new(&lengths[hlit..])?,
+            literals: Huffman::try_new(&lengths[..hlit])?,
+            distances: Huffman::try_new(&lengths[hlit..])?,
         }));
         Ok(())
     }
@@ -899,7 +899,7 @@ mod tests {
     }
 
     fn inflate_all(compressed: &[u8], every: u64) -> (Vec<u8>, Vec<Checkpoint>) {
-        let mut inflater = Inflater::new(Cursor::new(compressed), every).unwrap();
+        let mut inflater = Inflater::try_new(Cursor::new(compressed), every).unwrap();
         let mut out = Vec::new();
         inflater.read_to_end(&mut out).unwrap();
         (out, inflater.take_checkpoints(1).unwrap_or_default())
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn skip_lands_on_the_offset() {
         let data = sample(300_000);
-        let mut inflater = Inflater::new(Cursor::new(gzip(&data, 6)), u64::MAX).unwrap();
+        let mut inflater = Inflater::try_new(Cursor::new(gzip(&data, 6)), u64::MAX).unwrap();
         inflater.skip(123_456).unwrap();
         let mut chunk = vec![0u8; 1000];
         inflater.read_exact(&mut chunk).unwrap();
@@ -978,7 +978,7 @@ mod tests {
     fn a_truncated_stream_is_an_error_not_a_hang() {
         let compressed = gzip(&sample(100_000), 6);
         let mut inflater =
-            Inflater::new(Cursor::new(&compressed[..compressed.len() / 2]), u64::MAX).unwrap();
+            Inflater::try_new(Cursor::new(&compressed[..compressed.len() / 2]), u64::MAX).unwrap();
         let mut out = Vec::new();
         assert!(inflater.read_to_end(&mut out).is_err());
     }

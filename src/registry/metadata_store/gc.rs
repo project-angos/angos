@@ -299,7 +299,7 @@ mod tests {
     async fn collector_never_reclaims_a_referenced_blob() {
         let case = FSRegistryTestCase::new();
         let store = case.metadata_store();
-        let namespace = Namespace::new("gc-referenced").unwrap();
+        let namespace = Namespace::try_new("gc-referenced").unwrap();
         let digest = put_blob_direct(&case.blob_store(), b"gc-referenced-bytes").await;
         store
             .insert_reference(&namespace, &digest, &LinkKind::Blob(digest.clone()))
@@ -538,7 +538,7 @@ mod tests {
     async fn a_guarded_grant_fails_closed_while_a_run_covers_present_bytes() {
         let case = FSRegistryTestCase::new();
         let store = case.metadata_store();
-        let namespace = Namespace::new("gc-blocked-grant").unwrap();
+        let namespace = Namespace::try_new("gc-blocked-grant").unwrap();
         let digest = put_blob_direct(&case.blob_store(), b"gc-blocked-grant-bytes").await;
 
         let claim = store.gc_claim(&digest, &digest).await.unwrap();
@@ -572,7 +572,7 @@ mod tests {
     #[tokio::test]
     async fn a_guarded_grant_never_returns_a_reclaimed_blob() {
         let case = FSRegistryTestCase::new();
-        let namespace = Namespace::new("gc-mount").unwrap();
+        let namespace = Namespace::try_new("gc-mount").unwrap();
         let digest = put_blob_direct(&case.blob_store(), b"gc-mount-bytes").await;
 
         // The sweep wins the race.
@@ -599,10 +599,10 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
         let store = case.metadata_store();
-        let namespace = Namespace::new("test-repo/torn-push").unwrap();
+        let namespace = Namespace::try_new("test-repo/torn-push").unwrap();
 
         let config_digest = upload_blob(registry, &namespace, br#"{"torn":true}"#).await;
-        let media_type = MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap();
+        let media_type = MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap();
         let content = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": media_type,
@@ -617,7 +617,7 @@ mod tests {
         let digest = put_manifest_direct(
             registry,
             &namespace,
-            &Reference::Tag(Tag::new("latest").unwrap()),
+            &Reference::Tag(Tag::try_new("latest").unwrap()),
             Some(&media_type),
             &content,
         )
@@ -628,12 +628,12 @@ mod tests {
         // Rewind wave D.
         store
             .object_store()
-            .delete_prefix(&namespace.tag_entry_dir(&Tag::new("latest").unwrap()))
+            .delete_prefix(&namespace.tag_entry_dir(&Tag::try_new("latest").unwrap()))
             .await
             .unwrap();
         assert!(
             store
-                .read_link(&namespace, &LinkKind::Tag(Tag::new("latest").unwrap()))
+                .read_link(&namespace, &LinkKind::Tag(Tag::try_new("latest").unwrap()))
                 .await
                 .is_err(),
             "without its wave-D entry the tag must read as absent"
@@ -669,10 +669,10 @@ mod tests {
         let case = FSRegistryTestCase::new();
         let registry = case.registry();
         let store = case.metadata_store();
-        let namespace = Namespace::new("gc-writer-push").unwrap();
+        let namespace = Namespace::try_new("gc-writer-push").unwrap();
 
         let config_digest = upload_blob(registry, &namespace, br#"{"gc":true}"#).await;
-        let media_type = MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap();
+        let media_type = MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap();
         let content = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": media_type,
@@ -684,7 +684,7 @@ mod tests {
             "layers": []
         }))
         .unwrap();
-        let reference = Reference::Tag(Tag::new("latest").unwrap());
+        let reference = Reference::Tag(Tag::try_new("latest").unwrap());
 
         let claim = store
             .gc_claim(&config_digest, &config_digest)
@@ -727,7 +727,7 @@ mod tests {
             case.metadata_store().object_store().clone(),
             Settings::default(),
         );
-        let namespace = Namespace::new("gc-repush").unwrap();
+        let namespace = Namespace::try_new("gc-repush").unwrap();
         let digest = Digest::sha256_of_bytes(b"gc-repushed-manifest");
         let link = LinkKind::Digest(digest.clone());
         let pins = [(digest.clone(), link.clone())];

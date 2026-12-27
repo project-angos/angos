@@ -241,7 +241,7 @@ mod tests {
     #[tokio::test]
     async fn the_default_decides_an_unreported_image() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let image = seed_image(&stack, &namespace).await;
 
         let checker = build_checker(
@@ -275,7 +275,7 @@ mod tests {
     #[tokio::test]
     async fn the_rules_decide_when_a_reported_image_is_scanned_again() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let image = seed_image(&stack, &namespace).await;
         seed_report(&stack, &namespace, &image, Utc::now() - TimeDelta::hours(3)).await;
         let due = || scanning_repository(None, &["image.scanned_at < now() - hours(2)"]);
@@ -317,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn rules_select_by_tag() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let image = seed_image(&stack, &namespace).await;
         seed_report(&stack, &namespace, &image, Utc::now() - TimeDelta::days(2)).await;
 
@@ -337,7 +337,7 @@ mod tests {
     #[tokio::test]
     async fn a_walk_enqueues_the_due_scans_once() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let image = seed_image(&stack, &namespace).await;
         stack.metadata_store.index_namespace(&namespace).await;
         seed_report(&stack, &namespace, &image, Utc::now() - TimeDelta::days(2)).await;

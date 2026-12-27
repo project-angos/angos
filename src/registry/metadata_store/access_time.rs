@@ -204,9 +204,9 @@ mod tests {
         let newer = DateTime::from_timestamp_millis(2_000_000).unwrap();
 
         let entry_name = |at, client| {
-            Namespace::new("atime-grammar")
+            Namespace::try_new("atime-grammar")
                 .unwrap()
-                .atime_entry_path(&LinkKind::Tag(Tag::new("v1").unwrap()), at, client)
+                .atime_entry_path(&LinkKind::Tag(Tag::try_new("v1").unwrap()), at, client)
                 .unwrap()
                 .rsplit_once('/')
                 .unwrap()
@@ -227,8 +227,8 @@ mod tests {
     #[test]
     fn same_millisecond_stamps_from_distinct_clients_do_not_collide() {
         let at = DateTime::from_timestamp_millis(1_000_000).unwrap();
-        let namespace = Namespace::new("atime-grammar").unwrap();
-        let link = LinkKind::Tag(Tag::new("v1").unwrap());
+        let namespace = Namespace::try_new("atime-grammar").unwrap();
+        let link = LinkKind::Tag(Tag::try_new("v1").unwrap());
         assert_ne!(
             namespace.atime_entry_path(&link, at, "alice"),
             namespace.atime_entry_path(&link, at, "bob")
@@ -254,8 +254,8 @@ mod tests {
     async fn a_pull_stamps_an_entry_carrying_the_client_and_newest_wins() {
         let test_case = FSRegistryTestCase::new();
         let backend = test_case.metadata_store();
-        let namespace = Namespace::new("audit-entry-ns").unwrap();
-        let tag_name = Tag::new("v1").unwrap();
+        let namespace = Namespace::try_new("audit-entry-ns").unwrap();
+        let tag_name = Tag::try_new("v1").unwrap();
         let tag = LinkKind::Tag(tag_name.clone());
 
         backend

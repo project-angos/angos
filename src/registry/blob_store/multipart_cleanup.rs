@@ -57,7 +57,7 @@ impl BlobStore {
                     return None;
                 }
                 let (namespace, session_id) = parse_upload_key(&upload.key)?;
-                let namespace = Namespace::new(namespace).ok()?;
+                let namespace = Namespace::try_new(namespace).ok()?;
                 // A key naming no session was never opened by angos, so it is
                 // not ours to abort.
                 let session_id: UploadSessionId = session_id.parse().ok()?;
@@ -256,7 +256,7 @@ mod tests {
             ),
             (StorageError::NotFound, true),
         ] {
-            let key = Namespace::new("test-repo")
+            let key = Namespace::try_new("test-repo")
                 .unwrap()
                 .upload_path(&UploadSessionId::generate());
             let store = BlobStore::new(

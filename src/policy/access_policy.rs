@@ -212,7 +212,7 @@ mod tests {
     /// need `has(request.from)`.
     #[test]
     fn cross_repo_mount_is_gated_separately() {
-        let target = Namespace::new("team/app").unwrap();
+        let target = Namespace::try_new("team/app").unwrap();
         let digest = Digest::try_from(
             "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
@@ -220,7 +220,7 @@ mod tests {
         let mount = |from: Option<&str>| Action::MountBlob {
             namespace: target.clone(),
             digest: digest.clone(),
-            from: from.map(|from| Namespace::new(from).unwrap()),
+            from: from.map(|from| Namespace::try_new(from).unwrap()),
         };
         let upload = Action::StartUpload {
             namespace: target.clone(),
@@ -282,8 +282,8 @@ mod tests {
     #[test]
     fn reference_is_a_string_in_the_policy_context() {
         let action = Action::GetManifest {
-            namespace: Namespace::new("team/app").unwrap(),
-            reference: Reference::Tag(Tag::new("latest").unwrap()),
+            namespace: Namespace::try_new("team/app").unwrap(),
+            reference: Reference::Tag(Tag::try_new("latest").unwrap()),
         };
         let policy = policy(AccessMode::Deny, &["request.reference == 'latest'"]);
         assert_eq!(

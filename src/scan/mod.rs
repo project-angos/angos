@@ -89,7 +89,7 @@ pub struct ScanImagePayload {
 /// A scan job keyed on `scan.{namespace}:{digest}`, so pending scans of one
 /// image coalesce however many pushes name it.
 pub fn build_envelope(payload: &ScanImagePayload) -> Result<JobEnvelope, Error> {
-    JobEnvelope::new(
+    JobEnvelope::try_new(
         Queue::Scan,
         SCAN_IMAGE_KIND,
         &format!("{}.{}:{}", Queue::Scan, payload.namespace, payload.digest),

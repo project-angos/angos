@@ -320,7 +320,7 @@ impl JobEnvelope {
     ///
     /// Returns an [`Error`] when `lock_key` is invalid or the payload cannot be
     /// serialized.
-    pub fn new<P: Serialize>(
+    pub fn try_new<P: Serialize>(
         queue: Queue,
         kind: &str,
         lock_key: &str,

@@ -42,7 +42,7 @@ impl RepositoryResolver {
     ///
     /// Returns [`OverlapError`] for the first pair of repositories found that
     /// cannot be told apart.
-    pub fn new(repositories: Arc<HashMap<String, Repository>>) -> Result<Self, OverlapError> {
+    pub fn try_new(repositories: Arc<HashMap<String, Repository>>) -> Result<Self, OverlapError> {
         // Each key paired with the `ns` it mirrors, so the checks below need no
         // lookup back into the map.
         let entries: Vec<(&str, Option<&str>)> = repositories
@@ -134,7 +134,7 @@ mod tests {
 
     fn repo(name: &str) -> Repository {
         Repository {
-            name: Namespace::new(name).unwrap(),
+            name: Namespace::try_new(name).unwrap(),
             namespace: None,
             upstreams: Vec::new(),
             replication: Vec::new(),
@@ -151,7 +151,7 @@ mod tests {
         for (key, name) in pairs {
             map.insert(key.to_string(), repo(name));
         }
-        RepositoryResolver::new(Arc::new(map))
+        RepositoryResolver::try_new(Arc::new(map))
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
             ("docker-hub".to_string(), mirror),
             ("hub-mirror".to_string(), second),
         ]));
-        let error = RepositoryResolver::new(repositories)
+        let error = RepositoryResolver::try_new(repositories)
             .expect_err("two repositories mirroring docker.io must be refused");
 
         let message = error.to_string();
@@ -199,7 +199,7 @@ mod tests {
             ("docker-hub".to_string(), mirror),
             ("internal".to_string(), repo("internal")),
         ]));
-        let resolver = RepositoryResolver::new(repositories).unwrap();
+        let resolver = RepositoryResolver::try_new(repositories).unwrap();
 
         for ns in ["docker.io", "Docker.IO", "DOCKER.IO"] {
             assert_eq!(

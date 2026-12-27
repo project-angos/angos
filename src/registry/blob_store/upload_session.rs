@@ -172,7 +172,8 @@ impl BlobStore {
             // surfaced, as the tag walk does for tags: scrub reports and
             // reclaims such directories, so the drop is silent.
             if is_namespace
-                && let Ok(namespace) = Namespace::new(prefix.strip_suffix('/').unwrap_or(&prefix))
+                && let Ok(namespace) =
+                    Namespace::try_new(prefix.strip_suffix('/').unwrap_or(&prefix))
             {
                 namespaces.push(namespace);
             }

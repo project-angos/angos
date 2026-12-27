@@ -119,7 +119,7 @@ pub struct TlsConnector {
 }
 
 impl TlsConnector {
-    pub fn new(tls_config: &ServerTlsConfig) -> Result<Self, Error> {
+    pub fn try_new(tls_config: &ServerTlsConfig) -> Result<Self, Error> {
         Ok(Self {
             tls_acceptor: ArcSwap::from_pointee(build_tls_acceptor(tls_config)?),
         })
@@ -174,8 +174,8 @@ impl Connector for TlsConnector {
 pub type TlsListener = Listener<TlsConnector>;
 
 impl TlsListener {
-    pub fn new(config: &TlsListenerConfig, context: ServerContext) -> Result<Self, Error> {
-        let connector = TlsConnector::new(&config.tls)?;
+    pub fn try_new(config: &TlsListenerConfig, context: ServerContext) -> Result<Self, Error> {
+        let connector = TlsConnector::try_new(&config.tls)?;
         Ok(Self::build(&config.base, connector, context))
     }
 

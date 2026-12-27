@@ -88,7 +88,7 @@ mod tests {
 
     fn descriptor() -> Descriptor {
         Descriptor {
-            media_type: MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap(),
+            media_type: MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap(),
             digest: Digest::from_str(&format!("sha256:{}", "a".repeat(64))).unwrap(),
             size: 1,
             annotations: HashMap::new(),

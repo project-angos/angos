@@ -622,7 +622,7 @@ async fn the_job_indexes_a_stored_layer_once() {
 #[tokio::test]
 async fn a_layer_indexing_cannot_walk_is_refused_until_forced() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let config = owned_layer(&stack, &namespace, br#"{"os":"linux"}"#.to_vec()).await;
     let error = indexer(&stack).index(&config, false).await.unwrap_err();
     assert!(matches!(error, JobError::Terminal(_)), "{error}");
@@ -689,7 +689,7 @@ async fn a_storage_failure_while_indexing_is_retried() {
 #[tokio::test]
 async fn the_endpoints_index_on_demand_and_serve_a_file() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = put_layer(&stack, gzip(&layer_tar(16))).await;
     let (registry, job_store) = apps_registry(&stack);
     let entries = |namespace: &Namespace| {
@@ -777,7 +777,7 @@ async fn the_endpoints_index_on_demand_and_serve_a_file() {
 #[tokio::test]
 async fn the_listing_is_served_as_indexing_stored_it() {
     for_each_backend(async |case: &dyn RegistryTestCase| {
-        let namespace = Namespace::new("test-repo").unwrap();
+        let namespace = Namespace::try_new("test-repo").unwrap();
         let layer = gzip(&layer_tar(16));
         let digest = Digest::sha256_of_bytes(&layer);
         let metadata_store = case.metadata_store();
@@ -836,7 +836,7 @@ async fn the_listing_is_served_as_indexing_stored_it() {
 #[tokio::test]
 async fn an_older_listing_is_served_and_walked_again() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     let handler = indexer(&stack);
     handler.index(&digest, false).await.unwrap();
@@ -908,7 +908,7 @@ async fn an_older_listing_is_served_and_walked_again() {
 #[tokio::test]
 async fn the_file_endpoint_serves_a_range() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(6 * 1024 * 1024))).await;
     indexer(&stack).index(&digest, false).await.unwrap();
     // Without its chunk the read would still succeed, decoding from the start.
@@ -964,7 +964,7 @@ async fn the_file_endpoint_serves_a_range() {
 #[tokio::test]
 async fn the_file_endpoint_serves_a_script_as_text() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     indexer(&stack).index(&digest, false).await.unwrap();
     let mut entries = stack.metadata_store.read_entries(&digest, 0).await.unwrap();
@@ -997,7 +997,7 @@ async fn the_file_endpoint_serves_a_script_as_text() {
 #[tokio::test]
 async fn a_file_far_past_its_checkpoint_is_refused() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(16))).await;
     indexer(&stack).index(&digest, false).await.unwrap();
     // The listing of a layer whose first 64 MiB deflate as one block.
@@ -1028,7 +1028,7 @@ async fn a_file_far_past_its_checkpoint_is_refused() {
 #[tokio::test(start_paused = true)]
 async fn a_stalled_reader_gives_its_decode_up() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let size = 1024 * 1024;
     let digest = owned_layer(&stack, &namespace, gzip(&layer_tar(size))).await;
     indexer(&stack).index(&digest, false).await.unwrap();
@@ -1059,7 +1059,7 @@ async fn a_stalled_reader_gives_its_decode_up() {
 #[tokio::test]
 async fn a_file_is_found_across_entry_chunks() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let mut builder = Builder::new(Vec::new());
     for index in 0..5000 {
         let body = format!("file {index}\n");
@@ -1261,7 +1261,7 @@ fn pem_blocks_decode_certificates_and_name_the_rest() {
 #[tokio::test]
 async fn details_describe_binaries_and_certificates() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let mut builder = Builder::new(Vec::new());
     let files: [(&str, &[u8]); 3] = [
         ("usr/bin/app", &elf_binary(128 * 1024, 100 * 1024)),
@@ -1312,7 +1312,7 @@ async fn details_describe_binaries_and_certificates() {
 #[tokio::test]
 async fn a_push_enqueues_an_index_job_per_tar_layer_of_an_indexing_repository() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let (_, config, layer) =
         seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
     let job_store = Arc::new(JobStore::new(
@@ -1382,7 +1382,7 @@ async fn mirror_registry(
         ..Default::default()
     };
     let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-    let repository = Repository::new(
+    let repository = Repository::try_new(
         "mirror",
         &config,
         &cache_backend,
@@ -1407,7 +1407,7 @@ async fn mirror_registry(
 #[tokio::test]
 async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("mirror/app").unwrap();
+    let namespace = Namespace::try_new("mirror/app").unwrap();
     let digest = Digest::sha256_of_bytes(b"never fetched");
     let upstream = MockServer::start().await;
     Mock::given(method("HEAD"))
@@ -1470,7 +1470,7 @@ async fn the_entries_endpoint_fills_the_cache_of_a_pull_through_layer() {
 #[tokio::test]
 async fn a_pull_through_layer_is_not_indexed_on_demand_without_an_index_policy() {
     for_each_backend(async |case: &dyn RegistryTestCase| {
-        let namespace = Namespace::new("mirror/app").unwrap();
+        let namespace = Namespace::try_new("mirror/app").unwrap();
         let (blob_store, metadata_store) = (case.blob_store(), case.metadata_store());
         let layer = gzip(&layer_tar(16));
         let digest = Digest::sha256_of_bytes(&layer);

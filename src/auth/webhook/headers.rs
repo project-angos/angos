@@ -128,8 +128,8 @@ mod tests {
 
     fn get_manifest(tag: &str) -> Action {
         Action::GetManifest {
-            namespace: Namespace::new("library/nginx").unwrap(),
-            reference: Reference::Tag(Tag::new(tag).unwrap()),
+            namespace: Namespace::try_new("library/nginx").unwrap(),
+            reference: Reference::Tag(Tag::try_new(tag).unwrap()),
         }
     }
 
