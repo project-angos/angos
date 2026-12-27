@@ -3,6 +3,7 @@ use std::str::FromStr;
 
 use http::header::{HeaderValue, InvalidHeaderValue};
 use serde::{Deserialize, Serialize, Serializer};
+use sha2::digest::Output;
 use sha2::{Digest as Sha2Digest, Sha256, Sha512};
 
 use crate::types::Error;
@@ -130,19 +131,28 @@ impl Digest {
         Self::with_algorithm(Algorithm::Sha256, hash)
     }
 
-    /// Build a digest from a hasher's finalized raw bytes. Infallible: a
-    /// finalize always yields the algorithm's exact length.
-    pub fn from_finalized(algorithm: Algorithm, raw: impl AsRef<[u8]>) -> Self {
+    /// Builds a digest from a finalized sha256 hasher.
+    #[must_use]
+    pub fn from_sha256(output: Output<Sha256>) -> Self {
         Digest {
-            algorithm,
-            hash: hex::encode(raw).into(),
+            algorithm: Algorithm::Sha256,
+            hash: hex::encode(output).into(),
+        }
+    }
+
+    /// Builds a digest from a finalized sha512 hasher.
+    #[must_use]
+    pub fn from_sha512(output: Output<Sha512>) -> Self {
+        Digest {
+            algorithm: Algorithm::Sha512,
+            hash: hex::encode(output).into(),
         }
     }
 
     pub fn from_bytes(algorithm: Algorithm, bytes: impl AsRef<[u8]>) -> Self {
         match algorithm {
-            Algorithm::Sha256 => Self::from_finalized(algorithm, Sha256::digest(bytes)),
-            Algorithm::Sha512 => Self::from_finalized(algorithm, Sha512::digest(bytes)),
+            Algorithm::Sha256 => Self::from_sha256(Sha256::digest(bytes)),
+            Algorithm::Sha512 => Self::from_sha512(Sha512::digest(bytes)),
         }
     }
 
