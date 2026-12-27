@@ -343,18 +343,12 @@ rules = [
 
 ### High Memory Usage
 
-**Solutions**:
-1. Reduce concurrent requests:
-   ```toml
-   [global]
-   max_concurrent_requests = 4
-   ```
+**Solution**: for S3, reduce the part size:
 
-2. For S3, adjust chunk sizes:
-   ```toml
-   [blob_store.s3]
-   multipart_part_size = "10MiB"
-   ```
+```toml
+[blob_store.s3]
+multipart_part_size = "10MiB"
+```
 
 ### Slow Responses
 

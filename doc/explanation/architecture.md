@@ -235,7 +235,7 @@ These require restart:
 ### Async Runtime
 
 Built on Tokio with configurable parallelism:
-- `max_concurrent_requests`: HTTP request limit
+- `max_concurrent_requests`: Tokio worker threads
 - `max_concurrent_cache_jobs`: Background cache operations
 
 ### Write Coordination

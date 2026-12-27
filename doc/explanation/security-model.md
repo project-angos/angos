@@ -72,7 +72,8 @@ sequenceDiagram
 Between clients and registry:
 - TLS encryption (required for production)
 - Authentication credentials
-- Rate limiting via concurrency control
+- A 30-second limit on receiving a request's headers
+- A one-second floor on every rejected password (see [Password Storage](#password-storage))
 
 ### Internal Boundary
 
