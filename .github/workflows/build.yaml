@@ -655,18 +655,12 @@ jobs:
       - name: Dump logs
         if: always()
         run: |
-          for c in conformance-${{ matrix.variant }}-backend angos-push angos-push-split angos-cache angos-scan angos-repl-a angos-repl-b; do
+          # The containers go with the runner. Removing one that wrote gigabytes
+          # waits until the disk has them.
+          for c in conformance-${{ matrix.variant }}-backend angos-push angos-push-split angos-cache angos-scan angos-repl-a angos-repl-b rustfs; do
             if docker inspect "$c" >/dev/null 2>&1; then
               echo "===== $c ====="
               docker logs "$c" || true
-              docker rm -f "$c" >/dev/null 2>&1 || true
-            fi
-          done
-
-          for svc in rustfs; do
-            if docker inspect "$svc" >/dev/null 2>&1; then
-              docker logs "$svc" || true
-              docker stop "$svc" || true
             fi
           done
 
