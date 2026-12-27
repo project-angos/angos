@@ -28,10 +28,10 @@ use angos_oci::{
 };
 use angos_oci_client::RegistryClient;
 use angos_oci_service::{ManifestGet, ManifestWritten};
-use angos_s3_client::Backend as S3HttpBackend;
 use angos_s3_client::test_util::{
     TEST_ACCESS_KEY, TEST_BUCKET, TEST_REGION, TEST_SECRET_KEY, test_endpoint,
 };
+use angos_s3_client::{Backend as S3HttpBackend, TransportConfig};
 use angos_secret::Secret;
 use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 use angos_storage::s3::Backend as StorageS3Backend;
@@ -633,9 +633,12 @@ impl S3RegistryTestCase {
         let s3_config = S3BackendConfig {
             connection: blob_connection,
             transport: TransportFields {
-                multipart_copy_threshold: ByteSize::mib(5),
-                multipart_copy_chunk_size: ByteSize::mib(5),
-                multipart_part_size: ByteSize::mib(5),
+                client: TransportConfig {
+                    multipart_copy_threshold: ByteSize::mib(5),
+                    multipart_copy_chunk_size: ByteSize::mib(5),
+                    multipart_part_size: ByteSize::mib(5),
+                    ..TransportConfig::default()
+                },
                 ..TransportFields::default()
             },
         };

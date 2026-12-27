@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use angos_s3_client::test_util::{integration_config, mock_config};
 use angos_s3_client::{
-    Backend as S3Backend, BackendConfig as S3Config, Error as S3Error, UploadedPart,
+    Backend as S3Backend, BackendConfig as S3Config, Error as S3Error, TransportConfig,
+    UploadedPart,
 };
 use bytes::Bytes;
 use bytesize::ByteSize;
@@ -31,9 +32,12 @@ fn backend() -> Backend {
 
 fn backend_with(uniform_parts: bool, part_size: u64) -> Backend {
     let config = S3Config {
-        multipart_copy_threshold: ByteSize::mib(5),
-        multipart_copy_chunk_size: ByteSize::mib(5),
-        multipart_part_size: ByteSize(part_size),
+        transport: TransportConfig {
+            multipart_copy_threshold: ByteSize::mib(5),
+            multipart_copy_chunk_size: ByteSize::mib(5),
+            multipart_part_size: ByteSize(part_size),
+            ..TransportConfig::default()
+        },
         ..integration_config(format!("storage-s3-tests/{}", Uuid::new_v4()))
     };
     let client = Arc::new(S3Backend::try_new(&config).expect("s3 client"));

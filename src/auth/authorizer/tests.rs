@@ -12,7 +12,6 @@ use angos_oci::{Digest, Namespace, Reference, Tag};
 
 use super::*;
 use crate::auth::Error as AuthError;
-use crate::command::bootstrap;
 use crate::configuration::Configuration;
 use crate::identity::{AuthMethod, ClientCertificate, OidcClaims};
 use crate::registry::metadata_store::{MetadataStore, Settings};
@@ -213,9 +212,11 @@ const PULL_THROUGH: &str = r#"
 async fn create_pull_through_registry(config: &Configuration) -> Arc<Registry> {
     let blob_backend = Arc::new(config.blob_store.build_backend().unwrap());
     let auth_cache = config.cache.to_backend().unwrap();
-    let storage_config = config.resolve_registry_storage();
-    let handles = bootstrap::build_object_store(&storage_config).unwrap();
-    let metadata_store = Arc::new(MetadataStore::new(handles, Settings::default()));
+    let metadata_backend = config.resolve_registry_storage().build_backend().unwrap();
+    let metadata_store = Arc::new(MetadataStore::new(
+        metadata_backend.object_store().clone(),
+        Settings::default(),
+    ));
 
     let mut repositories_map = HashMap::new();
     for (name, repo_config) in &config.repository {

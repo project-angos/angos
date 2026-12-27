@@ -1,18 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tracing::info;
-
 use angos_cache::{Cache, Error as CacheError};
-use angos_s3_client::Error as S3Error;
-use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::configuration::{Configuration, GlobalConfig};
 use crate::event_webhook::Error as EventWebhookError;
 use crate::event_webhook::dispatcher::EventDispatcher;
 use crate::jobs::store::{Error as JobStoreError, JobStore};
 use crate::policy::ImagePolicy;
-use crate::registry::blob_store::{BlobStore, BlobStoreConfig};
+use crate::registry::blob_store::BlobStore;
 use crate::registry::metadata_store::{MetadataStore, Settings};
 use crate::registry::repository_resolver::{OverlapError, RepositoryResolver};
 use crate::registry::{
@@ -21,8 +17,6 @@ use crate::registry::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("storage backend failed: {0}")]
-    StorageBackend(String),
     #[error("failed to initialize cache: {0}")]
     Cache(#[from] CacheError),
     #[error("failed to initialize repository '{name}': {source}")]
@@ -38,32 +32,6 @@ pub enum Error {
     EventWebhook(#[from] EventWebhookError),
     #[error("failed to initialize registry: {0}")]
     Registry(#[from] RegistryError),
-}
-
-impl From<StorageError> for Error {
-    fn from(e: StorageError) -> Self {
-        Error::StorageBackend(e.to_string())
-    }
-}
-
-impl From<S3Error> for Error {
-    fn from(e: S3Error) -> Self {
-        Error::StorageBackend(e.to_string())
-    }
-}
-
-/// Build the object store shared by the metadata store and the job store.
-pub fn build_object_store(config: &BlobStoreConfig) -> Result<Arc<dyn ObjectStore>, Error> {
-    Ok(match config {
-        BlobStoreConfig::FS(config) => {
-            info!("Using filesystem storage backend");
-            Arc::new(config.build())
-        }
-        BlobStoreConfig::S3(config) => {
-            info!("Using S3 storage backend");
-            Arc::new(config.build()?)
-        }
-    })
 }
 
 /// The storage and repository handles every command boots with.
@@ -94,7 +62,11 @@ pub async fn build_context(
             .with_max_manifest_size_bytes(global.max_manifest_size_bytes()),
     );
     let metadata_store = Arc::new(MetadataStore::new(
-        build_object_store(&config.resolve_registry_storage())?,
+        config
+            .resolve_registry_storage()
+            .build_backend()?
+            .object_store()
+            .clone(),
         Settings {
             namespace_walk_concurrency: global.namespace_walk_concurrency,
             reference_write_concurrency: global.reference_write_concurrency,

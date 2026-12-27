@@ -303,7 +303,7 @@ impl S3Client {
         // download. It also runs while a request body is being sent, so an
         // upload paced by the pushing client gets a client without it.
         let http = http_client(Some(Duration::from_secs(
-            config.operation_attempt_timeout_secs,
+            config.transport.operation_attempt_timeout_secs,
         )))?;
         let streaming_http = http_client(None)?;
 
@@ -317,9 +317,11 @@ impl S3Client {
             access_key_id: config.access_key_id.clone(),
             secret_key: config.secret_key.clone(),
             region: config.region.clone(),
-            operation_timeout: Duration::from_secs(config.operation_timeout_secs),
-            operation_attempt_timeout: Duration::from_secs(config.operation_attempt_timeout_secs),
-            max_attempts: config.max_attempts.max(1),
+            operation_timeout: Duration::from_secs(config.transport.operation_timeout_secs),
+            operation_attempt_timeout: Duration::from_secs(
+                config.transport.operation_attempt_timeout_secs,
+            ),
+            max_attempts: config.transport.max_attempts.max(1),
             retry_backoff: Backoff::exponential(Duration::from_millis(50), Duration::from_secs(1))
                 .with_jitter(),
             signing_key_cache: Arc::new(ArcSwapOption::empty()),

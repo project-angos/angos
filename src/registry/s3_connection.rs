@@ -4,7 +4,7 @@
 
 use serde::Deserialize;
 
-use angos_s3_client::BackendConfig as S3TransportConfig;
+use angos_s3_client::BackendConfig as S3ClientConfig;
 use angos_secret::Secret;
 
 /// `User-Agent` the S3 transport advertises
@@ -26,10 +26,10 @@ pub struct S3ConnectionConfig {
 }
 
 impl S3ConnectionConfig {
-    /// An [`S3TransportConfig`] carrying these connection fields, with every
+    /// An [`S3ClientConfig`] carrying these connection fields, with every
     /// other field left at its crate default for the caller to override.
-    pub fn to_client_config(&self) -> S3TransportConfig {
-        S3TransportConfig {
+    pub fn to_client_config(&self) -> S3ClientConfig {
+        S3ClientConfig {
             access_key_id: self.access_key_id.expose().clone(),
             secret_key: self.secret_key.expose().clone(),
             endpoint: self.endpoint.clone(),
@@ -37,7 +37,7 @@ impl S3ConnectionConfig {
             region: self.region.clone(),
             key_prefix: self.key_prefix.clone(),
             user_agent: Some(USER_AGENT.to_string()),
-            ..S3TransportConfig::default()
+            ..S3ClientConfig::default()
         }
     }
 }

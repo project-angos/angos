@@ -831,17 +831,20 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::BackendConfig;
     use crate::client::content_md5_base64;
     use crate::test_util::mock_config;
+    use crate::{BackendConfig, TransportConfig};
 
     const MIB: u64 = 1024 * 1024;
 
     fn test_config(endpoint: String) -> BackendConfig {
         BackendConfig {
-            multipart_copy_threshold: ByteSize::mib(5),
-            multipart_copy_chunk_size: ByteSize::mib(5),
-            multipart_copy_jobs: 2,
+            transport: TransportConfig {
+                multipart_copy_threshold: ByteSize::mib(5),
+                multipart_copy_chunk_size: ByteSize::mib(5),
+                multipart_copy_jobs: 2,
+                ..TransportConfig::default()
+            },
             ..mock_config(endpoint)
         }
     }
@@ -849,11 +852,10 @@ mod tests {
     /// A short per-attempt timeout turns a delayed mock into a quick transport
     /// error, with room in the operation timeout for every retry.
     fn fast_retry_config(endpoint: String) -> BackendConfig {
-        BackendConfig {
-            operation_timeout_secs: 30,
-            operation_attempt_timeout_secs: 1,
-            ..test_config(endpoint)
-        }
+        let mut config = test_config(endpoint);
+        config.transport.operation_timeout_secs = 30;
+        config.transport.operation_attempt_timeout_secs = 1;
+        config
     }
 
     fn mock_backend(server: &MockServer) -> Backend {
@@ -1272,10 +1274,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let config = BackendConfig {
-            max_attempts: 1,
-            ..test_config(server.uri())
-        };
+        let mut config = test_config(server.uri());
+        config.transport.max_attempts = 1;
         let backend = Backend::try_new(&config).unwrap();
 
         for _ in 0..100 {
@@ -1417,10 +1417,8 @@ mod tests {
             }
         });
 
-        let config = BackendConfig {
-            max_attempts: 1,
-            ..fast_retry_config(format!("http://{addr}"))
-        };
+        let mut config = fast_retry_config(format!("http://{addr}"));
+        config.transport.max_attempts = 1;
         let backend = Backend::try_new(&config).unwrap();
         let body = backend.read("overlong/blob").await.expect("read");
 
@@ -1442,13 +1440,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        let config = BackendConfig {
-            max_attempts: 1,
-            ..test_config(server.uri())
-        };
+        let mut config = test_config(server.uri());
+        config.transport.max_attempts = 1;
         let backend = Backend::try_new(&config).unwrap();
 
-        for _ in 0..(config.circuit_breaker_threshold * 2) {
+        for _ in 0..(config.transport.circuit_breaker_threshold * 2) {
             let error = backend
                 .read("denied")
                 .await

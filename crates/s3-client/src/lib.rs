@@ -16,7 +16,7 @@ mod ops;
 pub mod test_util;
 mod xml;
 
-pub use crate::config::BackendConfig;
+pub use crate::config::{BackendConfig, TransportConfig};
 pub use crate::error::Error;
 pub use crate::ops::UploadedPart;
 
@@ -38,29 +38,31 @@ impl Backend {
     /// (part size and copy chunk size both between 5 MiB and 5 GiB) are
     /// violated, or when the underlying HTTP client fails to initialise.
     pub fn try_new(config: &BackendConfig) -> Result<Self, Error> {
+        let transport = &config.transport;
         let constraints = [
             (
-                config.multipart_part_size >= ByteSize::mib(5),
+                transport.multipart_part_size >= ByteSize::mib(5),
                 "Multipart part size must be at least 5MiB",
             ),
             (
-                config.multipart_part_size <= ByteSize::gib(5),
+                transport.multipart_part_size <= ByteSize::gib(5),
                 "Multipart part size must be at most 5GiB",
             ),
             (
-                config.multipart_copy_chunk_size <= ByteSize::gib(5),
+                transport.multipart_copy_chunk_size <= ByteSize::gib(5),
                 "Multipart copy chunk size must be at most 5GiB",
             ),
             (
-                config.multipart_copy_chunk_size >= ByteSize::mib(5),
+                transport.multipart_copy_chunk_size >= ByteSize::mib(5),
                 "Multipart copy chunk size must be at least 5MiB",
             ),
             (
-                config.circuit_breaker_threshold > 0,
+                transport.circuit_breaker_threshold > 0,
                 "Circuit breaker threshold must be at least 1",
             ),
             (
-                config.operation_timeout_secs > 0 && config.operation_attempt_timeout_secs > 0,
+                transport.operation_timeout_secs > 0
+                    && transport.operation_attempt_timeout_secs > 0,
                 "Operation timeouts must be at least 1 second",
             ),
         ];
@@ -74,12 +76,12 @@ impl Backend {
         Ok(Self {
             s3_client,
             key_prefix: config.key_prefix.clone(),
-            multipart_copy_threshold: config.multipart_copy_threshold.as_u64(),
-            multipart_copy_chunk_size: config.multipart_copy_chunk_size.as_u64(),
-            multipart_copy_jobs: config.multipart_copy_jobs,
+            multipart_copy_threshold: transport.multipart_copy_threshold.as_u64(),
+            multipart_copy_chunk_size: transport.multipart_copy_chunk_size.as_u64(),
+            multipart_copy_jobs: transport.multipart_copy_jobs,
             circuit_breaker: CircuitBreaker::new(
-                config.circuit_breaker_threshold,
-                config.circuit_breaker_cooldown_secs,
+                transport.circuit_breaker_threshold,
+                transport.circuit_breaker_cooldown_secs,
             ),
         })
     }
@@ -123,13 +125,13 @@ mod tests {
     #[test]
     fn test_try_new_rejects_out_of_range_settings() {
         let overrides: [fn(&mut BackendConfig); 7] = [
-            |c| c.multipart_part_size = ByteSize::mib(4),
-            |c| c.multipart_part_size = ByteSize::gib(6),
-            |c| c.multipart_copy_chunk_size = ByteSize::mib(4),
-            |c| c.multipart_copy_chunk_size = ByteSize::gib(6),
-            |c| c.circuit_breaker_threshold = 0,
-            |c| c.operation_timeout_secs = 0,
-            |c| c.operation_attempt_timeout_secs = 0,
+            |c| c.transport.multipart_part_size = ByteSize::mib(4),
+            |c| c.transport.multipart_part_size = ByteSize::gib(6),
+            |c| c.transport.multipart_copy_chunk_size = ByteSize::mib(4),
+            |c| c.transport.multipart_copy_chunk_size = ByteSize::gib(6),
+            |c| c.transport.circuit_breaker_threshold = 0,
+            |c| c.transport.operation_timeout_secs = 0,
+            |c| c.transport.operation_attempt_timeout_secs = 0,
         ];
         for (index, override_config) in overrides.into_iter().enumerate() {
             let result = Backend::try_new(&test_config(override_config));
