@@ -1,8 +1,11 @@
 //! What the request paths ask of the in-place layout's keys: where a
 //! namespace's bytes are, and how it comes to hold bytes already stored.
 
+use std::pin::pin;
+
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures_util::future::{Either, ready, select};
 use futures_util::{StreamExt, TryStreamExt};
 use tokio::{join, try_join};
 use tracing::{error, warn};
@@ -125,7 +128,19 @@ pub async fn advertised(
         return Ok(Some(Hold::Grant(grant)));
     }
     // After the listing, as `MetadataStore::grants` says.
-    if store.owns(namespace, digest).await? {
+    let referenced = async {
+        match access {
+            Access::Granted => Ok(false),
+            Access::Referenced => store.has_backed_reference(namespace, digest).await,
+        }
+    };
+    // The first mostly settles it, and the second may ask for many manifests.
+    let (owns, referenced) = (pin!(store.owns(namespace, digest)), pin!(referenced));
+    let (legacy, referenced) = match select(owns, referenced).await {
+        Either::Left((legacy, referenced)) => (legacy?, Either::Left(referenced)),
+        Either::Right((referenced, owns)) => (owns.await?, Either::Right(ready(referenced))),
+    };
+    if legacy {
         listing.insert_legacy();
         if let Some(grant) = open_grant(&listing) {
             return Ok(Some(Hold::Grant(grant)));
@@ -146,7 +161,7 @@ pub async fn advertised(
             return Ok(Some(Hold::Grant(grant.key)));
         }
     }
-    if access == Access::Granted || !store.has_backed_reference(namespace, digest).await? {
+    if !referenced.await? {
         return Ok(None);
     }
     // A reference goes with its manifest, however lately a client was told of

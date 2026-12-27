@@ -367,7 +367,7 @@ async fn a_request_waits_for_few_calls_in_a_row() {
 
     let (head_miss, asked, missed) = calls.in_a_row(head(registry, app, digest)).await;
     assert!(matches!(missed, Err(Error::BlobUnknown)), "{missed:?}");
-    assert_eq!(head_miss, 3, "HEAD of a new blob: {asked:?}");
+    assert_eq!(head_miss, 2, "HEAD of a new blob: {asked:?}");
     let (post, _, session_id) = calls.in_a_row(Box::pin(start_upload(registry, app))).await;
     let (chunk, asked, patched) = calls
         .in_a_row(patch(registry, app, &session_id, content))
@@ -1908,4 +1908,32 @@ async fn a_push_of_a_stored_blob_waits_for_a_look_of_the_collector() {
         assert_eq!(grants(store, digest).await, [placement; 2]);
     })
     .await;
+}
+
+/// The key of the former layout tells that the namespace holds the blob. The
+/// manifests that once named it may be many, and a client must not wait for them.
+#[tokio::test(start_paused = true)]
+async fn a_head_of_a_blob_from_before_the_switch_waits_for_no_manifest() {
+    let calls = Calls {
+        each: Duration::from_millis(100),
+        ..Calls::default()
+    };
+    let memory = || -> Arc<dyn ObjectStore> { Arc::new(MemoryStore::default()) };
+    let metadata_store = metadata_store_over(calls.over(&memory()));
+    let blob_store = Arc::new(BlobStore::new(calls.over(&memory()), None));
+    let registry = &*create_test_registry(blob_store, metadata_store.clone());
+    let app = &repo("app");
+    let layer = &upload_blob(registry, app, b"a layer").await;
+    for number in 0..3_u8 {
+        let link = LinkKind::ReferencedBy(Digest::sha256_of_bytes([number]));
+        metadata_store
+            .insert_reference(app, layer, &link)
+            .await
+            .unwrap();
+    }
+    switch_to_in_place_blobs(&metadata_store).await;
+
+    let (row, asked, size) = calls.in_a_row(head(registry, app, layer)).await;
+    assert_eq!(size.unwrap(), 7);
+    assert_eq!(row, 3, "{asked:?}");
 }
