@@ -19,6 +19,7 @@
 	let error: string | null = $state(null);
 	let history: PullHistoryBody | null = $state(null);
 	let loadingMore = $state(false);
+	let moreError: string | null = $state(null);
 
 	onMount(async () => {
 		const result = await fetchPullHistory(namespace, target);
@@ -35,9 +36,8 @@
 		loadingMore = true;
 		const result = await fetchPullHistory(namespace, target, history.next);
 		loadingMore = false;
-		if (result.error || !result.data) {
-			error = result.error;
-		} else {
+		moreError = result.error;
+		if (result.data) {
 			history = { ...result.data, entries: [...history.entries, ...result.data.entries] };
 		}
 	}
@@ -57,6 +57,9 @@
 	{:else if error}
 		<ErrorState message="Could not load pull history ({error})." />
 	{:else if history}
+		{#if moreError}
+			<ErrorState message="Could not load more pulls ({moreError})." />
+		{/if}
 		<table>
 			<thead>
 				<tr>

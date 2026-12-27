@@ -22,6 +22,7 @@
 	let sorting = $state(false);
 	let next: number | undefined = $state(undefined);
 	let loadingMore = $state(false);
+	let moreError: string | null = $state(null);
 	// Monotonic token: a re-sort's response supersedes any still in flight.
 	let loadToken = 0;
 
@@ -45,6 +46,7 @@
 	function apply(result: FetchResult<RepositoriesResponse>) {
 		loading = false;
 		sorting = false;
+		moreError = null;
 		error = result.error && `Could not load the repositories (${result.error}).`;
 		if (result.data) {
 			repositories = result.data.repositories;
@@ -59,9 +61,8 @@
 		const result = await fetchRepositories(order, next, PAGE);
 		loadingMore = false;
 		if (token !== loadToken) return;
-		if (result.error) {
-			error = `Could not load more repositories (${result.error}).`;
-		} else if (result.data) {
+		moreError = result.error && `Could not load more repositories (${result.error}).`;
+		if (result.data) {
 			// A listing that changed since the last page repeats rows already shown.
 			const loaded = new Set(repositories.map((repo) => repo.name));
 			repositories = [...repositories, ...result.data.repositories.filter((repo) => !loaded.has(repo.name))];
@@ -117,6 +118,9 @@
 {:else if error}
 	<ErrorState message={error} />
 {:else}
+	{#if moreError}
+		<ErrorState message={moreError} />
+	{/if}
 	<Card title="Hosted" count={hosted.length}>
 		<table>
 			<thead>
