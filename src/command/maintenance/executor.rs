@@ -195,6 +195,22 @@ impl Executor {
             .map_err(|e| Error::from(RegistryError::from(e)))
     }
 
+    /// Leaves a young listing in place: an index job writes its checkpoints as
+    /// it walks the layer, and the listing last.
+    async fn reclaim_listing(&self, digest: Digest) -> Result<(), Error> {
+        let store = self.metadata_store.object_store().as_ref();
+        for key in [
+            digest.layer_listing_path(),
+            digest.layer_checkpoints_path(0),
+        ] {
+            if self.key_younger_than_grace(store, &key).await? == Some(true) {
+                debug!("Listing of layer '{digest}' is inside the grace period; not reclaimed");
+                return Ok(());
+            }
+        }
+        Ok(self.metadata_store.delete_listing(&digest).await?)
+    }
+
     /// The collector's only irreversible action, fenced by the marker protocol
     /// rather than a lock: age-gate, check liveness, publish a run covering the
     /// digest, re-verify under a refreshed marker, then delete. A writer either
@@ -702,9 +718,7 @@ impl ActionSink for Executor {
                 .abort_orphan_multipart_upload(&upload)
                 .await?),
             Action::Job(job) => self.apply_job(job).await,
-            Action::ReclaimListing(digest) => {
-                Ok(self.metadata_store.delete_listing(&digest).await?)
-            }
+            Action::ReclaimListing(digest) => self.reclaim_listing(digest).await,
             Action::QuarantineKey { store, key } => self.quarantine_key(store, key).await,
             Action::DeleteCorruptObject { store, key }
             | Action::DeleteUnknownKey { store, key } => Ok(self
@@ -804,6 +818,28 @@ mod tests {
 
             for key in [layer.layer_listing_path(), layer.layer_checkpoints_path(0)] {
                 assert!(store.get(&key).await.is_err(), "{key} must be gone");
+            }
+        })
+        .await;
+    }
+
+    /// A running index job has written checkpoints but no listing yet, and must
+    /// not lose them.
+    #[tokio::test]
+    async fn executor_keeps_a_young_listing() {
+        for_each_backend(async |test_case| {
+            let metadata_store = graced(&test_case.metadata_store());
+            let store = metadata_store.object_store();
+            let executor = test_executor(test_case.blob_store(), metadata_store.clone());
+            let layer = Digest::sha256_of_bytes(b"layer being indexed");
+            for key in [layer.layer_checkpoints_path(0), layer.layer_listing_path()] {
+                store.put(&key, Bytes::from_static(b"{}")).await.unwrap();
+                executor
+                    .apply(Action::ReclaimListing(layer.clone()))
+                    .await
+                    .unwrap();
+                store.get(&key).await.expect("a young listing must survive");
+                store.delete(&key).await.unwrap();
             }
         })
         .await;

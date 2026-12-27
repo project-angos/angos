@@ -102,6 +102,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The server refuses at startup an identity whose `password` no password can match, such as a hash of another algorithm or one cut short.
 - With `retry_backoff_min_ms = 0`, a failed job no longer deletes itself while it reschedules.
 - `angos reconcile scan --force` and `angos reconcile index --force` no longer lose an item that already has an ordinary job pending.
+- Reclaiming unused layer listings spares one that an index job wrote within `gc_grace_secs`, so it no longer breaks a listing under construction.
 
 ### Security
 
