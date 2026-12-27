@@ -17,7 +17,7 @@ use crate::seed::{
     EXPECTED_CORRUPT, EXPECTED_FAILURES_RUN1, EXPECTED_MIN_REPAIRS, EXPECTED_QUARANTINED, GATE_NS,
     GATE_TAG, GATE2_NS, ORPHAN_FAILED_JOB_KEY, ORPHAN_PENDING_JOB_KEY, Probes, seed_defects,
 };
-use crate::store::{GateStore, Snapshot, sha256_hex, snapshot_diff, write_snapshot};
+use crate::store::{GateStore, LAYOUT_KEY, Snapshot, sha256_hex, snapshot_diff, write_snapshot};
 
 /// A healthy-store walk must see at least this many keys, or the listing is
 /// broken and the zero-action result is vacuous.
@@ -44,10 +44,10 @@ const CHAOS_MAX_BACKLOG: usize = 32_000;
 const CHAOS_SEED_CONCURRENCY: usize = 32;
 const CHAOS_POLL: Duration = Duration::from_millis(5);
 /// How long the server may take to end the uploads of the gates and look at
-/// what they brought. In a store that has just switched it waits six minutes
-/// for whoever may not know of that yet; the rest is for a slow machine.
-const SETTLE_DEADLINE: Duration = Duration::from_mins(20);
-const SETTLE_PAUSE: Duration = Duration::from_secs(3);
+/// what they brought, which takes it five to six of its longest requests. The
+/// rest is for a slow machine.
+const SETTLE_DEADLINE: Duration = Duration::from_mins(5);
+const SETTLE_PAUSE: Duration = Duration::from_secs(1);
 /// Images the populate helper pushes; enough to clear every gate floor.
 pub const DEFAULT_POPULATE_IMAGES: usize = 60;
 
@@ -81,15 +81,20 @@ pub struct GateContext {
 }
 
 impl GateContext {
-    /// Requires the layout the gates are told of, then waits until the server's
-    /// collector has nothing to do for an hour, so that what changes next is
-    /// the gate's doing. A store of the former layout has no such collector.
-    pub async fn settle(&self) -> GateResult<()> {
-        let switched = self.store.exists("v2/layout").await?;
+    /// Requires the layout the gates are told of.
+    async fn check_layout(&self) -> GateResult<()> {
+        let switched = self.store.exists(LAYOUT_KEY).await?;
         ensure(switched == (self.layout == BlobLayout::InPlace), || {
             "the store has another layout than GATE_LAYOUT says".to_string()
-        })?;
-        if !switched {
+        })
+    }
+
+    /// Waits until the server's collector has nothing to do for an hour, so that
+    /// what changes next is the gate's doing. A store of the former layout has
+    /// no such collector.
+    pub async fn settle(&self) -> GateResult<()> {
+        self.check_layout().await?;
+        if self.layout == BlobLayout::Former {
             return Ok(());
         }
         let started = Instant::now();
@@ -596,7 +601,8 @@ async fn kill_mid_scrub(ctx: &GateContext, round: u16, backlog: usize) -> GateRe
 
 /// Push enough synthetic images through the API to clear the gate walk and
 /// audit floors, independently of how many manifests the conformance suite
-/// happens to leave. Run before the gates locally and in CI.
+/// happens to leave. Run before the gates locally and in CI, on a store that
+/// the server itself switched if it keeps blobs in place.
 pub async fn populate(ctx: &GateContext, images: usize) -> GateResult<()> {
     for index in 0..images {
         let namespace = format!("conformance/pop-{index:02}");
@@ -604,6 +610,10 @@ pub async fn populate(ctx: &GateContext, images: usize) -> GateResult<()> {
         ctx.registry
             .push_image(&namespace, GATE_TAG, layer.as_bytes())
             .await?;
+    }
+    ctx.check_layout().await?;
+    if ctx.layout == BlobLayout::InPlace {
+        ctx.store.backdate_switch(LAYOUT_KEY).await?;
     }
     println!("populated {images} images");
     Ok(())

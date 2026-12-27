@@ -11,12 +11,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use chrono::{TimeDelta, Utc};
 use futures_util::future::TryFutureExt;
 use futures_util::stream::{self, StreamExt};
 use reqwest::StatusCode;
-use serde_json::json;
 use tokio::time::sleep;
 use tokio::{join, try_join};
 
@@ -28,7 +25,7 @@ use crate::pushed::{
 };
 use crate::registry::RegistryClient;
 use crate::site::{IDLE, Server, Site, Version};
-use crate::store::sha256_hex;
+use crate::store::{LAYOUT_KEY, sha256_hex};
 
 const FIRST: &str = "app/former";
 const SECOND: &str = "app/web";
@@ -405,11 +402,8 @@ async fn switched(state_dir: &Path) -> GateResult<()> {
     pushed.close(registry, opened_in_place).await?;
     pushed.close(registry, opened_by_former).await?;
     pushed.verify(registry, "without the option").await?;
-    // The collector waits minutes, until no process can have missed the switch.
-    // This one was long ago.
-    let switched_at = (Utc::now() - TimeDelta::hours(1)).to_rfc3339();
-    let layout = Bytes::from(json!({"switched_at": switched_at}).to_string());
-    site.store.objects.put("meta/v2/layout", layout).await?;
+    let layout = format!("meta/{LAYOUT_KEY}");
+    site.store.backdate_switch(&layout).await?;
     pushed.fill(registry, "app/after").await?;
     for (source, namespace) in [(FIRST, "app/from-former"), (SECOND, "app/from-switched")] {
         pushed

@@ -12,9 +12,13 @@ use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use futures_util::TryStreamExt;
 use futures_util::stream;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::error::{GateError, GateResult};
+
+/// What tells that the store keeps blobs in place, and since when.
+pub const LAYOUT_KEY: &str = "v2/layout";
 
 const LIST_PAGE_SIZE: u16 = 1000;
 const SNAPSHOT_CONCURRENCY: usize = 32;
@@ -103,6 +107,15 @@ impl GateStore {
             backlog.extend(self.keys_under(root).await?);
         }
         Ok(backlog)
+    }
+
+    /// Has the store switched an hour ago, by the time in its layout `key`: the
+    /// collector starts minutes after a switch, once no process can have missed
+    /// it.
+    pub async fn backdate_switch(&self, key: &str) -> GateResult<()> {
+        let layout = json!({"switched_at": Utc::now() - TimeDelta::hours(1)});
+        let body = Bytes::from(layout.to_string());
+        Ok(self.objects.put(key, body).await?)
     }
 
     /// Open a real in-flight multipart upload at `key` with one committed
