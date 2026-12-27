@@ -86,6 +86,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - JSON and empty responses carry a `Content-Length` instead of going out chunked.
 - The `_catalog` body lists only `repositories`, as the specification defines it, and no longer repeats the next page's path in a `next` field.
 - The web UI disarms a delete confirmation when you leave the page, so the next page's Delete button asks again.
+- The Vulnerabilities tab shows the report of the selected platform even when an earlier selection's report arrives last.
 
 ### Security
 
