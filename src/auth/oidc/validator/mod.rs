@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::time::Duration;
 
-use jsonwebtoken::{Algorithm, Header, Validation, decode, decode_header};
+use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, JwkSet};
+use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation, decode, decode_header};
 use reqwest::Client;
 use reqwest::header::ACCEPT;
 use serde::de::DeserializeOwned;
@@ -15,7 +16,6 @@ use url::Url;
 
 use crate::auth::Error;
 use crate::auth::oidc::Config;
-use crate::auth::oidc::jwk::Jwk;
 use crate::identity::OidcClaims;
 use angos_cache::Cache;
 
@@ -23,11 +23,6 @@ use angos_cache::Cache;
 struct OpenIdConfiguration {
     issuer: String,
     jwks_uri: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct Jwks {
-    keys: Vec<Jwk>,
 }
 
 #[derive(Debug)]
@@ -76,7 +71,7 @@ pub async fn validate_oidc_token(
 fn verify_jwt_with_header(
     token: &str,
     header: &Header,
-    jwks: &Jwks,
+    jwks: &JwkSet,
     provider_name: &str,
     provider: &Config,
 ) -> Result<OidcClaims, Error> {
@@ -85,22 +80,19 @@ fn verify_jwt_with_header(
         header.alg, header.kid, header.typ
     );
 
-    debug!(
-        "Available JWKs: {:?}",
-        jwks.keys.iter().map(|k| (k.kid(), k)).collect::<Vec<_>>()
-    );
+    debug!("Available JWKs: {:?}", jwks.keys);
 
     let jwk = jwks
         .keys
         .iter()
-        .find(|k| k.kid() == header.kid.as_deref())
+        .find(|key| key.common.key_id == header.kid)
         .ok_or_else(|| {
             Error::Unauthorized(format!("No matching key found for kid: {:?}", header.kid))
         })?;
 
     debug!("Found matching JWK: {:?}", jwk);
 
-    let decoding_key = jwk.to_decoding_key()?;
+    let decoding_key = decoding_key(jwk)?;
 
     let validation = build_validation(provider, header.alg);
 
@@ -132,6 +124,20 @@ fn verify_jwt_with_header(
     })
 }
 
+/// A key the provider served but angos cannot use is the provider's failure,
+/// not the caller's credential, so it reports the provider unavailable like
+/// the JWKS fetch and parse that preceded it. A symmetric key is refused: in a
+/// public document, anyone could sign with it.
+fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, Error> {
+    if matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_)) {
+        return Err(Error::ProviderUnavailable(
+            "The JWKS serves a symmetric key".to_string(),
+        ));
+    }
+    DecodingKey::from_jwk(jwk)
+        .map_err(|e| Error::ProviderUnavailable(format!("Failed to use the JWKS key: {e}")))
+}
+
 fn build_validation(provider: &Config, alg: Algorithm) -> Validation {
     let mut validation = Validation::new(alg);
     // `decode` rejects a header algorithm absent from this list, and separately
@@ -160,11 +166,11 @@ fn build_validation(provider: &Config, alg: Algorithm) -> Validation {
     validation
 }
 
-fn cached_jwks_misses_kid(jwks: &Jwks, header: &Header) -> bool {
+fn cached_jwks_misses_kid(jwks: &JwkSet, header: &Header) -> bool {
     let Some(kid) = header.kid.as_deref() else {
         return false;
     };
-    !jwks.keys.iter().any(|key| key.kid() == Some(kid))
+    jwks.find(kid).is_none()
 }
 
 /// The provider's bearer token, when one is configured and `url` sits on the
@@ -363,7 +369,7 @@ async fn fetch_jwks(
     client: &Client,
     cache: &Cache,
     read: JwksRead,
-) -> Result<CachedJson<Jwks>, Error> {
+) -> Result<CachedJson<JwkSet>, Error> {
     let timeout = Duration::from_secs(match read {
         JwksRead::PreferCache => provider.http_request_timeout_secs,
         JwksRead::Refetch => provider.jwks_refresh_timeout_secs,
@@ -377,7 +383,7 @@ async fn fetch_jwks(
                 .jwks_uri
         }
     };
-    let fetched = fetch_cached_json::<Jwks, _>(
+    let fetched = fetch_cached_json::<JwkSet, _>(
         CachedJsonRequest {
             client,
             provider,
@@ -406,7 +412,7 @@ async fn refresh_jwks_rate_limited(
     provider: &Config,
     client: &Client,
     cache: &Cache,
-) -> Result<Option<CachedJson<Jwks>>, Error> {
+) -> Result<Option<CachedJson<JwkSet>>, Error> {
     let cooldown_key = issuer_key(provider, "jwks-refresh");
     if cache
         .retrieve_value(&cooldown_key)

@@ -2,8 +2,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::TcpListener;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
+use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, decode_header, encode};
+use rcgen::{KeyPair, PKCS_ED25519};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -15,9 +19,8 @@ use angos_mtls_client::ClientTls;
 
 use crate::auth::Error;
 use crate::auth::oidc::Config;
-use crate::auth::oidc::jwk::Jwk;
 use crate::auth::oidc::validator::{
-    Jwks, JwksRead, OpenIdConfiguration, fetch_jwks, issuer_bearer_token, issuer_key,
+    JwksRead, OpenIdConfiguration, fetch_jwks, issuer_bearer_token, issuer_key,
     validate_oidc_token, verify_jwt_with_header,
 };
 use crate::test_fixtures::mocks::{mount_jwks, static_jwks_response};
@@ -39,22 +42,18 @@ pub fn build_test_provider_config(uri: &str) -> Config {
     }
 }
 
-fn ec_key(kid: &str) -> Jwk {
-    Jwk::Ec {
-        key_use: Some("sig".to_string()),
-        kid: Some(kid.to_string()),
-        alg: Some("ES256".to_string()),
-        x: jwk_x().to_string(),
-        y: jwk_y().to_string(),
-    }
+fn ec_key(kid: &str, x: &str, y: &str) -> Value {
+    json!({ "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256", "kid": kid, "x": x, "y": y })
+}
+
+fn jwk_set(keys: &[Value]) -> JwkSet {
+    serde_json::from_value(json!({ "keys": keys })).unwrap()
 }
 
 /// A provider whose cached JWKS holds only a key the test tokens do not name.
 async fn provider_with_stale_jwks(uri: &str, cache: &Cache) -> Config {
     let provider = build_test_provider_config(uri);
-    let stale = Jwks {
-        keys: vec![ec_key("old-kid")],
-    };
+    let stale = jwk_set(&[ec_key("old-kid", jwk_x(), jwk_y())]);
     cache
         .store(&issuer_key(&provider, "jwks"), &stale, 3600)
         .await
@@ -228,11 +227,11 @@ async fn test_validate_oidc_token_refreshes_jwks_once_when_cached_kid_is_missing
         "expected rotated key to validate, got {result:?}"
     );
     let cached_jwks = cache
-        .retrieve::<Jwks>(&issuer_key(&provider, "jwks"))
+        .retrieve::<JwkSet>(&issuer_key(&provider, "jwks"))
         .await
         .unwrap()
         .unwrap();
-    assert!(cached_jwks.keys.iter().any(|key| key.kid() == Some(KID)));
+    assert!(cached_jwks.find(KID).is_some());
 }
 
 /// An unknown kid forces a refetch, so without a cooldown a client sending
@@ -438,9 +437,7 @@ fn verify_jwt_rejects_invalid_tokens() {
         ),
     ];
 
-    let jwks = Jwks {
-        keys: vec![ec_key(KID)],
-    };
+    let jwks = jwk_set(&[ec_key(KID, jwk_x(), jwk_y())]);
     for (reason, provider, token) in cases {
         let header = decode_header(&token).unwrap();
         let result = verify_jwt_with_header(&token, &header, &jwks, "test-provider", &provider);
@@ -451,21 +448,22 @@ fn verify_jwt_rejects_invalid_tokens() {
     }
 }
 
-/// The key is picked by `kid` among several, the audience is unchecked when
+/// The key is picked by `kid` among several, whatever their types, the audience is unchecked when
 /// the provider pins none, and every required claim present passes.
 #[test]
 fn verify_jwt_accepts_valid_tokens() {
     // A valid P-256 key under another kid, which must not be picked.
-    let decoy = Jwk::Ec {
-        key_use: Some("sig".to_string()),
-        kid: Some("decoy-key".to_string()),
-        alg: Some("ES256".to_string()),
-        x: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4".to_string(),
-        y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM".to_string(),
-    };
-    let jwks = Jwks {
-        keys: vec![decoy, ec_key(KID)],
-    };
+    let decoy = ec_key(
+        "decoy-key",
+        "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+        "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+    );
+    let jwks = jwk_set(&[
+        json!({ "kty": "AKP", "alg": "ML-DSA-44", "kid": "post-quantum", "pub": "AAAA" }),
+        json!({ "kty": "OKP", "crv": "X25519", "use": "enc", "kid": "encryption", "x": "AAAA" }),
+        decoy,
+        ec_key(KID, jwk_x(), jwk_y()),
+    ]);
 
     for (provider, claims) in [
         (test_provider(Some("any"), &[]), claims_with(&[])),
@@ -484,6 +482,52 @@ fn verify_jwt_accepts_valid_tokens() {
             verify_jwt_with_header(&token, &header, &jwks, "test-provider", &provider).unwrap();
         assert_eq!(oidc.claims["sub"], "unit-test-subject");
     }
+}
+
+/// The key material is fetched per request, so an unusable one must not be
+/// reported as a startup failure and answered with a 500. A symmetric key is
+/// as public as the document serving it, so it verifies nothing.
+#[test]
+fn an_unusable_key_reports_the_provider_unavailable() {
+    let keys = [
+        json!({ "kty": "RSA", "kid": KID, "n": "not base64", "e": "AQAB" }),
+        json!({ "kty": "AKP", "kid": KID, "pub": "AAAA" }),
+        json!({ "kty": "oct", "kid": KID, "k": "c2hhcmVkLXNlY3JldA" }),
+    ];
+    let token = make_token(&claims_with(&[]), KID);
+    let header = decode_header(&token).unwrap();
+    let provider = test_provider(None, &[]);
+    for key in keys {
+        let jwks = jwk_set(&[key]);
+        let result = verify_jwt_with_header(&token, &header, &jwks, "test-provider", &provider);
+        assert!(
+            matches!(result, Err(Error::ProviderUnavailable(_))),
+            "{jwks:?}: {result:?}"
+        );
+    }
+}
+
+/// An issuer signing with Ed25519 serves an `OKP` key.
+#[test]
+fn verify_jwt_accepts_an_ed25519_key() {
+    let key_pair = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some(KID.to_string());
+    let encoding_key = EncodingKey::from_ed_pem(key_pair.serialize_pem().as_bytes()).unwrap();
+    let token = encode(&header, &claims_with(&[]), &encoding_key).unwrap();
+    let jwks = jwk_set(&[json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "kid": KID,
+        "x": URL_SAFE_NO_PAD.encode(key_pair.public_key_raw()),
+    })]);
+    let provider = Config {
+        allowed_algorithms: vec![Algorithm::EdDSA],
+        ..test_provider(None, &[])
+    };
+
+    let oidc = verify_jwt_with_header(&token, &header, &jwks, "test-provider", &provider).unwrap();
+    assert_eq!(oidc.claims["sub"], "unit-test-subject");
 }
 
 /// The token is read at fetch time rather than baked into the HTTP client, so
