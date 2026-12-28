@@ -18,7 +18,7 @@ jobs:
   rust-checks:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Check formatting
       run: cargo fmt -- --check
     - name: Check clippy
@@ -26,7 +26,7 @@ jobs:
   rust-audit:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Check advisories
       run: |
         cargo install cargo-audit --locked --version 0.23.0
@@ -34,10 +34,10 @@ jobs:
   ui-test:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
-    - uses: actions/setup-node@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
-        node-version: '24.22.1'
+        node-version: '26.15.1'
     - name: Run UI tests
       working-directory: ui
       run: npm test
@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       redis:
-        image: redis:7-alpine
+        image: redis:8-alpine
         ports:
           - 6379:6379
         options: >-
@@ -55,7 +55,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Run tests
       run: |
         # Ensure redis service is running
@@ -90,7 +90,7 @@ jobs:
 
         docker stop rustfs
     - name: Upload coverage report
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: coverage
         path: ./target/coverage/html/*
@@ -100,12 +100,12 @@ jobs:
   build-conformance:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
 
       - name: Build conformance tool
         run: |
@@ -129,7 +129,7 @@ jobs:
           cp target/debug/scrub-gates .
 
       - name: Upload test artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: conformance-tools
           path: |
@@ -142,7 +142,7 @@ jobs:
   build-conformance-image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Build the container
         run: |
@@ -150,7 +150,7 @@ jobs:
           docker save ${CONFORMANCE_IMAGE_NAME} -o conformance-image.tar
 
       - name: Upload the container image
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: conformance-image
           path: conformance-image.tar
@@ -191,15 +191,15 @@ jobs:
             s3: true
             scanner: trivy
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download test artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: conformance-tools
 
       - name: Download the container image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: conformance-image
 
@@ -321,7 +321,7 @@ jobs:
 
       - name: Upload conformance results (${{ matrix.description }})
         if: always() && matrix.part == 'load'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: conformance-results-${{ matrix.variant }}
           path: results/
@@ -392,7 +392,7 @@ jobs:
 
       - name: Upload scrub gate state (${{ matrix.description }})
         if: failure() && matrix.part == 'gates'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: scrub-gate-state-${{ matrix.variant }}
           path: ${{ runner.temp }}/gate-state-${{ matrix.variant }}
@@ -542,7 +542,7 @@ jobs:
 
       - name: Install oras
         if: matrix.part == 'gates'
-        uses: oras-project/setup-oras@v2
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2
 
       - name: E2E - scan a push through the scan queue and ${{ matrix.scanner }} mounted from its image
         if: matrix.part == 'gates'
@@ -675,10 +675,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-conformance-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download the container image
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: conformance-image
 
@@ -707,7 +707,7 @@ jobs:
             binary_name: angos-linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install musl tools (Linux)
         if: contains(matrix.target, 'linux')
@@ -718,9 +718,9 @@ jobs:
           rustup target add ${{ matrix.target }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24.22.1'
+          node-version: '26.15.1'
 
       - name: Build release binary
         env:
@@ -732,7 +732,7 @@ jobs:
         run: mv target/${{ matrix.target }}/release/angos ${{ matrix.binary_name }}
 
       - name: Upload binary
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: binary-${{ matrix.binary_name }}
           path: ${{ matrix.binary_name }}
@@ -758,24 +758,24 @@ jobs:
 
       - name: Docker meta
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: |
             ${{ env.GHCR_REPO }}
 
       - name: Login to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -792,7 +792,7 @@ jobs:
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digests-${{ env.PLATFORM_PAIR }}
           path: /tmp/digests/*
@@ -814,7 +814,7 @@ jobs:
       - conformance
       - kubernetes-e2e
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: startsWith(github.ref, 'refs/tags/v')
 
       - name: Check tag matches Cargo.toml, CHANGELOG and contrib/kubernetes
@@ -826,29 +826,29 @@ jobs:
           ! grep -rhoE 'ghcr\.io/project-angos/angos:[^[:space:]]+' contrib/kubernetes | grep -vxF "ghcr.io/project-angos/angos:$v" || { echo "contrib/kubernetes pins the image above, not $v"; exit 1; }
 
       - name: Download digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
 
       - name: Login to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Install Cosign
         if: github.event_name != 'pull_request'
-        uses: sigstore/cosign-installer@v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Docker meta
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: |
             ${{ env.GHCR_REPO }}
@@ -895,20 +895,20 @@ jobs:
       - kubernetes-e2e
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Image version
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
       - name: Download binaries
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/binaries
           pattern: binary-*
           merge-multiple: true
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign binaries with Cosign
         working-directory: /tmp/binaries
@@ -918,7 +918,7 @@ jobs:
           done
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           generate_release_notes: true
           files: /tmp/binaries/*
