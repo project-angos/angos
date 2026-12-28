@@ -11,16 +11,16 @@
     "test": "node --test 'test/*.test.mjs'"
   },
   "devDependencies": {
-    "@sveltejs/adapter-static": "^4.0.1",
-    "@sveltejs/kit": "^3.5.3",
-    "@sveltejs/vite-plugin-svelte": "^7.3.3",
-    "diff": "^9.0.0",
+    "@sveltejs/adapter-static": "^4.0.2",
+    "@sveltejs/kit": "^3.7.0",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "diff": "^10.0.1",
     "highlight.js": "^11.13.0",
-    "markdown-it": "^15.2.0",
+    "markdown-it": "^15.2.2",
     "svelte": "^5.63.0",
-    "svelte-check": "^4.8.1",
+    "svelte-check": "^4.8.2",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.6"
   },
   "type": "module",
   "imports": {
