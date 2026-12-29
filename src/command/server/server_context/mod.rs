@@ -31,15 +31,15 @@ pub struct ServerContext {
 
 impl ServerContext {
     /// Build the per-request context over the already-built `registry`.
-    pub fn new(config: &Configuration, registry: Arc<Registry>) -> Result<Self, Error> {
+    pub fn try_new(config: &Configuration, registry: Arc<Registry>) -> Result<Self, Error> {
         Ok(Self {
-            authenticator: Authenticator::new(config)?,
-            authorizer: Authorizer::new(config)?,
+            authenticator: Authenticator::try_new(config)?,
+            authorizer: Authorizer::try_new(config)?,
             token_issuer: config
                 .auth
                 .token_service
                 .as_ref()
-                .map(|token_service| TokenIssuer::new(token_service, &config.auth))
+                .map(|token_service| TokenIssuer::try_new(token_service, &config.auth))
                 .transpose()?,
             trusted_proxies: config.global.trusted_proxies.clone(),
             registry,

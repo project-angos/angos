@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, Write};
+use std::io::{Cursor, Error as IoError, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +10,7 @@ use tokio::io::AsyncReadExt;
 use tokio::spawn;
 use tokio::time::{sleep, timeout};
 use tracing::Level;
+use tracing::subscriber::set_default;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
 use wiremock::matchers::{body_bytes, header, method, path, query_param, query_param_is_missing};
@@ -68,15 +69,15 @@ fn client_for(mock_server: &MockServer) -> RegistryClient {
 }
 
 fn test_namespace() -> Namespace {
-    Namespace::new("test").unwrap()
+    Namespace::try_new("test").unwrap()
 }
 
 fn latest() -> Reference {
-    Reference::Tag(Tag::new("latest").unwrap())
+    Reference::Tag(Tag::try_new("latest").unwrap())
 }
 
 fn v1() -> Reference {
-    Reference::Tag(Tag::new("v1").unwrap())
+    Reference::Tag(Tag::try_new("v1").unwrap())
 }
 
 fn head_blob_request() -> HeadBlobRequest {
@@ -108,7 +109,7 @@ fn put_manifest_request(source_ts: Option<DateTime<Utc>>) -> PutManifestRequest 
     PutManifestRequest {
         namespace: test_namespace(),
         reference: v1(),
-        content_type: Some(MediaType::new(MANIFEST_TYPE).unwrap()),
+        content_type: Some(MediaType::try_new(MANIFEST_TYPE).unwrap()),
         tags: Vec::new(),
         source_ts,
     }
@@ -116,7 +117,7 @@ fn put_manifest_request(source_ts: Option<DateTime<Utc>>) -> PutManifestRequest 
 
 fn list_tags_request(namespace: &str) -> ListTagsRequest {
     ListTagsRequest {
-        namespace: Namespace::new(namespace).unwrap(),
+        namespace: Namespace::try_new(namespace).unwrap(),
         n: None,
         last: None,
     }
@@ -124,10 +125,10 @@ fn list_tags_request(namespace: &str) -> ListTagsRequest {
 
 fn mount_request(from: Option<&str>) -> MountBlobRequest {
     MountBlobRequest {
-        namespace: Namespace::new("target").unwrap(),
+        namespace: Namespace::try_new("target").unwrap(),
         mount: BlobMount {
             digest: Digest::try_from(DIGEST).unwrap(),
-            from: from.map(|from| Namespace::new(from).unwrap()),
+            from: from.map(|from| Namespace::try_new(from).unwrap()),
         },
     }
 }
@@ -152,12 +153,12 @@ fn manifest_response() -> ResponseTemplate {
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
 impl Write for LogCapture {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         self.0.lock().unwrap().extend_from_slice(buf);
         Ok(buf.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
     }
 }
@@ -201,28 +202,22 @@ fn debug_output_redacts_basic_auth_password() {
 }
 
 /// A registry that redirects blob HEADs to a CDN answers without
-/// `Docker-Content-Digest`; the blob asked for by digest is that digest.
+/// `Docker-Content-Digest`.
 #[tokio::test]
-async fn head_blob_reports_the_digest_and_size() {
-    for with_digest in [true, false] {
-        let mock_server = MockServer::start().await;
-        let mut response = ResponseTemplate::new(200).insert_header("Content-Length", "1234");
-        if with_digest {
-            response = response.insert_header(DOCKER_CONTENT_DIGEST, DIGEST);
-        }
-        Mock::given(method("HEAD"))
-            .and(path(format!("/v2/test/blobs/{DIGEST}")))
-            .respond_with(response)
-            .mount(&mock_server)
-            .await;
+async fn head_blob_reports_the_size_without_a_digest() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/test/blobs/{DIGEST}")))
+        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "1234"))
+        .mount(&mock_server)
+        .await;
 
-        let head = client_for(&mock_server)
-            .head_blob(head_blob_request())
-            .await
-            .unwrap();
+    let size = client_for(&mock_server)
+        .head_blob(head_blob_request())
+        .await
+        .unwrap();
 
-        assert_eq!(head, (Digest::try_from(DIGEST).unwrap(), 1234));
-    }
+    assert_eq!(size, 1234);
 }
 
 /// `BlobUnknown` means absent: an outage read as one would make replication
@@ -301,7 +296,7 @@ async fn head_manifest_reports_media_type_digest_and_size() {
 
         assert_eq!(
             head.media_type,
-            Some(MediaType::new(MANIFEST_TYPE).unwrap())
+            Some(MediaType::try_new(MANIFEST_TYPE).unwrap())
         );
         assert_eq!(
             head.digest,
@@ -316,13 +311,14 @@ async fn head_manifest_reports_media_type_digest_and_size() {
 #[tokio::test]
 async fn get_manifest_returns_the_body_with_or_without_a_digest() {
     let manifest_body = b"{\"schemaVersion\":2}";
+    let digest = Digest::from_bytes(Algorithm::Sha512, manifest_body);
     for with_digest in [true, false] {
         let mock_server = MockServer::start().await;
         let mut response = ResponseTemplate::new(200)
             .set_body_bytes(manifest_body)
             .insert_header("Content-Type", MANIFEST_TYPE);
         if with_digest {
-            response = response.insert_header(DOCKER_CONTENT_DIGEST, DIGEST);
+            response = response.insert_header(DOCKER_CONTENT_DIGEST, digest.to_string());
         }
         Mock::given(method("GET"))
             .and(path("/v2/test/manifests/latest"))
@@ -337,14 +333,33 @@ async fn get_manifest_returns_the_body_with_or_without_a_digest() {
 
         assert_eq!(
             fetched.media_type,
-            Some(MediaType::new(MANIFEST_TYPE).unwrap())
+            Some(MediaType::try_new(MANIFEST_TYPE).unwrap())
         );
-        assert_eq!(
-            fetched.digest,
-            with_digest.then(|| Digest::try_from(DIGEST).unwrap())
-        );
+        assert_eq!(fetched.digest, with_digest.then(|| digest.clone()));
         assert_eq!(fetched.body, manifest_body);
     }
+}
+
+/// The digest an upstream names is what a pull-through answers its client with,
+/// so a body that is something else must not come back under it.
+#[tokio::test]
+async fn get_manifest_refuses_a_body_its_digest_does_not_name() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/test/manifests/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"{\"schemaVersion\":2}")
+                .insert_header(DOCKER_CONTENT_DIGEST, DIGEST),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let result = client_for(&mock_server)
+        .get_manifest(get_manifest_request())
+        .await;
+
+    assert!(matches!(result, Err(Error::Internal(_))), "got {result:?}");
 }
 
 #[tokio::test]
@@ -469,7 +484,7 @@ async fn test_bearer_tokens_are_cached_per_scope() {
     let fetch = async |name: &str| {
         client
             .get_manifest(GetManifestRequest {
-                namespace: Namespace::new(name).unwrap(),
+                namespace: Namespace::try_new(name).unwrap(),
                 reference: latest(),
                 accepted_types: Vec::new(),
             })
@@ -751,7 +766,7 @@ async fn a_stalled_token_exchange_does_not_block_other_scopes() {
             .await;
     }
     let request = |name| GetManifestRequest {
-        namespace: Namespace::new(name).unwrap(),
+        namespace: Namespace::try_new(name).unwrap(),
         reference: latest(),
         accepted_types: Vec::new(),
     };
@@ -1061,7 +1076,7 @@ async fn upload_spans_record_no_credential_or_signed_state() {
         .with_writer(log_capture.clone())
         .with_ansi(false)
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    let guard = set_default(subscriber);
 
     client
         .put_upload(
@@ -1286,7 +1301,7 @@ async fn put_manifest_warns_on_an_unparseable_advertised_digest() {
         .with_writer(log_capture.clone())
         .with_ansi(false)
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    let guard = set_default(subscriber);
 
     let result = client
         .put_manifest(put_manifest_request(None), b"{}".to_vec())
@@ -1435,7 +1450,10 @@ async fn test_list_tags_follows_pagination() {
         .await
         .unwrap();
 
-    assert_eq!(tags, vec![Tag::new("a").unwrap(), Tag::new("b").unwrap()]);
+    assert_eq!(
+        tags,
+        vec![Tag::try_new("a").unwrap(), Tag::try_new("b").unwrap()]
+    );
 }
 
 #[tokio::test]
@@ -1477,7 +1495,7 @@ async fn list_tags_breaks_on_cyclic_next_link() {
 
     // The base page and one `?last=z` page are fetched before the repeated
     // `?last=z` breaks the loop.
-    let page = [Tag::new("a").unwrap(), Tag::new("b").unwrap()];
+    let page = [Tag::try_new("a").unwrap(), Tag::try_new("b").unwrap()];
     assert_eq!(tags, [page.clone(), page].concat());
 }
 
@@ -1507,7 +1525,10 @@ async fn list_tags_stops_at_a_cross_origin_next_link() {
             .await
             .unwrap_or_else(|e| panic!("next link {next} stops paging, it does not error: {e}"));
 
-        assert_eq!(tags, vec![Tag::new("a").unwrap(), Tag::new("b").unwrap()]);
+        assert_eq!(
+            tags,
+            vec![Tag::try_new("a").unwrap(), Tag::try_new("b").unwrap()]
+        );
     }
 }
 

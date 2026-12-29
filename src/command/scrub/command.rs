@@ -2,8 +2,9 @@
 //!
 //! Every key is streamed, categorized by shape, and validated concurrently:
 //! derivable state is repaired, unreadable content deleted, and unrecognized
-//! keys quarantined (or deleted under `--delete-unknown`). Scrub is purely
-//! structural; config-relative reclamation belongs to `angos prune`.
+//! keys quarantined (or deleted under `--delete-unknown`). Scrub deletes only
+//! what is dead or derivable, unused layer listings and jobs without a target
+//! included; deleting live content by policy belongs to `angos prune`.
 
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use crate::command::bootstrap::{self, StoreContext};
 use crate::command::maintenance::Error;
 use crate::command::maintenance::executor::{ActionSink, Executor, run_job_store, run_sink};
 use crate::command::maintenance::walk;
-use crate::command::reconcile;
+use crate::command::reconcile::index;
 use crate::command::scrub::validate::{Pass, Validator};
 use crate::configuration::Configuration;
 use crate::registry::Registry;
@@ -64,7 +65,7 @@ pub struct Command {
 }
 
 impl Command {
-    pub async fn new(options: &Options, config: &Configuration) -> Result<Self, Error> {
+    pub async fn try_new(options: &Options, config: &Configuration) -> Result<Self, Error> {
         let StoreContext {
             blob_store,
             metadata_store,
@@ -114,7 +115,7 @@ impl Command {
         self.walk_pass(Pass::Blob, "").await?;
         // Listings and queued jobs are derived state the walk leaves alone;
         // which of them still resolve is decided against the configuration.
-        reconcile::index::reclaim_unused_listings(
+        index::reclaim_unused_listings(
             self.blob_store.clone(),
             &self.metadata_store,
             self.repositories.clone(),
@@ -214,10 +215,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let root = temp_dir.path().to_string_lossy().to_string();
         let config = scrub_config(&root);
-        let namespace = Namespace::new("test-repo/app").unwrap();
+        let namespace = Namespace::try_new("test-repo/app").unwrap();
 
         // Seed content plus one defect through a throwaway command's stores.
-        let seed = Command::new(&options(true, 2), &config).await.unwrap();
+        let seed = Command::try_new(&options(true, 2), &config).await.unwrap();
         seed_manifest(&seed.blob_store, &seed.metadata_store, &namespace).await;
         let objects = seed.metadata_store.object_store();
         objects
@@ -247,7 +248,7 @@ mod tests {
         }
 
         // Dry-run first: nothing changes.
-        let mut dry = Command::new(&options(true, 2), &config).await.unwrap();
+        let mut dry = Command::try_new(&options(true, 2), &config).await.unwrap();
         dry.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_ok());
         for marker in &expired_markers {
@@ -256,7 +257,7 @@ mod tests {
 
         // Real run: the junk is quarantined with its bytes preserved, and the
         // expired run markers reaped.
-        let mut real = Command::new(&options(false, 4), &config).await.unwrap();
+        let mut real = Command::try_new(&options(false, 4), &config).await.unwrap();
         real.run().await.unwrap();
         assert!(objects.get("stray/junk-object").await.is_err());
         for marker in &expired_markers {
@@ -274,7 +275,7 @@ mod tests {
         // assert it is reached quickly.
         let mut runs = 0;
         loop {
-            let mut again = Command::new(&options(false, 4), &config).await.unwrap();
+            let mut again = Command::try_new(&options(false, 4), &config).await.unwrap();
             again.run().await.unwrap();
             let stats = &again.validator.stats;
             let emitted = stats.repairs.load(Ordering::Relaxed)
@@ -313,9 +314,9 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             let root = temp_dir.path().to_string_lossy().to_string();
             let config = scrub_config(&root);
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
 
-            let seed = Command::new(&options(true, 1), &config).await.unwrap();
+            let seed = Command::try_new(&options(true, 1), &config).await.unwrap();
             seed_manifest(&seed.blob_store, &seed.metadata_store, &namespace).await;
             seed.metadata_store
                 .object_store()
@@ -323,7 +324,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut command = Command::new(&options(false, concurrency), &config)
+            let mut command = Command::try_new(&options(false, concurrency), &config)
                 .await
                 .unwrap();
             command.run().await.unwrap();

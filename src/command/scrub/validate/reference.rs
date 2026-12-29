@@ -3,9 +3,8 @@
 //! has been re-issued before entries are pruned against the links.
 
 use std::hash::BuildHasher;
-use std::sync::PoisonError;
 
-use tracing::{debug, warn};
+use tracing::debug;
 
 use angos_oci::{Digest, Namespace};
 
@@ -22,25 +21,19 @@ impl Validator {
         &self,
         key: &str,
         digest: &Digest,
-        namespace_raw: &str,
+        namespace: &Namespace,
         link: LinkKind,
     ) -> Result<(), Error> {
-        let Ok(namespace) = Namespace::new(namespace_raw) else {
-            warn!("scrub: reference key '{key}' names invalid namespace '{namespace_raw}'");
-            return Ok(());
-        };
-        let dangling = self.ref_dangling(key, digest, &namespace, &link).await;
+        let dangling = self.ref_dangling(key, digest, namespace, &link).await;
         // Witness for blob GC, an enumeration independent of the per-blob
         // listing, of every key this walk leaves in place.
         if !matches!(dangling, Ok(true)) {
-            self.seen_refs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.hasher.hash_one(digest));
+            let hash = self.hasher.hash_one(digest);
+            self.seen_refs.lock().await.insert(hash);
             return dangling.map(|_| ());
         }
         self.emit(Action::RemoveBlobIndexLink {
-            namespace,
+            namespace: namespace.clone(),
             blob: digest.clone(),
             link,
         })

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -13,17 +13,17 @@ use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use angos_storage::fs::Backend as StorageFsBackend;
+use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
 use angos_storage::{Error as StorageError, ObjectStore};
 
 use crate::jobs::store::{
     CLAIM_SPREAD, ClaimCheck, ClaimMode, ClaimedJob, CompleteOutcome, DeadLetterRecord, Error,
     FailOutcome, JOBS_ROOT, JobClaim, JobEnvelope, JobQueueConfig, JobStore, LockKey,
-    MAX_REPORTED_PENDING, QueueDepthRefresh, Reservation, STORAGE_KEY_PREFIX_LEN,
-    ensure_claim_support, job_claim_path, job_failed_path, job_lock_key_index_path,
-    job_pending_path, make_storage_key, parse_lock_key_index, parse_not_before,
-    queue_depth_refresh_loop, serialize_lock_key_index, should_cancel_claim,
+    MAX_REPORTED_PENDING, QueueDepthRefresh, STORAGE_KEY_PREFIX_LEN, ensure_claim_support,
+    job_claim_path, job_failed_path, job_lock_key_index_path, job_pending_path, make_storage_key,
+    parse_lock_key_index, parse_not_before, queue_depth_refresh_loop, serialize_lock_key_index,
+    should_cancel_claim,
 };
 use crate::jobs::{JobState, Queue};
 use crate::metrics_provider;
@@ -42,10 +42,7 @@ pub fn claimed_job(
         instance: String::new(),
         lost,
         refresher: spawn(async {}),
-        _reservation: Reservation {
-            in_flight: Arc::default(),
-            storage_key: storage_key.clone(),
-        },
+        _reservation: Arc::default(),
         taken_over: false,
     };
     ClaimedJob {
@@ -79,7 +76,8 @@ fn harness() -> Harness {
 /// that wrap the store in a [`HookedStore`] build their `JobStore` by hand.
 fn fs_store() -> (Arc<dyn ObjectStore>, TempDir) {
     let dir = TempDir::new().expect("temp dir");
-    let store: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
     (store, dir)
 }
 
@@ -93,7 +91,7 @@ fn lock_key(value: &str) -> LockKey {
 }
 
 fn dummy_envelope(key: &str) -> JobEnvelope {
-    JobEnvelope::new(Queue::Cache, "test.noop", key, &()).expect("envelope")
+    JobEnvelope::try_new(Queue::Cache, "test.noop", key, &()).expect("envelope")
 }
 
 /// The pending gauge once it reads `expected`, else whatever it last read
@@ -306,6 +304,40 @@ async fn future_storage_key_yields_next_ready_without_claiming() {
     assert!(
         diff < 2,
         "next_ready ({next}) must match scheduled ({scheduled})"
+    );
+}
+
+/// With no backoff a retry can fall in the millisecond the job was scheduled
+/// for, so its new pending file is the one it was claimed from.
+#[tokio::test]
+async fn a_retry_landing_on_its_own_storage_key_survives() {
+    let h = harness();
+    h.store
+        .enqueue(dummy_envelope("cache.ns:sha256:same-key"))
+        .await
+        .expect("enqueue");
+    let claimed = h
+        .store
+        .claim_one(Queue::Cache)
+        .await
+        .expect("claim")
+        .claimed
+        .expect("Some");
+    let scheduled = parse_not_before(&claimed.storage_key).expect("not_before");
+
+    h.store
+        .reschedule(claimed, 1, scheduled)
+        .await
+        .expect("reschedule");
+
+    let retried = h.store.claim_one(Queue::Cache).await.expect("claim");
+    assert_eq!(
+        retried
+            .claimed
+            .expect("the job must survive")
+            .envelope
+            .attempts,
+        1
     );
 }
 
@@ -716,10 +748,7 @@ struct RecordKeys {
 impl StoreHook for RecordKeys {
     async fn before(&self, op: StoreOp<'_>) -> Result<(), StorageError> {
         if let StoreOp::Get { key } | StoreOp::Put { key, .. } = op {
-            self.keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(key.to_string());
+            self.keys.lock().unwrap().push(key.to_string());
         }
         Ok(())
     }
@@ -738,7 +767,7 @@ async fn a_sibling_loop_skips_a_locally_held_job_without_store_io() {
 
     let first = store.claim_one(Queue::Cache).await.expect("claim").claimed;
     let first = first.expect("a job is claimed");
-    let seen = keys.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let seen = keys.lock().unwrap().len();
 
     let second = store.claim_one(Queue::Cache).await.expect("claim").claimed;
     let second = second.expect("the other job is claimed");
@@ -747,13 +776,36 @@ async fn a_sibling_loop_skips_a_locally_held_job_without_store_io() {
         first.envelope.id.clone(),
         job_claim_path(&first.envelope.lock_key),
     ];
-    let touched = keys.lock().unwrap_or_else(PoisonError::into_inner)[seen..]
+    let touched = keys.lock().unwrap()[seen..]
         .iter()
         .any(|key| held.iter().any(|needle| key.contains(needle.as_str())));
     assert!(
         !touched,
         "the second claim must not touch the job a sibling loop holds"
     );
+}
+
+#[tokio::test]
+async fn a_loop_that_ends_or_panics_leaves_its_job_to_its_siblings() {
+    let h = harness();
+    h.store
+        .enqueue(dummy_envelope("cache.ns:sha256:left"))
+        .await
+        .expect("enqueue");
+    for panics in [false, true] {
+        let claimed = h.store.claim_one(Queue::Cache).await.expect("claim");
+        let claimed = claimed.claimed.expect("the job is free");
+        // The claim record would hold the job back until it lapses.
+        let record = job_claim_path(&claimed.envelope.lock_key);
+        h.raw.delete(&record).await.expect("delete the claim");
+        let holder = spawn(async move {
+            let _claimed = claimed;
+            assert!(!panics, "the holder panics");
+        });
+        assert_eq!(holder.await.is_err(), panics);
+    }
+    let last = h.store.claim_one(Queue::Cache).await.expect("claim");
+    assert!(last.claimed.is_some(), "the job is free after the panic");
 }
 
 #[tokio::test]
@@ -982,7 +1034,7 @@ async fn delete_pending_removes_record_and_index() {
 /// retry, so both must dead-letter at once.
 #[test]
 fn a_foreign_kind_or_undecodable_payload_is_terminal() {
-    let envelope = JobEnvelope::new(Queue::Cache, "cache.fetch_blob", "lock", &json!({"a": 1}))
+    let envelope = JobEnvelope::try_new(Queue::Cache, "cache.fetch_blob", "lock", &json!({"a": 1}))
         .expect("envelope");
     assert!(envelope.payload::<Value>(&["cache.fetch_blob"]).is_ok());
     assert!(matches!(
@@ -1365,7 +1417,7 @@ async fn a_job_whose_worker_keeps_dying_dead_letters() {
                 retry_backoff_max_ms: 0,
                 ..JobQueueConfig::default()
             };
-            let store = JobStore::with_retry_policy(&metadata_store, "test-worker", mode, &retry);
+            let store = JobStore::new_with_config(&metadata_store, "test-worker", mode, &retry);
             store
                 .enqueue(dummy_envelope("cache.ns:sha256:crash"))
                 .await
@@ -1697,7 +1749,7 @@ async fn complete_cleanup_failure_fails_over_to_retry() {
 async fn claim_ttl_knob_stamps_the_claim_lease() {
     metrics_provider::initialize_metrics();
     let (raw, _dir) = fs_store();
-    let store = Arc::new(JobStore::with_retry_policy(
+    let store = Arc::new(JobStore::new_with_config(
         &metadata_store_over(raw.clone()),
         "test-worker",
         ClaimMode::Atomic,

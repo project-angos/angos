@@ -1,4 +1,4 @@
-use std::io;
+use std::io::Error as IoError;
 
 use hyper::StatusCode;
 use hyper::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
@@ -42,6 +42,7 @@ fn owes_a_spec_code(error: &registry::Error) -> bool {
         | registry::Error::ManifestBodyTooLarge { .. }
         | registry::Error::BlobBodyTooLarge { .. }
         | registry::Error::ChunkTooSmall { .. }
+        | registry::Error::BlobUploadInvalid
         | registry::Error::ManifestInvalid(_)
         | registry::Error::ManifestUnknown
         | registry::Error::NameInvalid
@@ -121,6 +122,7 @@ fn server_answers() -> Vec<Answer> {
                 status_code: StatusCode::TOO_MANY_REQUESTS,
                 code: "TOOMANYREQUESTS".to_string(),
                 msg: Some("slow down".to_string()),
+                retry_after: None,
             },
             429,
             "TOOMANYREQUESTS",
@@ -180,6 +182,12 @@ fn registry_refusals() -> Vec<(registry::Error, u16, &'static str, Option<&'stat
             413,
             "BLOB_UPLOAD_INVALID",
             Some("blob body exceeds supported size limit of 42 bytes"),
+        ),
+        (
+            registry::Error::BlobUploadInvalid,
+            400,
+            "BLOB_UPLOAD_INVALID",
+            Some("upload lost bytes it had stored: start it again"),
         ),
         (
             registry::Error::ChunkTooSmall { min: 42 },
@@ -259,7 +267,7 @@ fn registry_failures() -> Vec<(registry::Error, u16, &'static str, Option<&'stat
         ),
         // A typed variant routes to a generic 500 with its detail left in the log.
         (
-            registry::Error::Io(io::Error::other("disk full")),
+            registry::Error::Io(IoError::other("disk full")),
             500,
             "INTERNAL_ERROR",
             None,
@@ -355,6 +363,7 @@ fn a_5xx_body_omits_the_internal_error_string() {
             status_code: StatusCode::BAD_GATEWAY,
             code: "UPSTREAM".to_string(),
             msg: Some(secret.to_string()),
+            retry_after: None,
         },
     ];
     for error in errors {

@@ -57,7 +57,7 @@ impl BlobStore {
                     return None;
                 }
                 let (namespace, session_id) = parse_upload_key(&upload.key)?;
-                let namespace = Namespace::new(namespace).ok()?;
+                let namespace = Namespace::try_new(namespace).ok()?;
                 // A key naming no session was never opened by angos, so it is
                 // not ours to abort.
                 let session_id: UploadSessionId = session_id.parse().ok()?;
@@ -232,12 +232,13 @@ mod tests {
         async fn write_upload(
             &self,
             _key: &str,
+            _offset: u64,
             _body: ByteStream,
             _len: Option<u64>,
         ) -> Result<u64, StorageError> {
             unimplemented!("not reached by orphan listing")
         }
-        async fn complete_upload(&self, _key: &str) -> Result<(), StorageError> {
+        async fn complete_upload(&self, _key: &str, _size: u64) -> Result<(), StorageError> {
             unimplemented!("not reached by orphan listing")
         }
         async fn abort_upload(&self, _key: &str) -> Result<(), StorageError> {
@@ -256,7 +257,7 @@ mod tests {
             ),
             (StorageError::NotFound, true),
         ] {
-            let key = Namespace::new("test-repo")
+            let key = Namespace::try_new("test-repo")
                 .unwrap()
                 .upload_path(&UploadSessionId::generate());
             let store = BlobStore::new(

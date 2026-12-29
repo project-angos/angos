@@ -3,6 +3,8 @@
 //! the `listing` object whose presence marks the layer indexed.
 
 use bytes::Bytes;
+use futures_util::future::ready;
+use futures_util::{Stream, TryStreamExt};
 use serde::de::DeserializeOwned;
 use tokio::task::spawn_blocking;
 
@@ -12,7 +14,7 @@ use angos_storage::{BoxedReader, Error as StorageError};
 
 use crate::layer::{Checkpoints, Indexed};
 use crate::registry::Error;
-use crate::registry::keys::DigestExt;
+use crate::registry::keys::{DigestExt, LAYERS_ROOT, parse_layer_key};
 use crate::registry::metadata_store::MetadataStore;
 
 impl MetadataStore {
@@ -104,6 +106,14 @@ impl MetadataStore {
             .put(&digest.layer_listing_path(), body)
             .await?;
         Ok(())
+    }
+
+    /// Every layer with a stored listing, or part of one, once per object.
+    pub fn stream_listed_layers(&self) -> impl Stream<Item = Result<Digest, Error>> + Send + '_ {
+        self.object_store()
+            .list_all(LAYERS_ROOT)
+            .map_err(Error::from)
+            .try_filter_map(|key| ready(Ok(parse_layer_key(&key))))
     }
 
     /// Delete a layer's listing with all its chunks.

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 use reqwest::Client;
 use url::Url;
@@ -18,7 +19,7 @@ pub fn build_dispatcher(webhooks: HashMap<String, EventWebhookConfig>) -> EventD
     metrics_provider::initialize_metrics();
     // Every webhook enabled for every repository: most tests exercise delivery alone.
     let global: Vec<String> = webhooks.keys().cloned().collect();
-    EventDispatcher::new(webhooks, global, HashMap::new())
+    EventDispatcher::try_new(webhooks, global, HashMap::new())
         .expect("dispatcher should build in tests")
 }
 
@@ -46,7 +47,7 @@ pub fn create_test_event() -> Event {
             digest: digest.clone(),
             reference: Reference::Digest(digest),
         },
-        &Namespace::new("library/nginx").expect("test namespace should parse"),
+        &Namespace::try_new("library/nginx").expect("test namespace should parse"),
         "docker-hub",
         None,
     )
@@ -76,7 +77,7 @@ pub fn create_test_webhook_config(
         policy,
         token: token.map(|t| Secret::new(t.to_string())),
         signing_secret: None,
-        timeout_ms: 5000,
+        timeout_ms: NonZeroU64::new(5000).unwrap(),
         max_retries: Some(max_retries),
         events: vec![EventKind::ManifestPush],
         repository_filter: None,

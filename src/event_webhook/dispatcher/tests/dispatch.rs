@@ -26,7 +26,7 @@ fn an_unreadable_ca_bundle_fails_the_dispatcher() {
     );
     config.tls.server_ca_bundle = Some(Pem::File(PathBuf::from("/nonexistent/ca.pem")));
     let webhooks = HashMap::from([("hook".to_string(), config)]);
-    assert!(EventDispatcher::new(webhooks, Vec::new(), HashMap::new()).is_err());
+    assert!(EventDispatcher::try_new(webhooks, Vec::new(), HashMap::new()).is_err());
 }
 
 #[tokio::test]
@@ -80,7 +80,7 @@ async fn dispatch_reaches_only_the_webhooks_the_repository_enables() {
             (name.to_string(), config)
         })
         .collect();
-    let dispatcher = EventDispatcher::new(
+    let dispatcher = EventDispatcher::try_new(
         webhooks,
         vec!["slack".to_string()],
         HashMap::from([("docker-hub".to_string(), vec!["audit".to_string()])]),

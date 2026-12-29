@@ -103,17 +103,30 @@ impl Backend {
         }
     }
 
-    /// The open multipart upload id, if any, and its committed parts.
+    /// The open multipart upload id, if any, and the parts within the first
+    /// `size` bytes with their total. A failed write may have left parts past
+    /// them, which the next ones replace, taking the same numbers.
     async fn recover_upload(
         &self,
         key: &str,
-    ) -> Result<(Option<String>, Vec<UploadedPart>), Error> {
+        size: u64,
+    ) -> Result<(Option<String>, Vec<UploadedPart>, u64), Error> {
         let upload_id = self.search_upload_id(key).await?;
-        let parts = match &upload_id {
+        let mut parts = match &upload_id {
             Some(id) => self.client.list_parts(key, id).await?,
             None => Vec::new(),
         };
-        Ok((upload_id, parts))
+        let mut kept = 0;
+        let mut committed = 0;
+        for part in &parts {
+            if committed + part.size > size {
+                break;
+            }
+            committed += part.size;
+            kept += 1;
+        }
+        parts.truncate(kept);
+        Ok((upload_id, parts, committed))
     }
 
     async fn search_upload_id(&self, key: &str) -> Result<Option<String>, Error> {
@@ -134,15 +147,6 @@ impl Backend {
             }
             key_marker = listing.next_key_marker;
             upload_id_marker = listing.next_upload_id_marker;
-        }
-    }
-
-    /// The size of the remainder staged at `offset`, 0 when there is none.
-    async fn staged_size(&self, key: &str, offset: u64) -> Result<u64, Error> {
-        match self.client.head_object(&staged_key(key, offset)).await {
-            Ok(head) => Ok(head.size),
-            Err(S3Error::NotFound(_)) => Ok(0),
-            Err(e) => Err(e.into()),
         }
     }
 
@@ -372,23 +376,17 @@ impl ObjectStore for Backend {
     async fn write_upload(
         &self,
         key: &str,
+        offset: u64,
         body: ByteStream,
         len: Option<u64>,
     ) -> Result<u64, Error> {
         // Concurrent writes to one upload are unsupported: both would recover
         // the same offset and race the staged remainder.
-        let (mut upload_id, mut parts) = self.recover_upload(key).await?;
-        let committed_size = parts.iter().map(|p| p.size).sum::<u64>();
-
-        if len == Some(0) {
-            let staged_len = self.staged_size(key, committed_size).await?;
-            return committed_size
-                .checked_add(staged_len)
-                .ok_or_else(|| Error::Backend("upload size overflow".to_string()));
-        }
+        let (mut upload_id, mut parts, committed_size) = self.recover_upload(key, offset).await?;
 
         let read_key = staged_key(key, committed_size);
-        let (staged, staged_len) = staged_stream(&self.client, &read_key).await?;
+        let staged_len = offset - committed_size;
+        let staged = staged_stream(&self.client, &read_key, staged_len).await?;
         let mut reader = StreamReader::new(staged.chain(body));
 
         // The remainder keeps its part buffer until it is written below.
@@ -442,26 +440,26 @@ impl ObjectStore for Backend {
         Some(self.part_size)
     }
 
-    async fn complete_upload(&self, key: &str) -> Result<(), Error> {
-        let (upload_id, mut parts) = self.recover_upload(key).await?;
-        let committed_size = parts.iter().map(|p| p.size).sum::<u64>();
+    async fn complete_upload(&self, key: &str, size: u64) -> Result<(), Error> {
+        let (upload_id, mut parts, committed_size) = self.recover_upload(key, size).await?;
 
         let read_key = staged_key(key, committed_size);
-        let staged_len = self.staged_size(key, committed_size).await?;
+        let staged_len = size - committed_size;
 
-        match (upload_id, staged_len) {
-            (None, 0) => match self.head(key).await {
+        match upload_id {
+            None if staged_len > 0 && self.exists(&read_key).await? => {
+                self.move_object(&read_key, key).await?;
+            }
+            None => match self.head(key).await {
                 // A re-run of a completed upload must not empty its object.
                 Ok(_) => {}
                 Err(Error::NotFound) => self.client.put_object(key, Bytes::new()).await?,
                 Err(e) => return Err(e),
             },
-            (None, _) => self.move_object(&read_key, key).await?,
-            (Some(upload_id), staged) => {
-                if staged > 0 {
-                    let staged = self.client.get_object(&read_key, None).await?;
-                    let body: ByteStream = Box::pin(ReaderStream::new(staged.body));
-                    self.upload_part(key, &upload_id, &mut parts, staged.content_length, body)
+            Some(upload_id) => {
+                if staged_len > 0 {
+                    let body = staged_stream(&self.client, &read_key, staged_len).await?;
+                    self.upload_part(key, &upload_id, &mut parts, staged_len, body)
                         .await?;
                 }
 
@@ -601,17 +599,18 @@ fn staged_key(key: &str, offset: u64) -> String {
     format!("{}/{offset}", staged_container(key))
 }
 
+/// The first `len` bytes staged, which a failed write may have grown past them.
 /// Streamed rather than loaded, as the chunked path already buffers a whole
-/// part. The length is zero when nothing is staged.
-async fn staged_stream(client: &S3Backend, staging: &str) -> Result<(ByteStream, u64), Error> {
-    match client.get_object(staging, None).await {
-        Ok(staged) => Ok((
-            Box::pin(ReaderStream::new(staged.body)),
-            staged.content_length,
-        )),
-        Err(S3Error::NotFound(_)) => Ok((Box::pin(stream::empty()), 0)),
-        Err(e) => Err(e.into()),
+/// part.
+async fn staged_stream(client: &S3Backend, staging: &str, len: u64) -> Result<ByteStream, Error> {
+    if len == 0 {
+        return Ok(Box::pin(stream::empty()));
     }
+    let staged = client.get_object(staging, None).await?;
+    if staged.content_length < len {
+        return Err(Error::NotFound);
+    }
+    Ok(Box::pin(ReaderStream::new(staged.body.take(len))))
 }
 
 async fn ensure_upload_id(

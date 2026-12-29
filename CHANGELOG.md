@@ -83,6 +83,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `angos scrub` applies `--concurrency` to its filesystem listing reclaim instead of handling one namespace and one listing at a time.
 - The scanner service stops on `SIGTERM` and kills the scans in flight instead of leaving their scanner processes behind; the registry retries their jobs.
 - A chunk refused for its range has its body read, up to 64 MiB, before the `416`, so the client sees the answer instead of a connection reset.
+- JSON and empty responses carry a `Content-Length` instead of going out chunked.
+- The `_catalog` body lists only `repositories`, as the specification defines it, and no longer repeats the next page's path in a `next` field.
+- The web UI disarms a delete confirmation when you leave the page, so the next page's Delete button asks again.
+- The Vulnerabilities tab shows the report of the selected platform even when an earlier selection's report arrives last.
+- Deleting a manifest page keeps its "Could not delete N of M manifests" banner when it returns to the namespace.
+- A failed "Load more" shows its error above the repositories or pull history already loaded instead of replacing them.
+- A `GET` of a manifest whose stored body is gone answers `MANIFEST_UNKNOWN`, as its `HEAD` does, instead of `BLOB_UNKNOWN`.
+- A manifest push by sha512 digest names that digest in its webhook events, and re-pushing it onto the immutable tag that already holds it succeeds instead of answering `409`.
+- A manifest push whose body does not match its digest fails before Angos sends its webhook events.
+- A pull-through cache refuses an upstream manifest whose body does not match its `Docker-Content-Digest`, and answers a blob `HEAD` with the digest the client asked for.
+- A pull-through cache stores a tag under the digest its upstream names, so it no longer fetches the tag again on every pull from an upstream that uses sha512.
+- The revision listing shows manifests that refer to each other, such as an index whose `subject` is one of its own children.
+- A single-request blob upload (`POST ?digest=`) that fails no longer leaves its upload session behind.
+- A blob upload that lands while garbage collection runs over the same digest answers a retryable error instead of reporting a blob the collector may delete.
+- OIDC discovery works for an issuer configured with a trailing slash, as Auth0 uses.
+- One JWKS key of a type angos does not support no longer breaks every login of its OIDC provider, and Ed25519 (`EdDSA`) signing keys now work.
+- The server refuses at startup an identity whose `password` no password can match, such as a hash of another algorithm or one cut short.
+- With `retry_backoff_min_ms = 0`, a failed job no longer deletes itself while it reschedules.
+- `angos reconcile scan --force` and `angos reconcile index --force` no longer lose an item that already has an ordinary job pending.
+- Reclaiming unused layer listings spares one that an index job wrote within `gc_grace_secs`, so it no longer breaks a listing under construction.
+- `angos scrub` quarantines a blob reference whose namespace is invalid, which used to keep its blob forever.
+- The server refuses at startup an S3 `presign_ttl_secs` of 0 or above 604,800 (7 days) and a `multipart_copy_threshold` above 5 GiB, which S3 rejects on every request.
+- On NFS, a create that the client had to send twice no longer reports that another writer won.
+- With `sync_to_disk = true`, the filesystem store also syncs the directory of each file it writes, so a crash no longer loses the file after the server confirmed it.
+- On shutdown the server stops claiming background jobs at once, so its connections and its jobs share one `shutdown_drain_secs` instead of taking two in a row.
+- The server refuses at startup a scanner `url` that is not HTTP or HTTPS, and a scanner `timeout_secs` or event webhook `timeout_ms` of 0.
+- A client can send an upload chunk again after it failed part-way, where the registry used to answer `DIGEST_INVALID` and drop the upload.
+- Angos logs a warning at startup when the metadata filesystem ignores case, as macOS and Windows volumes do by default, because tags that differ only in case become one tag there.
 
 ### Security
 
@@ -118,6 +146,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The web UI links a vulnerability finding to its help page only when the report gives an `http` or `https` address.
 - The scanner service closes a connection whose request head takes longer than 30 seconds, so a client without the token can no longer hold one open forever.
 - Replication offers a downstream as a blob mount source only a namespace of the pushing repository that the downstream replicates, so a bare-host downstream no longer learns the names of other repositories' namespaces.
+- `authorization_webhook = ""` on a repository now disables the global webhook there, as the documentation states: until now the global webhook still applied. Remove the empty value from a repository that must keep the global webhook.
 
 ## 1.14.0
 

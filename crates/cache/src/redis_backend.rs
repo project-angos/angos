@@ -53,7 +53,7 @@ impl fmt::Debug for Backend {
 }
 
 impl Backend {
-    pub fn new(config: &BackendConfig) -> Result<Self, Error> {
+    pub fn try_new(config: &BackendConfig) -> Result<Self, Error> {
         info!("Using Redis cache store");
         let client = Client::open(config.url.expose().0.as_str())?;
         let connection = client.get_connection_manager_lazy(
@@ -93,7 +93,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_store_and_retrieve() {
-        let cache = Backend::new(&BackendConfig {
+        let cache = Backend::try_new(&BackendConfig {
             url: Secret::new(RedisUrl::try_from("redis://localhost:6379/0".to_string()).unwrap()),
             key_prefix: String::new(),
         })
@@ -112,7 +112,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_against_an_unreachable_redis_fails_within_a_second() {
-        let cache = Backend::new(&BackendConfig {
+        let cache = Backend::try_new(&BackendConfig {
             url: Secret::new(RedisUrl::try_from("redis://127.0.0.1:1".to_string()).unwrap()),
             key_prefix: String::new(),
         })

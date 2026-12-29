@@ -74,7 +74,7 @@ fn context(command: &Command) -> Arc<ServerContext> {
 async fn test_hot_reload_adds_and_removes_webhook_via_command() {
     let has_dispatcher = |command: &Command| context(command).registry.event_dispatcher().is_some();
     let (config, _blobs, _meta) = tempdir_config("");
-    let command = Command::new(&config).await.unwrap();
+    let command = Command::try_new(&config).await.unwrap();
     assert!(!has_dispatcher(&command));
 
     let (with_hook, _hook_blobs, _hook_meta) =
@@ -107,7 +107,7 @@ async fn test_hot_reload_inflight_old_dispatcher_still_works() {
         .await;
 
     let (config_old, _blobs_old, _meta_old) = create_config_with_webhook(&server_old.uri());
-    let command = Command::new(&config_old).await.unwrap();
+    let command = Command::try_new(&config_old).await.unwrap();
 
     let old_context = context(&command);
 
@@ -139,7 +139,7 @@ async fn test_command_shutdown_drains_in_flight_async_delivery() {
         .await;
 
     let (config, _blobs, _meta) = create_config_with_webhook(&server.uri());
-    let command = Command::new(&config).await.unwrap();
+    let command = Command::try_new(&config).await.unwrap();
 
     let context = context(&command);
     context
@@ -156,6 +156,52 @@ async fn test_command_shutdown_drains_in_flight_async_delivery() {
         requests.len(),
         1,
         "Command::shutdown() must drain in-flight async webhook deliveries"
+    );
+}
+
+/// A job claimed while the connections drain would only start its own grace
+/// period then, so the loops stop claiming as soon as shutdown begins.
+#[tokio::test]
+async fn shutdown_claims_no_job_while_deliveries_drain() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(1500)))
+        .mount(&server)
+        .await;
+    let (config, _blobs, _meta) = tempdir_config(&format!(
+        r#"
+        event_webhooks = ["slow_hook"]
+
+        [event_webhook.slow_hook]
+        url = "{}"
+        policy = "async"
+        events = ["manifest.push"]
+    "#,
+        server.uri()
+    ));
+    let StoreContext { metadata_store, .. } =
+        bootstrap::maintenance_context(&config).await.unwrap();
+    let queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
+    // Deferred by a second, the job comes due while the delivery drains.
+    queue
+        .enqueue(JobEnvelope::try_new(Queue::Index, "test.foreign", "lock", &()).unwrap())
+        .await
+        .unwrap();
+    let claimed = queue.claim_one(Queue::Index).await.unwrap().claimed;
+    queue.defer(claimed.unwrap()).await.unwrap();
+
+    let command = Command::try_new(&config).await.unwrap();
+    context(&command)
+        .registry
+        .dispatch_events(&[create_test_event()])
+        .await
+        .unwrap();
+    command.shutdown_with_timeout(Duration::from_secs(10)).await;
+
+    assert_eq!(
+        queue.count_pending(Queue::Index, 0).await.unwrap(),
+        1,
+        "a job that came due during shutdown must be left to the next process"
     );
 }
 
@@ -184,7 +230,7 @@ async fn test_notify_config_change_insecure_to_tls_does_not_fail() {
     init_crypto_provider();
 
     let (insecure_config, _blobs, _meta) = tempdir_config("");
-    let command = Command::new(&insecure_config).await.unwrap();
+    let command = Command::try_new(&insecure_config).await.unwrap();
 
     let (tls_config, _tls_blobs, _tls_meta, _temp_files) = create_tls_config();
     let result = command.notify_config_change(&tls_config).await;
@@ -197,7 +243,7 @@ async fn test_notify_config_change_tls_to_insecure_does_not_fail() {
     init_crypto_provider();
 
     let (tls_config, _tls_blobs, _tls_meta, _temp_files) = create_tls_config();
-    let command = Command::new(&tls_config).await.unwrap();
+    let command = Command::try_new(&tls_config).await.unwrap();
 
     let (insecure_config, _blobs, _meta) = tempdir_config("");
     let result = command.notify_config_change(&insecure_config).await;
@@ -213,7 +259,7 @@ async fn assert_refused_without_new_loops(command: &Command, refused: &Configura
     let refused_queue = JobStore::new(&metadata_store, "test", ClaimMode::Atomic);
     // An index loop claims this on its first poll and dead-letters the kind.
     refused_queue
-        .enqueue(JobEnvelope::new(Queue::Index, "test.foreign", "lock", &()).unwrap())
+        .enqueue(JobEnvelope::try_new(Queue::Index, "test.foreign", "lock", &()).unwrap())
         .await
         .unwrap();
     let running = command.in_process_loops.load_full();
@@ -235,13 +281,13 @@ async fn assert_refused_without_new_loops(command: &Command, refused: &Configura
 #[tokio::test]
 async fn a_reload_refused_by_the_server_context_starts_no_loops() {
     let (config, _blobs, _meta) = tempdir_config("");
-    let command = Command::new(&config).await.unwrap();
+    let command = Command::try_new(&config).await.unwrap();
 
     let (colliding, _colliding_blobs, _colliding_meta) = tempdir_config(
         r#"
         [auth.identity.ci]
         username = "github-actions"
-        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ"
+        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ$dGVzdGhhc2h0ZXN0aGFzaHRlc3RoYXNodGVzdGhhc2g"
 
         [auth.oidc.github-actions]
         issuer = "https://token.actions.githubusercontent.com"
@@ -254,7 +300,7 @@ async fn a_reload_refused_by_the_server_context_starts_no_loops() {
 async fn a_reload_refused_by_its_certificate_starts_no_loops() {
     init_crypto_provider();
     let (config, _blobs, _meta, _temp_files) = create_tls_config();
-    let command = Command::new(&config).await.unwrap();
+    let command = Command::try_new(&config).await.unwrap();
 
     let (missing_cert, _missing_blobs, _missing_meta) = tempdir_config(
         r#"

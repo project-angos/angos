@@ -74,6 +74,7 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 name = "angos"
 version = "1.14.0"
 edition = "2024"
+rust-version = "1.98"
 
 [profile.release]
 opt-level = 3

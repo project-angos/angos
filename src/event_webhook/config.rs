@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
@@ -27,7 +29,7 @@ pub struct EventWebhookConfig {
     #[serde(default, deserialize_with = "deserialize_secret")]
     pub signing_secret: Option<Secret<String>>,
     #[serde(default = "default_timeout_ms")]
-    pub timeout_ms: u64,
+    pub timeout_ms: NonZeroU64,
     /// The explicit retry budget; [`Self::max_retries`] fills in the policy's
     /// default when absent.
     #[serde(default, deserialize_with = "deserialize_max_retries")]
@@ -54,8 +56,8 @@ impl EventWebhookConfig {
     }
 }
 
-fn default_timeout_ms() -> u64 {
-    5000
+fn default_timeout_ms() -> NonZeroU64 {
+    NonZeroU64::MIN.saturating_add(5000 - 1)
 }
 
 fn deserialize_secret<'de, D>(deserializer: D) -> Result<Option<Secret<String>>, D::Error>
@@ -92,11 +94,13 @@ where
 mod tests {
     use std::path::PathBuf;
 
+    use toml::de::Error as TomlError;
+
     use angos_mtls_client::Pem;
 
     use crate::event_webhook::config::EventWebhookConfig;
 
-    fn parse(fields: &str) -> Result<EventWebhookConfig, toml::de::Error> {
+    fn parse(fields: &str) -> Result<EventWebhookConfig, TomlError> {
         toml::from_str(&format!(
             "url = \"https://example.com/webhook\"\nevents = [\"manifest.push\"]\n{fields}"
         ))

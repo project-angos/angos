@@ -3,16 +3,17 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
+use tokio::spawn;
 use tokio::sync::oneshot;
 
-use crate::fs::Backend;
+use crate::fs::{Backend, Durability, link_if_absent};
 use crate::test_util::frame;
 use crate::tests::object_store_conformance;
 use crate::{ByteStream, Error, ObjectStore};
 
 fn backend(dir: &TempDir) -> Backend {
-    Backend::new(dir.path(), false)
+    Backend::new(dir.path(), Durability::Buffered)
 }
 
 object_store_conformance!({
@@ -61,14 +62,14 @@ async fn delete_prunes_empty_ancestors_up_to_root() {
     assert!(dir.path().join("tags/live/current").exists());
 }
 
-/// A write that opened the staging file before the promotion, or appended
+/// A write that opened the staging file before the promotion, or wrote
 /// after the caller's size check, must not reach the promoted blob.
 #[tokio::test]
 async fn promote_upload_publishes_only_verified_bytes() {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(backend(&dir));
     store
-        .write_upload("up/data", frame(b"verified"), Some(8))
+        .write_upload("up/data", 0, frame(b"verified"), Some(8))
         .await
         .unwrap();
 
@@ -80,13 +81,13 @@ async fn promote_upload_publishes_only_verified_bytes() {
         let _ = release_rx.await;
         Ok(Bytes::from_static(b"late"))
     }));
-    let writer = tokio::spawn({
+    let writer = spawn({
         let store = store.clone();
-        async move { store.write_upload("up/data", body, Some(4)).await }
+        async move { store.write_upload("up/data", 8, body, Some(4)).await }
     });
     opened_rx.await.unwrap();
     store
-        .write_upload("up/data", frame(b"tail"), Some(4))
+        .write_upload("up/data", 8, frame(b"tail"), Some(4))
         .await
         .unwrap();
 
@@ -133,7 +134,7 @@ async fn prune_empty_ancestors_refuses_to_escape_root_via_dotdot() {
     let outside = dir.path().join("outside");
     stdfs::create_dir(&outside).unwrap();
 
-    let store = Backend::new(&root, false);
+    let store = Backend::new(&root, Durability::Buffered);
 
     store.prune_empty_ancestors("../outside/leaf").await;
 
@@ -229,24 +230,32 @@ async fn list_after_pages_in_lexical_order_from_any_cursor() {
     }
 }
 
-#[tokio::test]
-async fn writes_round_trip_with_durability_enabled() {
+/// The same contract with every write synced, its directory included.
+mod fsync {
+    use tempfile::TempDir;
+
+    use crate::fs::{Backend, Durability};
+    use crate::tests::object_store_conformance;
+
+    object_store_conformance!({
+        let dir = TempDir::new().unwrap();
+        let store = Backend::new(dir.path(), Durability::Fsync);
+        (store, dir)
+    });
+}
+
+/// A retransmitted `LINK` finds the name its first attempt created, so linking
+/// the same file again is still a win, unlike linking another one.
+#[test]
+fn a_repeated_link_of_the_same_file_still_wins() {
     let dir = TempDir::new().unwrap();
-    let store = Backend::new(dir.path(), true);
+    let path = dir.path().join("claim");
+    let winner = NamedTempFile::new_in(dir.path()).unwrap();
+    let loser = NamedTempFile::new_in(dir.path()).unwrap();
 
-    store
-        .put("dir/k", Bytes::from_static(b"durable"))
-        .await
-        .unwrap();
-    assert_eq!(store.get("dir/k").await.unwrap(), b"durable");
-
-    let written = store
-        .write_upload("up/synced", frame(b"durable bytes"), Some(13))
-        .await
-        .unwrap();
-    store.complete_upload("up/synced").await.unwrap();
-    assert_eq!(written, 13);
-    assert_eq!(store.get("up/synced").await.unwrap(), b"durable bytes");
+    assert!(link_if_absent(&winner, &path).unwrap());
+    assert!(link_if_absent(&winner, &path).unwrap());
+    assert!(!link_if_absent(&loser, &path).unwrap());
 }
 
 #[tokio::test]
@@ -279,7 +288,7 @@ async fn concurrent_writes_under_shared_parent_all_succeed() {
     let mut handles = Vec::with_capacity(TASKS);
     for i in 0..TASKS {
         let store = store.clone();
-        handles.push(tokio::spawn(async move {
+        handles.push(spawn(async move {
             store
                 .put(&format!("shard/file-{i}"), Bytes::from(format!("body-{i}")))
                 .await

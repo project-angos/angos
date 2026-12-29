@@ -28,11 +28,10 @@ pub enum KeyCategory {
     /// store): a layer's filesystem listing, derived from its blob.
     LayerListing,
     /// `v2/ref/{alg}/{prefix}/{hash}/{ns}!own` or `.../{ns}!r/{entry}`
-    /// (metadata store); the namespace is raw, its validity being a validation
-    /// concern.
+    /// (metadata store).
     BlobRef {
         digest: Digest,
-        namespace: String,
+        namespace: Namespace,
         link: LinkKind,
     },
     /// `v2/ns/{ns}!tag/{tag}!/{ord}.{kind}.{alg}.{hash}` (metadata store): one
@@ -107,8 +106,8 @@ pub enum UploadArtifact {
     ChunkClaim,
 }
 
-/// Prefix of the startup CAS-probe objects at the store root.
-const PROBE_KEY_PREFIX: &str = "_angos_probe_";
+/// Prefix of the startup probe objects at the store root.
+pub const PROBE_KEY_PREFIX: &str = "_angos_probe_";
 
 /// The only reserved segment left after the namespace in a repository key.
 /// Valid namespace components never start with `_`, so it unambiguously ends
@@ -159,7 +158,7 @@ pub fn categorize(key: &str) -> KeyCategory {
     }
     if let Some(rest) = strip_prefix_dir(key, CAT_ROOT) {
         return match rest.strip_suffix('!') {
-            Some(name) => Namespace::new(name).map_or(KeyCategory::Unknown, |namespace| {
+            Some(name) => Namespace::try_new(name).map_or(KeyCategory::Unknown, |namespace| {
                 KeyCategory::CatalogIndex { namespace }
             }),
             None => KeyCategory::Unknown,
@@ -233,13 +232,16 @@ fn categorize_ref(rest: &str) -> KeyCategory {
     let Some(digest) = parse_sharded(algorithm, prefix, hash) else {
         return KeyCategory::Unknown;
     };
-    match digest.parse_blob_ref(tail) {
-        Some((namespace, link)) => KeyCategory::BlobRef {
-            digest,
-            namespace,
-            link,
-        },
-        None => KeyCategory::Unknown,
+    let Some((namespace, link)) = digest.parse_blob_ref(tail) else {
+        return KeyCategory::Unknown;
+    };
+    let Ok(namespace) = Namespace::try_new(&namespace) else {
+        return KeyCategory::Unknown;
+    };
+    KeyCategory::BlobRef {
+        digest,
+        namespace,
+        link,
     }
 }
 
@@ -250,7 +252,7 @@ fn categorize_ns(rest: &str) -> KeyCategory {
     let Some((namespace, marker)) = rest.split_once('!') else {
         return KeyCategory::Unknown;
     };
-    let Ok(namespace) = Namespace::new(namespace) else {
+    let Ok(namespace) = Namespace::try_new(namespace) else {
         return KeyCategory::Unknown;
     };
     if let Some((kind @ ("tag" | "hist"), entries)) = marker.split_once('/') {
@@ -258,7 +260,7 @@ fn categorize_ns(rest: &str) -> KeyCategory {
             return KeyCategory::Unknown;
         };
         let claim = kind == "tag" && entry == TAG_CLAIM;
-        let Ok(tag) = Tag::new(tag) else {
+        let Ok(tag) = Tag::try_new(tag) else {
             return KeyCategory::Unknown;
         };
         if !claim && entry.parse::<TagEntry>().is_err() {
@@ -298,7 +300,7 @@ fn categorize_ns(rest: &str) -> KeyCategory {
 fn categorize_atime(namespace: Namespace, rest: &str) -> KeyCategory {
     if let Some((target, chunk)) = rest.split_once(&format!("!{ATIME_COMPACTED}/")) {
         let target_valid = match target.split_once('/') {
-            Some(("tag", tag)) => Tag::new(tag).is_ok(),
+            Some(("tag", tag)) => Tag::try_new(tag).is_ok(),
             Some(("rev", digest)) => digest
                 .split_once('/')
                 .is_some_and(|(algorithm, hash)| parse_digest(algorithm, hash).is_some()),
@@ -312,7 +314,7 @@ fn categorize_atime(namespace: Namespace, rest: &str) -> KeyCategory {
     }
     if let Some(tag_rest) = rest.strip_prefix("tag/") {
         if let Some((tag, entry)) = tag_rest.split_once("!/")
-            && let Ok(tag) = Tag::new(tag)
+            && let Ok(tag) = Tag::try_new(tag)
             && parse_atime_entry(entry).is_some()
         {
             return KeyCategory::TagAtimeEntry { namespace, tag };
@@ -433,7 +435,7 @@ mod tests {
     }
 
     fn namespace() -> Namespace {
-        Namespace::new("org/app").unwrap()
+        Namespace::try_new("org/app").unwrap()
     }
 
     #[test]
@@ -477,7 +479,7 @@ mod tests {
         let links = [
             LinkKind::Blob(digest_a()),
             LinkKind::Digest(digest_a()),
-            LinkKind::Tag(Tag::new("v1.0").unwrap()),
+            LinkKind::Tag(Tag::try_new("v1.0").unwrap()),
             LinkKind::Referrer {
                 subject: digest_b(),
                 referrer: digest_a(),
@@ -489,7 +491,7 @@ mod tests {
                 categorize(&digest_a().blob_ref_path(&namespace(), &link)),
                 KeyCategory::BlobRef {
                     digest: digest_a(),
-                    namespace: "org/app".to_string(),
+                    namespace: namespace(),
                     link: link.clone(),
                 },
                 "reference key for {link:?} must round-trip"
@@ -499,7 +501,7 @@ mod tests {
             categorize(&digest_a().blob_ref_own_path(&namespace())),
             KeyCategory::BlobRef {
                 digest: digest_a(),
-                namespace: "org/app".to_string(),
+                namespace: namespace(),
                 link: LinkKind::Blob(digest_a()),
             }
         );
@@ -526,15 +528,15 @@ mod tests {
 
     #[test]
     fn tag_entry_and_atime_paths_round_trip() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         // The epoch stamp, whose ordinal is the highest one a writer produces.
         let key = ns.tag_entry_path(&tag, DateTime::UNIX_EPOCH, TagEntryKind::Set, &digest_a());
         assert_eq!(
             categorize(&key),
             KeyCategory::TagEntry {
                 namespace: namespace(),
-                tag: Tag::new("v1.0").unwrap(),
+                tag: Tag::try_new("v1.0").unwrap(),
             }
         );
         // An immutable tag's claim belongs to its tag, not to the quarantine.
@@ -542,15 +544,15 @@ mod tests {
             categorize(&ns.tag_claim_path(&tag)),
             KeyCategory::TagEntry {
                 namespace: namespace(),
-                tag: Tag::new("v1.0").unwrap(),
+                tag: Tag::try_new("v1.0").unwrap(),
             }
         );
     }
 
     #[test]
     fn atime_entry_paths_round_trip() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         let at = DateTime::UNIX_EPOCH;
         let key = ns
             .atime_entry_path(&LinkKind::Tag(tag.clone()), at, "alice")
@@ -560,7 +562,7 @@ mod tests {
             categorize(&key),
             KeyCategory::TagAtimeEntry {
                 namespace: namespace(),
-                tag: Tag::new("v1.0").unwrap(),
+                tag: Tag::try_new("v1.0").unwrap(),
             }
         );
         assert_eq!(
@@ -596,8 +598,8 @@ mod tests {
 
     #[test]
     fn tag_hist_paths_round_trip() {
-        let ns = Namespace::new("org/app").unwrap();
-        let tag = Tag::new("v1.0").unwrap();
+        let ns = Namespace::try_new("org/app").unwrap();
+        let tag = Tag::try_new("v1.0").unwrap();
         let entry_key =
             ns.tag_entry_path(&tag, DateTime::UNIX_EPOCH, TagEntryKind::Set, &digest_a());
         let file = entry_key.rsplit_once('/').unwrap().1;

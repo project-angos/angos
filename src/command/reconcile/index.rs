@@ -8,14 +8,16 @@
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::pin::pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use argh::FromArgs;
 use async_trait::async_trait;
+use futures_util::future::ready;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use tokio::sync::Mutex;
 use tracing::info;
 
-use angos_oci::Namespace;
+use angos_oci::{Digest, Namespace};
 
 use crate::command::bootstrap::{self, StoreContext};
 use crate::command::maintenance::Error;
@@ -23,12 +25,10 @@ use crate::command::maintenance::action::{Action, JobAction};
 use crate::command::maintenance::check::{self, NamespaceChecker};
 use crate::command::maintenance::executor::{ActionSink, Executor, run_job_store, run_sink};
 use crate::command::maintenance::tags::Rankings;
-use crate::command::maintenance::walk::for_each_key;
 use crate::command::scrub::default_concurrency;
 use crate::configuration::Configuration;
 use crate::layer::{IndexLayerPayload, filesystem_layers};
 use crate::registry::blob_store::BlobStore;
-use crate::registry::keys::{LAYERS_ROOT, parse_layer_key};
 use crate::registry::manifest::read_manifest;
 use crate::registry::metadata_store::MetadataStore;
 use crate::registry::repository_resolver::RepositoryResolver;
@@ -98,11 +98,8 @@ impl NamespaceChecker for IndexChecker {
                 continue;
             }
             for layer in filesystem_layers(&manifest) {
-                let first = self
-                    .seen
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(self.hasher.hash_one(&layer));
+                let hash = self.hasher.hash_one(&layer);
+                let first = self.seen.lock().await.insert(hash);
                 if !first || !self.enqueue {
                     continue;
                 }
@@ -130,27 +127,11 @@ async fn reclaim_listings(
     sink: &dyn ActionSink,
     concurrency: usize,
 ) -> Result<(), Error> {
-    let unwanted = Mutex::new(HashSet::new());
-    let found = &unwanted;
-    for_each_key(
-        metadata_store.object_store(),
-        LAYERS_ROOT,
-        1,
-        |key| async move {
-            if let Some(digest) =
-                parse_layer_key(&key).filter(|digest| !kept.contains(&hasher.hash_one(digest)))
-            {
-                found
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(digest);
-            }
-        },
-    )
-    .await?;
-    let unwanted = unwanted
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
+    let unwanted: HashSet<Digest> = metadata_store
+        .stream_listed_layers()
+        .try_filter(|digest| ready(!kept.contains(&hasher.hash_one(digest))))
+        .try_collect()
+        .await?;
     stream::iter(unwanted.into_iter().map(Ok))
         .try_for_each_concurrent(concurrency, |digest| {
             sink.apply(Action::ReclaimListing(digest))
@@ -169,10 +150,7 @@ async fn check_and_reclaim(
     // `try_for_each_concurrent` takes 0 for no limit.
     let concurrency = concurrency.max(1);
     check::check_namespaces(metadata_store, &checker, sink, concurrency).await?;
-    let kept = checker
-        .seen
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
+    let kept = checker.seen.into_inner();
     reclaim_listings(metadata_store, &kept, &checker.hasher, sink, concurrency).await
 }
 
@@ -235,7 +213,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use serde_json::json;
-    use tokio::sync::Barrier;
+    use tokio::sync::{Barrier, Mutex as AsyncMutex};
     use tokio::time::timeout;
 
     use angos_oci::{Digest, Namespace};
@@ -274,7 +252,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_enqueues_unlisted_layers_of_indexing_repositories_only() {
         let stack = fs_test_stack();
-        let namespace = Namespace::new("apps/web").unwrap();
+        let namespace = Namespace::try_new("apps/web").unwrap();
         let (image, _, layer) =
             seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
         // The walk is over revision records, which the seed helper leaves to
@@ -301,7 +279,7 @@ mod tests {
                 force,
                 enqueue: true,
                 hasher: RandomState::new(),
-                seen: Mutex::new(HashSet::new()),
+                seen: AsyncMutex::default(),
             }
         };
 
@@ -394,7 +372,7 @@ mod tests {
     async fn concurrency_covers_the_walk_and_the_reclaim() {
         let stack = fs_test_stack();
         for name in ["apps/one", "apps/two"] {
-            let namespace = Namespace::new(name).unwrap();
+            let namespace = Namespace::try_new(name).unwrap();
             let manifest = json!({
                 "schemaVersion": 2,
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -438,7 +416,7 @@ mod tests {
             force: false,
             enqueue: true,
             hasher: RandomState::new(),
-            seen: Mutex::new(HashSet::new()),
+            seen: AsyncMutex::default(),
         };
 
         let sink = PairSink {

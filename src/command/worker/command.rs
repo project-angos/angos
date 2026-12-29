@@ -109,7 +109,7 @@ fn resolve_queues(requested: &[String], scan_configured: bool) -> Result<Vec<Que
 }
 
 impl Command {
-    pub async fn new(options: &Options, config: &Configuration) -> Result<Self, Error> {
+    pub async fn try_new(options: &Options, config: &Configuration) -> Result<Self, Error> {
         let context = WorkerContext::build(config).await?;
 
         let mut queues = Vec::new();
@@ -280,7 +280,7 @@ impl WorkerContext {
             blob_store.clone(),
             metadata_store.clone(),
             repositories.clone(),
-            Arc::new(JobStore::with_retry_policy(
+            Arc::new(JobStore::new_with_config(
                 &metadata_store,
                 "worker",
                 claim_mode,
@@ -305,7 +305,7 @@ impl WorkerContext {
     /// A fresh `JobStore` consumer over the shared storage, plus the handler
     /// bound to `queue`.
     fn components_for(&self, queue: Queue) -> Result<Components, Error> {
-        let consumer = Arc::new(JobStore::with_retry_policy(
+        let consumer = Arc::new(JobStore::new_with_config(
             &self.metadata_store,
             &Uuid::new_v4().to_string(),
             self.claim_mode,
@@ -331,7 +331,7 @@ impl WorkerContext {
                         "[global.scan] is required to drain the scan queue".to_string(),
                     ))
                 })?;
-                Arc::new(ScanJobHandler::new(
+                Arc::new(ScanJobHandler::try_new(
                     self.registry.clone(),
                     self.blob_store.clone(),
                     self.metadata_store.clone(),
@@ -364,12 +364,13 @@ mod tests {
     use arc_swap::ArcSwap;
     use async_trait::async_trait;
     use humantime::Duration as HumanDuration;
+    use serde_json::json;
     use tempfile::TempDir;
     use tokio::spawn;
     use tokio::time::{sleep, timeout};
     use tokio_util::sync::CancellationToken;
 
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore};
 
@@ -434,10 +435,11 @@ mod tests {
     fn worker_context() -> (WorkerContext, TempDir) {
         metrics_provider::initialize_metrics();
         let dir = TempDir::new().unwrap();
-        let storage: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let storage: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let metadata_store = Arc::new(MetadataStore::new(storage.clone(), Settings::default()));
         let blob_store = Arc::new(BlobStore::new(storage, None));
-        let repositories = Arc::new(RepositoryResolver::new(Arc::new(HashMap::new())).unwrap());
+        let repositories = Arc::new(RepositoryResolver::try_new(Arc::new(HashMap::new())).unwrap());
 
         let registry = Registry::new(
             blob_store.clone(),
@@ -480,8 +482,7 @@ mod tests {
             ),
         ] {
             let envelope =
-                JobEnvelope::new(foreign_queue, foreign_kind, "lock", &serde_json::json!({}))
-                    .unwrap();
+                JobEnvelope::try_new(foreign_queue, foreign_kind, "lock", &json!({})).unwrap();
             let handler = context.components_for(queue).unwrap().handler;
             let err = handler
                 .execute(&envelope)
@@ -535,7 +536,7 @@ mod tests {
         let (context, dir) = worker_context();
         let polls = PollCount::default();
         let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
-            Arc::new(StorageFsBackend::new(dir.path(), false)),
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered)),
             polls.clone(),
         ));
         let components = Components {
@@ -617,7 +618,7 @@ mod tests {
             token = "scan-secret"
         "#,
         );
-        let command = Command::new(&options, &with_scanner).await.unwrap();
+        let command = Command::try_new(&options, &with_scanner).await.unwrap();
         let running: Vec<Arc<Components>> = command
             .queues
             .iter()

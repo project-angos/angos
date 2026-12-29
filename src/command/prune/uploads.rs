@@ -161,16 +161,13 @@ async fn sweep_one_ref(
     ctx: &RefSweep<'_>,
     key: &str,
     blob: &Digest,
-    namespace_raw: &str,
+    namespace: &Namespace,
 ) -> Result<(), Error> {
     match ctx.blob_store.size(blob).await {
         Ok(_) => return Ok(()),
         Err(RegistryError::BlobUnknown | RegistryError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
-    let Ok(namespace) = Namespace::new(namespace_raw) else {
-        return Ok(());
-    };
     // A key with no timestamp is kept rather than raced against an upload that
     // granted before its bytes landed; a gone key is already revoked.
     let store = ctx.metadata_store.object_store().as_ref();
@@ -185,13 +182,13 @@ async fn sweep_one_ref(
     warn!("prune: purging index entries for byteless blob '{blob}' in '{namespace}'");
     let links = ctx
         .metadata_store
-        .read_blob_index_namespace(&namespace, blob)
+        .read_blob_index_namespace(namespace, blob)
         .await?;
     for link in links {
         // The walked key's age gate does not cover its siblings: a fresh
         // `own` granted before its bytes land is normal, so each entry is
         // gated on its own reference key, a gone one reading as old.
-        let entry_key = blob.blob_ref_path(&namespace, &link);
+        let entry_key = blob.blob_ref_path(namespace, &link);
         if object_younger_than_grace(store, &entry_key, ctx.window_secs)
             .await
             .map_err(RegistryError::from)?
@@ -227,7 +224,7 @@ mod tests {
     use crate::registry::test_utils::{create_test_repositories, for_each_backend};
 
     fn resolver() -> RepositoryResolver {
-        RepositoryResolver::new(create_test_repositories())
+        RepositoryResolver::try_new(create_test_repositories())
             .expect("test repositories must not overlap")
     }
 
@@ -256,7 +253,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_reaps_obsolete_upload_and_keeps_recent() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/app").unwrap();
+            let namespace = Namespace::try_new("test-repo/app").unwrap();
             let blob_store = test_case.blob_store();
 
             let old_uuid = UploadSessionId::generate();
@@ -319,8 +316,8 @@ mod tests {
     async fn sweep_clears_the_fresh_uploads_of_an_orphan_namespace() {
         for_each_backend(async |test_case| {
             let blob_store = test_case.blob_store();
-            let ghost = Namespace::new("ghost/app").unwrap();
-            let owned = Namespace::new("test-repo/app").unwrap();
+            let ghost = Namespace::try_new("ghost/app").unwrap();
+            let owned = Namespace::try_new("test-repo/app").unwrap();
             for namespace in [&ghost, &owned] {
                 blob_store
                     .create_upload(namespace, &UploadSessionId::generate(), None)
@@ -329,7 +326,7 @@ mod tests {
             }
 
             let unconfigured =
-                RepositoryResolver::new(Arc::new(HashMap::new())).expect("empty resolver");
+                RepositoryResolver::try_new(Arc::new(HashMap::new())).expect("empty resolver");
             for (resolver, orphans, cleared) in [
                 (resolver(), OrphanNamespaces::Cleared, vec![&ghost]),
                 (resolver(), OrphanNamespaces::Kept, vec![]),
@@ -359,7 +356,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_ages_a_session_on_its_record() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/shapes").unwrap();
+            let namespace = Namespace::try_new("test-repo/shapes").unwrap();
             let blob_store = test_case.blob_store();
             let objects = blob_store.object_store();
             let old_ts = Utc::now() - Duration::hours(2);
@@ -410,7 +407,7 @@ mod tests {
     #[tokio::test]
     async fn byteless_purge_keeps_young_sibling_own_key() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/byteless-own").unwrap();
+            let namespace = Namespace::try_new("test-repo/byteless-own").unwrap();
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
 
@@ -437,7 +434,7 @@ mod tests {
                 sink: &sink,
             };
             let walked = ghost.blob_ref_path(&namespace, &stale);
-            sweep_one_ref(&ctx, &walked, &ghost, namespace.as_ref())
+            sweep_one_ref(&ctx, &walked, &ghost, &namespace)
                 .await
                 .unwrap();
 
@@ -465,7 +462,7 @@ mod tests {
     #[tokio::test]
     async fn byteless_reference_entries_are_purged_past_the_window() {
         for_each_backend(async |test_case| {
-            let namespace = Namespace::new("test-repo/byteless").unwrap();
+            let namespace = Namespace::try_new("test-repo/byteless").unwrap();
             let blob_store = test_case.blob_store();
             let metadata_store = test_case.metadata_store();
 

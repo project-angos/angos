@@ -242,7 +242,11 @@ fn validate_repositories(
             )));
         }
         let context = format!("referenced in '{repo_name}' repository");
-        validate_auth_webhook_ref(repo.authorization_webhook_ref(), auth_webhooks, &context)?;
+        let webhook = repo
+            .authorization_webhook
+            .as_deref()
+            .filter(|name| !name.is_empty());
+        validate_auth_webhook_ref(webhook, auth_webhooks, &context)?;
         validate_event_webhook_refs(&repo.event_webhooks, event_webhooks, &context)?;
     }
     Ok(())

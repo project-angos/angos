@@ -9,11 +9,15 @@ impl From<registry::Error> for Error {
             registry::Error::Initialization(msg) => Error::Initialization(msg),
             registry::Error::EventDelivery(msg) => Error::Execution(msg),
             error => {
+                // The collector's writer backoff clears in about a second.
+                let retry_after =
+                    matches!(error, registry::Error::ReclamationInProgress(_)).then_some(1);
                 let (status_code, code, msg) = error.oci_answer();
                 Error::Custom {
                     status_code,
                     code: code.to_string(),
                     msg,
+                    retry_after,
                 }
             }
         }

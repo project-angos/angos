@@ -6,11 +6,13 @@
 //! `angos reconcile scan` scans again the images the scan policy finds due.
 
 use std::cmp::Reverse;
+use std::num::NonZeroU64;
 
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
 
 use angos_mtls_client::ClientTls;
 use angos_oci::{Descriptor, Digest, Namespace};
@@ -31,8 +33,32 @@ pub const SCAN_ACTOR: &str = "scan";
 pub const SCAN_ANNOTATION_PREFIX: &str = "io.angos.scan.";
 const CREATED_ANNOTATION: &str = "org.opencontainers.image.created";
 
-fn default_timeout_secs() -> u64 {
-    600
+fn default_timeout_secs() -> NonZeroU64 {
+    NonZeroU64::MIN.saturating_add(600 - 1)
+}
+
+/// The `http` or `https` base URL of the scanner service. `scanner:8080` is a
+/// URL too, of scheme `scanner`, and no request could reach it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "Url")]
+pub struct ScannerUrl(Url);
+
+impl ScannerUrl {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl TryFrom<Url> for ScannerUrl {
+    type Error = String;
+
+    fn try_from(url: Url) -> Result<Self, Self::Error> {
+        if matches!(url.scheme(), "http" | "https") {
+            Ok(Self(url))
+        } else {
+            Err(format!("scanner url '{url}' is not an http or https URL"))
+        }
+    }
 }
 
 /// The `[global.scan]` section: the scanner service every scanning
@@ -42,12 +68,12 @@ fn default_timeout_secs() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct ScanConfig {
     /// Base URL of the scanner service; the handler posts to its `/scan`.
-    pub url: String,
+    pub url: ScannerUrl,
     /// Bearer token the scanner service expects.
     pub token: Secret<String>,
     /// Bound on one scan request, pull and analysis included.
     #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
+    pub timeout_secs: NonZeroU64,
     /// CA bundle trusted, and client identity presented, on scan requests.
     #[serde(flatten)]
     pub tls: ClientTls,
@@ -87,12 +113,19 @@ pub struct ScanImagePayload {
 }
 
 /// A scan job keyed on `scan.{namespace}:{digest}`, so pending scans of one
-/// image coalesce however many pushes name it.
+/// image coalesce however many pushes name it. A forced scan has its own key,
+/// or a pending one that skips a scanned image would swallow it.
 pub fn build_envelope(payload: &ScanImagePayload) -> Result<JobEnvelope, Error> {
-    JobEnvelope::new(
+    JobEnvelope::try_new(
         Queue::Scan,
         SCAN_IMAGE_KIND,
-        &format!("{}.{}:{}", Queue::Scan, payload.namespace, payload.digest),
+        &format!(
+            "{}.{}:{}{}",
+            Queue::Scan,
+            payload.namespace,
+            payload.digest,
+            if payload.force { ":force" } else { "" }
+        ),
         payload,
     )
 }

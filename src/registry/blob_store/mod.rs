@@ -55,7 +55,7 @@ fn present_size(digest: &Digest, size: u64) -> Result<u64, Error> {
 const BLOB_LIST_CONCURRENCY: usize = 32;
 
 /// Default lifetime of a presigned blob download URL.
-pub const DEFAULT_PRESIGN_TTL_SECS: u64 = 1800;
+pub const DEFAULT_PRESIGN_TTL: Duration = Duration::from_mins(30);
 
 /// Summary of an in-progress or completed upload session.
 #[derive(Debug, Clone)]

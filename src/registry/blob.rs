@@ -132,31 +132,34 @@ impl Registry {
         // A namespace no `[repository]` entry matches has no upstream, so it
         // serves what it owns and nothing else.
         let repository = self.resolver.resolve(&request.namespace);
-        let (digest, size) = match repository.filter(|repository| repository.is_pull_through()) {
-            Some(upstream) => self.head_cached_blob(upstream, request, has_access).await?,
-            None if has_access => {
-                let size = self.blob_store.size(&request.digest).await?;
-                (request.digest, size)
+        let size = match repository.filter(|repository| repository.is_pull_through()) {
+            Some(upstream) => {
+                self.head_cached_blob(upstream, &request, has_access)
+                    .await?
             }
+            None if has_access => self.blob_store.size(&request.digest).await?,
             None => return Err(Error::BlobUnknown),
         };
 
-        Ok(BlobDescriptor { digest, size })
+        Ok(BlobDescriptor {
+            digest: request.digest,
+            size,
+        })
     }
 
-    /// HEAD on a pull-through namespace: the cached descriptor when the
+    /// HEAD on a pull-through namespace: the cached blob's size when the
     /// namespace owns the blob and the bytes are there, else the upstream's.
     async fn head_cached_blob(
         &self,
         upstream: &Repository,
-        request: HeadBlobRequest,
+        request: &HeadBlobRequest,
         has_access: bool,
-    ) -> Result<(Digest, u64), Error> {
+    ) -> Result<u64, Error> {
         if has_access {
             match self.blob_store.size(&request.digest).await {
                 Ok(size) => {
                     record_pull_through(&upstream.name, "blob", "hit");
-                    return Ok((request.digest, size));
+                    return Ok(size);
                 }
                 // As on GET, a genuine miss re-heads upstream while every
                 // other error propagates instead of masquerading as a 404.
@@ -266,7 +269,7 @@ impl Registry {
             let (reader, _) = self.blob_store.reader(digest, None).await?;
             return Ok(whole_blob_response(digest, total_length, reader));
         };
-        let (reader, _) = self.blob_store.reader(digest, Some(served.start)).await?;
+        let (reader, _) = self.blob_store.reader(digest, Some(served.start())).await?;
         let reader: BoxedReader = Box::new(reader.take(served.length()));
 
         Ok(BlobStream {
@@ -376,7 +379,7 @@ mod tests {
     use angos_cache::Config as CacheConfig;
     use angos_oci::http_range::ByteWindow;
     use angos_oci::{Namespace, Tag};
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
     use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
     use angos_storage::{Error as StorageError, ObjectStore, PresignedStore};
 
@@ -398,7 +401,7 @@ mod tests {
     async fn test_head_blob() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"test blob content";
 
             let (digest, _) = create_test_blob(registry, namespace, content).await;
@@ -441,13 +444,14 @@ mod tests {
 
     #[tokio::test]
     async fn head_blob_propagates_transient_error_instead_of_404() {
-        let namespace = &Namespace::new("test-repo").unwrap();
+        let namespace = &Namespace::try_new("test-repo").unwrap();
         let digest = Digest::sha256_of_bytes(b"transient-head-blob");
 
         // Only the blob-size `head` fails, so the request still reaches the
         // size probe with access.
         let dir = TempDir::new().unwrap();
-        let inner: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let inner: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let object: Arc<dyn ObjectStore> = Arc::new(HookedStore::new(
             inner,
             FailHeadOf {
@@ -480,7 +484,7 @@ mod tests {
     async fn test_get_blob() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"test blob content";
 
             let (digest, repository) = create_test_blob(registry, namespace, content).await;
@@ -503,7 +507,7 @@ mod tests {
     async fn get_blob_rejects_local_blob_without_namespace_ownership() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"unowned blob content";
             let digest = put_blob_direct(&registry.blob_store, content).await;
             let repository = registry.repository_for_namespace(namespace).unwrap();
@@ -527,7 +531,7 @@ mod tests {
     async fn test_get_blob_with_range() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"test blob content";
 
             let (digest, repository) = create_test_blob(registry, namespace, content).await;
@@ -555,7 +559,7 @@ mod tests {
     async fn delete_blob_rejects_manifest_referenced_blob() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"referenced blob content";
             let digest = put_blob_direct(&registry.blob_store, content).await;
 
@@ -607,7 +611,7 @@ mod tests {
     async fn deleted_blob_is_unreadable_despite_stale_manifest_reference() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"stale referenced blob";
             let digest = put_blob_direct(&registry.blob_store, content).await;
             let ownership = &registry.metadata_store;
@@ -654,7 +658,7 @@ mod tests {
     async fn delete_blob_rejects_all_metadata_references() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let parent = put_blob_direct(&registry.blob_store, b"index manifest").await;
             // Every kind is backed only while a referring manifest's revision
             // resolves, so each case names `parent`.
@@ -669,7 +673,7 @@ mod tests {
 
             let cases = [
                 LinkKind::Digest(Digest::sha256_of_bytes(b"digest reference")),
-                LinkKind::Tag(Tag::new("latest").unwrap()),
+                LinkKind::Tag(Tag::try_new("latest").unwrap()),
                 LinkKind::ReferencedBy(parent.clone()),
                 LinkKind::Referrer {
                     subject,
@@ -740,8 +744,8 @@ mod tests {
     async fn delete_blob_keeps_data_owned_by_other_namespace() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let first = &Namespace::new("test-repo/first").unwrap();
-            let second = &Namespace::new("test-repo/second").unwrap();
+            let first = &Namespace::try_new("test-repo/first").unwrap();
+            let second = &Namespace::try_new("test-repo/second").unwrap();
             let content = b"shared blob content";
             let digest = put_blob_direct(&registry.blob_store, content).await;
             let ownership = &registry.metadata_store;
@@ -780,7 +784,7 @@ mod tests {
     async fn delete_blob_rejects_unowned_blob() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"unowned delete content";
             let digest = put_blob_direct(&registry.blob_store, content).await;
 
@@ -802,7 +806,7 @@ mod tests {
     async fn cache_blob_updates_namespace_blob_index() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::new("test-repo").unwrap();
+            let namespace = Namespace::try_new("test-repo").unwrap();
             let content = b"cached pull-through blob content";
             let digest = Digest::sha256_of_bytes(content);
             let stream = Box::new(Cursor::new(content.to_vec()));
@@ -862,7 +866,7 @@ mod tests {
             ..Default::default()
         };
         let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-        let repository = Repository::new(
+        let repository = Repository::try_new(
             "local",
             &config,
             &cache_backend,
@@ -872,12 +876,13 @@ mod tests {
         .unwrap();
 
         let dir = TempDir::new().unwrap();
-        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let object: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let registry = create_test_registry(
             Arc::new(BlobStore::new(object.clone(), None)),
             metadata_store_over(object),
         );
-        let namespace = &Namespace::new("local/repo").unwrap();
+        let namespace = &Namespace::try_new("local/repo").unwrap();
         let range = Some(RequestRange::FromTo(ByteWindow {
             start: 5,
             end: Some(10),
@@ -923,7 +928,7 @@ mod tests {
             ..Default::default()
         };
         let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-        let repository = Repository::new(
+        let repository = Repository::try_new(
             "redirect-cache",
             &config,
             &cache_backend,
@@ -933,7 +938,8 @@ mod tests {
         .unwrap();
 
         let dir = TempDir::new().unwrap();
-        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let object: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let metadata_store = metadata_store_over(object.clone());
         let blob_store = Arc::new(BlobStore::new(
             object,
@@ -945,7 +951,7 @@ mod tests {
             single_repo_resolver("redirect-cache", repository),
             RegistryConfig::new(test_job_store(&metadata_store)),
         );
-        let namespace = Namespace::new("redirect-cache/alpine").unwrap();
+        let namespace = Namespace::try_new("redirect-cache/alpine").unwrap();
         let digest = upload_blob(&registry, &namespace, b"cached blob").await;
         let hits = || {
             metrics_provider()
@@ -990,7 +996,7 @@ mod tests {
             ..Default::default()
         };
         let cache_backend = CacheConfig::Memory.to_backend().unwrap();
-        let repository = Repository::new(
+        let repository = Repository::try_new(
             "mirror",
             &config,
             &cache_backend,
@@ -1008,7 +1014,7 @@ mod tests {
                 resolver.clone(),
                 RegistryConfig::new(test_job_store(&metadata_store)),
             );
-            let namespace = Namespace::new("mirror/app").unwrap();
+            let namespace = Namespace::try_new("mirror/app").unwrap();
             let manifest = Digest::sha256_of_bytes(b"upstream manifest");
             let content = b"a layer another namespace pushed";
             let digest = Digest::sha256_of_bytes(content);
@@ -1090,7 +1096,7 @@ mod tests {
     async fn cache_blob_reclaims_its_session_when_the_fill_fails() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::new("test-repo").unwrap();
+            let namespace = Namespace::try_new("test-repo").unwrap();
             let digest = Digest::sha256_of_bytes(b"bytes that never arrive");
 
             let result = cache_blob(
@@ -1119,7 +1125,7 @@ mod tests {
     async fn cache_blob_rejects_content_not_matching_requested_digest() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = Namespace::new("test-repo").unwrap();
+            let namespace = Namespace::try_new("test-repo").unwrap();
             let poisoned = b"bytes an upstream served for the wrong digest";
             let requested = Digest::sha256_of_bytes(b"what the client actually asked for");
 
@@ -1154,7 +1160,7 @@ mod tests {
     async fn get_local_blob_rejects_range_start_at_blob_length() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
             let content = b"range boundary";
 
             let (digest, _) = create_test_blob(registry, namespace, content).await;
@@ -1177,7 +1183,7 @@ mod tests {
     async fn get_local_blob_ignores_ranges_for_empty_blobs() {
         for_each_backend(async |test_case| {
             let registry = test_case.registry();
-            let namespace = &Namespace::new("test-repo").unwrap();
+            let namespace = &Namespace::try_new("test-repo").unwrap();
 
             let (digest, _) = create_test_blob(registry, namespace, b"").await;
             let response = registry

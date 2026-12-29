@@ -2,7 +2,6 @@
 //! been healed, so an empty index really means no references.
 
 use std::hash::BuildHasher;
-use std::sync::PoisonError;
 
 use tracing::warn;
 
@@ -39,12 +38,8 @@ impl Validator {
         // The index read pages one directory listing while the reference walk
         // scanned the whole store; disagreement means a listing dropped a key
         // it holds, so the bytes may well be live.
-        if self
-            .seen_refs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&self.hasher.hash_one(digest))
-        {
+        let hash = self.hasher.hash_one(digest);
+        if self.seen_refs.lock().await.contains(&hash) {
             warn!(
                 "scrub: blob '{digest}' reads as unreferenced but the reference walk found references \
                  for it; refusing to reclaim, the backend's listing is incomplete"
@@ -76,8 +71,11 @@ impl Validator {
         namespace_raw: &str,
         artifact: UploadArtifact,
     ) -> Result<(), Error> {
-        if Namespace::new(namespace_raw).is_err() {
-            if !self.claim(&format!("invalid-upload-ns:{namespace_raw}")) {
+        if Namespace::try_new(namespace_raw).is_err() {
+            if !self
+                .claim(&format!("invalid-upload-ns:{namespace_raw}"))
+                .await
+            {
                 return Ok(());
             }
             warn!("scrub: reclaiming invalid upload namespace directory '{namespace_raw}'");

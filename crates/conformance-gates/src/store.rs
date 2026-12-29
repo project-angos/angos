@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use angos_s3_client::{Backend as S3Client, BackendConfig};
-use angos_storage::fs::Backend as FsBackend;
+use angos_storage::fs::{Backend as FsBackend, Durability};
 use angos_storage::s3::Backend as S3Store;
 use angos_storage::{Error as StorageError, ObjectStore, paginated};
 use bytes::Bytes;
@@ -39,7 +39,7 @@ impl GateStore {
         let objects: Arc<dyn ObjectStore> = match mode.as_str() {
             "fs" => {
                 let root = require_env("GATE_DATA_ROOT")?;
-                Arc::new(FsBackend::new(Path::new(&root), false))
+                Arc::new(FsBackend::new(Path::new(&root), Durability::Buffered))
             }
             "s3" => {
                 let config = BackendConfig {
@@ -53,7 +53,7 @@ impl GateStore {
                         .unwrap_or_else(|_| "us-east-1".to_string()),
                     ..BackendConfig::default()
                 };
-                let client = S3Client::new(&config)?;
+                let client = S3Client::try_new(&config)?;
                 Arc::new(S3Store::builder(Arc::new(client)).build())
             }
             other => {
@@ -101,7 +101,12 @@ impl GateStore {
         let body = Bytes::from(vec![0u8; MULTIPART_SEED_BYTES]);
         let len = body.len() as u64;
         self.objects
-            .write_upload(key, Box::pin(stream::once(async { Ok(body) })), Some(len))
+            .write_upload(
+                key,
+                0,
+                Box::pin(stream::once(async { Ok(body) })),
+                Some(len),
+            )
             .await?;
         Ok(())
     }

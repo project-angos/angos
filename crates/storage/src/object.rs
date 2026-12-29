@@ -119,11 +119,14 @@ pub trait ObjectStore: Send + Sync {
         verified_move(self, source, destination).await
     }
 
-    /// Appends `body`, returning the new total size. `Some(len)` is an exact,
-    /// validated length; `None` streams to EOF.
+    /// Writes `body` at `offset`, over what a failed write may have left past it,
+    /// and returns the new total size. [`Error::NotFound`] when the upload lacks
+    /// some of its first `offset` bytes. `Some(len)` is an exact, validated
+    /// length; `None` streams to EOF.
     async fn write_upload(
         &self,
         key: &str,
+        offset: u64,
         body: ByteStream,
         len: Option<u64>,
     ) -> Result<u64, Error>;
@@ -135,9 +138,10 @@ pub trait ObjectStore: Send + Sync {
         None
     }
 
-    /// Makes the assembled object readable at `key`, empty when nothing was
-    /// written.
-    async fn complete_upload(&self, key: &str) -> Result<(), Error>;
+    /// Makes the `size` bytes written readable at `key`, empty when nothing was
+    /// written. What a failed write left past them may still show, so the caller
+    /// checks the object's size.
+    async fn complete_upload(&self, key: &str, size: u64) -> Result<(), Error>;
 
     /// Publishes the completed upload as `destination`. A backend whose upload
     /// an in-flight write can still grow must publish exactly the verified
@@ -195,6 +199,7 @@ mod tests {
     use bytes::Bytes;
     use tempfile::TempDir;
 
+    use crate::fs::Durability;
     use crate::test_util::{HookedStore, StoreHook, StoreOp};
     use crate::{Error, ObjectStore, fs};
 
@@ -233,7 +238,8 @@ mod tests {
         dir: &TempDir,
         truncations: usize,
     ) -> (HookedStore<TruncateDestination>, Arc<AtomicUsize>) {
-        let inner: Arc<dyn ObjectStore> = Arc::new(fs::Backend::new(dir.path(), false));
+        let inner: Arc<dyn ObjectStore> =
+            Arc::new(fs::Backend::new(dir.path(), Durability::Buffered));
         let copies = Arc::new(AtomicUsize::new(0));
         let hook = TruncateDestination {
             inner: Arc::clone(&inner),

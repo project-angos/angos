@@ -25,7 +25,7 @@ impl Config {
     pub fn to_backend(&self) -> Result<Arc<Cache>, Error> {
         match self {
             Config::Redis(config) => {
-                let backend = redis_backend::Backend::new(config)?;
+                let backend = redis_backend::Backend::try_new(config)?;
                 Ok(Arc::new(Cache::Redis(Box::new(backend))))
             }
             Config::Memory => Ok(Arc::new(Cache::Memory(memory::Backend::new()))),

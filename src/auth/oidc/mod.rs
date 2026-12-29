@@ -1,4 +1,3 @@
-pub mod jwk;
 pub mod validator;
 
 use std::collections::HashMap;

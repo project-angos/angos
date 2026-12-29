@@ -11,7 +11,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use angos_oci::header::{DOCKER_CONTENT_DIGEST, X_ANGOS_SOURCE_TIMESTAMP};
 use angos_oci::response::REPLICATION_SUPERSEDED_CODE;
-use angos_oci::{Digest, Namespace, Tag};
+use angos_oci::{Digest, Namespace, Reference, Tag};
 use angos_oci_client::RegistryClient;
 
 use crate::jobs::Queue;
@@ -36,17 +36,13 @@ use crate::test_fixtures::mocks::{mount_blob_upload_accepted, mount_blobs_presen
 const NAMESPACE: &str = "nginx";
 const REPO: &str = "nginx";
 const DOWNSTREAM: &str = "eu-region";
+const DIGEST: &str = "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
 
 fn sample_target() -> ReplicationTarget {
     ReplicationTarget {
         downstream: DOWNSTREAM.to_string(),
-        namespace: Namespace::new(NAMESPACE).unwrap(),
-        tag: Some(Tag::new("v1").unwrap()),
-        digest: Some(
-            "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
-                .parse()
-                .unwrap(),
-        ),
+        namespace: Namespace::try_new(NAMESPACE).unwrap(),
+        reference: Reference::Tag(Tag::try_new("v1").unwrap()),
         source_ts: Some(
             DateTime::parse_from_rfc3339("2026-06-03T00:00:00Z")
                 .unwrap()
@@ -97,14 +93,16 @@ fn last_success(downstream: &str) -> i64 {
 }
 
 #[test]
-fn lock_key_falls_back_to_digest_without_tag() {
-    let mut target = sample_target();
-    target.tag = None;
-    let digest = target.digest.clone().unwrap();
-    let payload = ReplicationJob::Push { target };
+fn lock_key_names_the_digest_without_a_tag() {
+    let payload = ReplicationJob::Push {
+        target: ReplicationTarget {
+            reference: Reference::Digest(DIGEST.parse().unwrap()),
+            ..sample_target()
+        },
+    };
     assert_eq!(
         replication_lock_key(&payload),
-        format!("replication.push.eu-region:nginx:{digest}")
+        format!("replication.push.eu-region:nginx:{DIGEST}")
     );
 }
 
@@ -146,21 +144,6 @@ fn prune_delete_envelope_coalesces_on_bare_reference() {
         first.lock_key.as_str(),
         replication_lock_key(&payload),
         "a prune delete must not coalesce with an event-path delete"
-    );
-}
-
-#[test]
-fn lock_key_handles_missing_tag_and_digest() {
-    let payload = ReplicationJob::Push {
-        target: ReplicationTarget {
-            tag: None,
-            digest: None,
-            ..sample_target()
-        },
-    };
-    assert_eq!(
-        replication_lock_key(&payload),
-        "replication.push.eu-region:nginx:"
     );
 }
 
@@ -271,7 +254,7 @@ async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
         blob_store,
     } = fs_test_stack();
 
-    let local_namespace = Namespace::new("nginx/app").unwrap();
+    let local_namespace = Namespace::try_new("nginx/app").unwrap();
     let mapped = "mirror/app";
     let (manifest_digest, config_digest, layer_digest) =
         seed_manifest(&blob_store, &metadata_store, &local_namespace).await;
@@ -291,7 +274,7 @@ async fn execute_pushes_prefixed_downstream_to_mapped_namespace() {
     // REPO stays `nginx` so the resolver routes `nginx/app` to this repo; the
     // downstream carries the strip+prepend mapping.
     let downstream = ReplicationDownstream {
-        target_namespace: Some(Namespace::new("mirror").unwrap()),
+        target_namespace: Some(Namespace::try_new("mirror").unwrap()),
         ..test_downstream(
             DOWNSTREAM.to_string(),
             downstream_client(&mock_server.uri()),
@@ -331,14 +314,14 @@ async fn execute_push_stamps_resolved_source_timestamp() {
     let (manifest_digest, config_digest, layer_digest) = seed_manifest(
         &blob_store,
         &metadata_store,
-        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::try_new(NAMESPACE).unwrap(),
     )
     .await;
 
     let expected_ts = metadata_store
         .read_link(
-            &Namespace::new(NAMESPACE).unwrap(),
-            &LinkKind::Tag(Tag::new("v1").unwrap()),
+            &Namespace::try_new(NAMESPACE).unwrap(),
+            &LinkKind::Tag(Tag::try_new("v1").unwrap()),
         )
         .await
         .unwrap()
@@ -531,7 +514,7 @@ async fn handler_with_downstream(
     let (_manifest_digest, config_digest, layer_digest) = seed_manifest(
         &blob_store,
         &metadata_store,
-        &Namespace::new(NAMESPACE).unwrap(),
+        &Namespace::try_new(NAMESPACE).unwrap(),
     )
     .await;
 
@@ -714,14 +697,15 @@ async fn execute_push_of_a_deleted_target_is_noop_success() {
         ReplicationJobHandler::new(resolver, blob_store, metadata_store, NonZeroUsize::MIN);
 
     // A tag-scoped push misses the tag, a tag-less one the revision link.
-    for tag in [sample_target().tag, None] {
+    let by_digest = Reference::Digest(DIGEST.parse().unwrap());
+    for reference in [sample_target().reference, by_digest] {
         let failed_before = push_total(downstream, "failed");
         let pushed_before = push_total(downstream, "pushed");
 
         let payload = ReplicationJob::Push {
             target: ReplicationTarget {
                 downstream: downstream.to_string(),
-                tag,
+                reference,
                 ..sample_target()
             },
         };
@@ -754,10 +738,10 @@ fn a_queued_job_written_before_the_split_still_decodes() {
         panic!("a stored push must decode as a push, got {push:?}");
     };
     assert_eq!(target.downstream, "eu");
-    assert_eq!(target.tag.as_deref(), Some("v1"));
     assert_eq!(
-        target.digest.as_ref().map(ToString::to_string),
-        Some(format!("sha256:{hash_a}"))
+        target.reference,
+        Reference::Tag(Tag::try_new("v1").unwrap()),
+        "the tag wins over the digest stored beside it"
     );
     assert_eq!(
         target.source_ts,
@@ -770,7 +754,7 @@ fn a_queued_job_written_before_the_split_still_decodes() {
     let ReplicationJob::Delete { target, subject } = &delete else {
         panic!("a stored delete must decode as a delete, got {delete:?}");
     };
-    assert!(target.tag.is_none());
+    assert_eq!(target.reference.to_string(), format!("sha256:{hash_b}"));
     assert_eq!(
         subject.as_ref().map(ToString::to_string),
         Some(format!("sha256:{hash_a}"))
@@ -790,14 +774,28 @@ fn a_written_job_keeps_the_stored_layout() {
     assert_eq!(object["downstream"], "eu-region");
     assert_eq!(object["namespace"], "nginx");
     assert_eq!(object["tag"], "v1");
-    assert!(
-        object["digest"]
-            .as_str()
-            .is_some_and(|d| d.starts_with("sha256:")),
-        "the digest stays a plain digest string: {json}"
-    );
+    assert!(!object.contains_key("digest"), "a tag needs none: {json}");
     assert!(
         !object.contains_key("subject"),
         "an absent subject stays absent rather than serializing as null: {json}"
+    );
+
+    let by_digest = ReplicationTarget {
+        reference: Reference::Digest(DIGEST.parse().unwrap()),
+        ..sample_target()
+    };
+    let json = serde_json::to_value(ReplicationJob::Push { target: by_digest }).unwrap();
+    assert_eq!(json["digest"], DIGEST);
+    assert!(json.get("tag").is_none(), "{json}");
+}
+
+/// Such a job addresses nothing, so it fails to decode instead of running.
+#[test]
+fn a_stored_job_without_a_tag_or_a_digest_is_refused() {
+    let stored = r#"{"downstream":"eu","namespace":"ns/app","kind":"replication.push_manifest"}"#;
+    let error = serde_json::from_str::<ReplicationJob>(stored).unwrap_err();
+    assert!(
+        error.to_string().contains("needs a tag or a digest"),
+        "{error}"
     );
 }

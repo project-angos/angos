@@ -17,7 +17,7 @@ pub fn create_test_event() -> Event {
             digest: digest.clone(),
             reference: Reference::Digest(digest),
         },
-        &Namespace::new("test/repo").expect("test namespace should parse"),
+        &Namespace::try_new("test/repo").expect("test namespace should parse"),
         "test-repo",
         None,
     )

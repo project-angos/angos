@@ -6,10 +6,10 @@
 //! put-settle-verify claims where the backend cannot enforce it), and each
 //! crash window re-runs work instead of losing it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -21,7 +21,7 @@ use serde::de::{DeserializeOwned, Error as DeError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior, interval, sleep};
 use tokio::{select, spawn};
@@ -320,7 +320,7 @@ impl JobEnvelope {
     ///
     /// Returns an [`Error`] when `lock_key` is invalid or the payload cannot be
     /// serialized.
-    pub fn new<P: Serialize>(
+    pub fn try_new<P: Serialize>(
         queue: Queue,
         kind: &str,
         lock_key: &str,
@@ -453,7 +453,7 @@ const ADVISORY_SETTLE_JITTER_MS: u64 = 200;
 
 /// Wait before a deferred job is claimable again, so a job that cannot start
 /// yet is not reclaimed in a hot loop.
-const DEFER_DELAY: Duration = Duration::from_secs(1);
+const DEFER_DELAY: ChronoDuration = ChronoDuration::seconds(1);
 
 /// Wait after consecutive failed claims. It stays apart from the retry
 /// backoff, whose ceiling of minutes would idle the loops long after a brief
@@ -479,31 +479,15 @@ fn claim_body(instance: &str, claim_ttl_secs: i64) -> Result<(DateTime<Utc>, Byt
     Ok((record.expires_at, Bytes::from(body)))
 }
 
-/// A pending key reserved in [`JobStore::in_flight`] until dropped, so sibling
-/// claim loops skip it without touching the store.
-struct Reservation {
-    in_flight: Arc<Mutex<HashSet<String>>>,
-    storage_key: String,
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.storage_key);
-    }
-}
-
 /// A held claim: the key, the instance token proving ownership, the token the
 /// refresh task raises when the claim is lost, the refresh task itself, and the
-/// local reservation of the job's pending key.
+/// local reservation of the job's pending key, see [`JobStore::in_flight`].
 pub struct JobClaim {
     key: String,
     instance: String,
     lost: CancellationToken,
     refresher: JoinHandle<()>,
-    _reservation: Reservation,
+    _reservation: Arc<()>,
     /// Won over a lapsed holder's record, whose run never finished.
     taken_over: bool,
 }
@@ -584,9 +568,10 @@ pub struct JobStore {
     /// Claim-lease seconds, clamped at construction so chrono arithmetic on it
     /// cannot overflow.
     claim_ttl_secs: i64,
-    /// Without it every local loop walks the same queue head, paying a body
-    /// read and a failed claim per job a sibling already holds.
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    /// The pending keys that a local loop holds, each for as long as the `Arc`
+    /// of its reservation lives. Without it every loop walks the same queue
+    /// head, paying a body read and a failed claim per job a sibling holds.
+    in_flight: Mutex<HashMap<String, Weak<()>>>,
     wakers: QueueWakers,
 }
 
@@ -607,7 +592,7 @@ impl JobStore {
     /// structured-log tag (empty for producer-only instances) and `claim_mode`
     /// comes from [`ensure_claim_support`].
     pub fn new(metadata_store: &MetadataStore, worker_id: &str, claim_mode: ClaimMode) -> Self {
-        Self::with_retry_policy(
+        Self::new_with_config(
             metadata_store,
             worker_id,
             claim_mode,
@@ -617,7 +602,7 @@ impl JobStore {
 
     /// [`Self::new`] with the operator-configured retry budget, backoff bounds
     /// and claim lease.
-    pub fn with_retry_policy(
+    pub fn new_with_config(
         metadata_store: &MetadataStore,
         worker_id: &str,
         claim_mode: ClaimMode,
@@ -636,7 +621,7 @@ impl JobStore {
             claim_ttl_secs: i64::try_from(retry.claim_ttl_secs)
                 .unwrap_or(i64::MAX)
                 .clamp(1, 86_400),
-            in_flight: Arc::default(),
+            in_flight: Mutex::default(),
             wakers: QueueWakers::default(),
         }
     }
@@ -847,7 +832,7 @@ impl JobStore {
     async fn try_claim(
         &self,
         lock_key: &LockKey,
-        reservation: Reservation,
+        reservation: Arc<()>,
     ) -> Result<Option<JobClaim>, Error> {
         let key = job_claim_path(lock_key);
         let instance = Uuid::new_v4().to_string();
@@ -882,17 +867,17 @@ impl JobStore {
         }))
     }
 
-    /// Reserve `storage_key` for the calling loop, `None` when a sibling loop of
-    /// this process already holds it.
-    fn reserve(&self, storage_key: &str) -> Option<Reservation> {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(storage_key.to_string())
-            .then(|| Reservation {
-                in_flight: self.in_flight.clone(),
-                storage_key: storage_key.to_string(),
-            })
+    /// Reserve `storage_key` for the calling loop until it drops the answer,
+    /// `None` when a sibling loop of this process already holds it.
+    async fn reserve(&self, storage_key: &str) -> Option<Arc<()>> {
+        let mut in_flight = self.in_flight.lock().await;
+        in_flight.retain(|_, held| held.strong_count() > 0);
+        if in_flight.contains_key(storage_key) {
+            return None;
+        }
+        let reservation = Arc::new(());
+        in_flight.insert(storage_key.to_string(), Arc::downgrade(&reservation));
+        Some(reservation)
     }
 
     /// Acquire the claim record per the probed [`ClaimMode`]. Advisory
@@ -1107,7 +1092,7 @@ impl JobStore {
         let offset = usize::try_from(jitter_below(spread as u64)).unwrap_or(0);
         keys[..spread].rotate_left(offset);
         for storage_key in keys {
-            let Some(reservation) = self.reserve(&storage_key) else {
+            let Some(reservation) = self.reserve(&storage_key).await else {
                 continue;
             };
             let Some(envelope) = self.read_claimable(queue, &storage_key).await? else {
@@ -1236,8 +1221,9 @@ impl JobStore {
             return self.fail_terminal(claimed, err).await;
         }
 
-        let delay = self.retry_backoff.delay(new_attempts);
-        let next_at = self.reschedule(claimed, new_attempts, delay).await?;
+        let delay = ChronoDuration::from_std(self.retry_backoff.delay(new_attempts));
+        let next_at = Utc::now() + delay.unwrap_or_default();
+        let next_at = self.reschedule(claimed, new_attempts, next_at).await?;
         Ok(FailOutcome::Retried { next_at })
     }
 
@@ -1245,7 +1231,8 @@ impl JobStore {
     /// an attempt. Returns when it is claimable again.
     pub async fn defer(&self, claimed: ClaimedJob) -> Result<DateTime<Utc>, Error> {
         let attempts = claimed.envelope.attempts;
-        self.reschedule(claimed, attempts, DEFER_DELAY).await
+        self.reschedule(claimed, attempts, Utc::now() + DEFER_DELAY)
+            .await
     }
 
     /// Rewrite the pending file under a new storage key encoding the later
@@ -1255,14 +1242,13 @@ impl JobStore {
         &self,
         claimed: ClaimedJob,
         attempts: u32,
-        delay: Duration,
+        next_at: DateTime<Utc>,
     ) -> Result<DateTime<Utc>, Error> {
         let ClaimedJob {
             envelope,
             storage_key: old_storage_key,
             claim,
         } = claimed;
-        let next_at = Utc::now() + ChronoDuration::from_std(delay).unwrap_or_default();
         let updated = JobEnvelope {
             attempts,
             ..envelope
@@ -1285,7 +1271,10 @@ impl JobStore {
 
         let rewrite = async {
             self.store.put(&new_pending_path, pending_body).await?;
-            self.store.delete(&old_pending_path).await?;
+            // A retry without backoff can land on the key it is leaving.
+            if old_pending_path != new_pending_path {
+                self.store.delete(&old_pending_path).await?;
+            }
             // Index the rescheduled job only while the entry is absent: a
             // producer that indexed a fresh job meanwhile keeps its entry, since
             // a missed dedup costs a duplicate job while clobbering the entry

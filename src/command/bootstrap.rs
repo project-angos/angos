@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tracing::info;
+use bytes::Bytes;
+use tracing::warn;
+use uuid::Uuid;
 
 use angos_cache::{Cache, Error as CacheError};
-use angos_s3_client::Error as S3Error;
-use angos_storage::fs::Backend as StorageFsBackend;
-use angos_storage::{Error as StorageError, ObjectStore};
+use angos_storage::ObjectStore;
 
+use crate::command::maintenance::categorize::PROBE_KEY_PREFIX;
 use crate::configuration::{Configuration, GlobalConfig};
 use crate::event_webhook::Error as EventWebhookError;
 use crate::event_webhook::dispatcher::EventDispatcher;
@@ -22,8 +23,6 @@ use crate::registry::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("storage backend failed: {0}")]
-    StorageBackend(String),
     #[error("failed to initialize cache: {0}")]
     Cache(#[from] CacheError),
     #[error("failed to initialize repository '{name}': {source}")]
@@ -39,32 +38,6 @@ pub enum Error {
     EventWebhook(#[from] EventWebhookError),
     #[error("failed to initialize registry: {0}")]
     Registry(#[from] RegistryError),
-}
-
-impl From<StorageError> for Error {
-    fn from(e: StorageError) -> Self {
-        Error::StorageBackend(e.to_string())
-    }
-}
-
-impl From<S3Error> for Error {
-    fn from(e: S3Error) -> Self {
-        Error::StorageBackend(e.to_string())
-    }
-}
-
-/// Build the object store shared by the metadata store and the job store.
-pub fn build_object_store(config: &BlobStoreConfig) -> Result<Arc<dyn ObjectStore>, Error> {
-    Ok(match config {
-        BlobStoreConfig::FS(config) => {
-            info!("Using filesystem storage backend");
-            Arc::new(StorageFsBackend::new(&config.root_dir, config.sync_to_disk))
-        }
-        BlobStoreConfig::S3(config) => {
-            info!("Using S3 storage backend");
-            Arc::new(config.build()?)
-        }
-    })
 }
 
 /// The storage and repository handles every command boots with.
@@ -94,8 +67,18 @@ pub async fn build_context(
             .with_namespace_walk_concurrency(global.namespace_walk_concurrency)
             .with_max_manifest_size_bytes(global.max_manifest_size_bytes()),
     );
+    let metadata_storage = config.resolve_registry_storage();
+    let metadata_objects = metadata_storage.build_backend()?.object_store().clone();
+    if let BlobStoreConfig::FS(fs) = &metadata_storage
+        && ignores_case(metadata_objects.as_ref()).await
+    {
+        warn!(
+            "The filesystem of '{}' ignores case: tags that differ only in case become one tag",
+            fs.root_dir.display()
+        );
+    }
     let metadata_store = Arc::new(MetadataStore::new(
-        build_object_store(&config.resolve_registry_storage())?,
+        metadata_objects,
         Settings {
             namespace_walk_concurrency: global.namespace_walk_concurrency,
             reference_write_concurrency: global.reference_write_concurrency,
@@ -112,6 +95,17 @@ pub async fn build_context(
         metadata_store,
         repositories,
     })
+}
+
+/// Whether `store` finds a key under another case. A store that refuses the
+/// probe counts as case-sensitive, so a read-only root still boots.
+async fn ignores_case(store: &dyn ObjectStore) -> bool {
+    let probe = format!("{PROBE_KEY_PREFIX}{}", Uuid::new_v4());
+    let written = format!("{probe}A");
+    let ignores_case = store.put(&written, Bytes::new()).await.is_ok()
+        && matches!(store.exists(&format!("{probe}a")).await, Ok(true));
+    let _ = store.delete(&written).await;
+    ignores_case
 }
 
 /// Registry over the shared stores, with webhooks from configuration and a
@@ -149,7 +143,7 @@ pub async fn repositories(
         .map(|scan| &scan.policy);
     let mut map = HashMap::with_capacity(configs.len());
     for (name, config) in configs {
-        let mut repository = Repository::new(name, config, auth_cache, max_manifest_size_bytes)
+        let mut repository = Repository::try_new(name, config, auth_cache, max_manifest_size_bytes)
             .await
             .map_err(|source| Error::Repository {
                 name: name.clone(),
@@ -168,19 +162,22 @@ pub async fn repositories(
             prime_pull_through(repository.name.as_ref());
         }
     }
-    Ok(Arc::new(RepositoryResolver::new(Arc::new(map))?))
+    Ok(Arc::new(RepositoryResolver::try_new(Arc::new(map))?))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
 
+    use tempfile::TempDir;
     use wiremock::MockServer;
 
     use angos_cache::Config as CacheConfig;
     use angos_oci::Namespace;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 
-    use crate::command::bootstrap::{Error, repositories};
+    use crate::command::bootstrap::{Error, ignores_case, repositories};
     use crate::configuration::GlobalConfig;
     use crate::layer::IndexAction;
     use crate::metrics_provider::metrics_provider;
@@ -188,6 +185,18 @@ mod tests {
     use crate::registry::repository;
     use crate::registry::repository_resolver::RepositoryResolver;
     use crate::test_fixtures::client::test_client_config;
+
+    #[tokio::test]
+    async fn the_case_probe_tells_what_the_volume_does_and_leaves_nothing() {
+        let root = TempDir::new().unwrap();
+        let store = StorageFsBackend::new(root.path(), Durability::Buffered);
+
+        let ignored = ignores_case(&store).await;
+
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        fs::write(root.path().join("Tag"), "").unwrap();
+        assert_eq!(ignored, root.path().join("tAG").exists());
+    }
 
     #[tokio::test]
     async fn repositories_prime_pull_through_outcomes_at_zero() {
@@ -251,7 +260,9 @@ mod tests {
             resolver
                 .get(name)
                 .and_then(|r| r.index.as_ref())
-                .is_some_and(|policy| policy.applies_at_push(&Namespace::new(name).unwrap(), &[]))
+                .is_some_and(|policy| {
+                    policy.applies_at_push(&Namespace::try_new(name).unwrap(), &[])
+                })
         };
         let resolver = repositories(&configs, &cache, &global).await.unwrap();
         assert!(indexes(&resolver, "plain"), "the global policy applies");

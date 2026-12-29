@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use reqwest::Client;
+use serde_json::json;
 use tracing::{debug, info};
 
 use angos_mtls_client::build_client;
@@ -37,14 +38,14 @@ pub struct ScanJobHandler {
 }
 
 impl ScanJobHandler {
-    pub fn new(
+    pub fn try_new(
         registry: Arc<Registry>,
         blob_store: Arc<BlobStore>,
         metadata_store: Arc<MetadataStore>,
         config: &ScanConfig,
     ) -> Result<Self, Error> {
         let client = build_client(
-            Client::builder().timeout(Duration::from_secs(config.timeout_secs)),
+            Client::builder().timeout(Duration::from_secs(config.timeout_secs.get())),
             &config.tls,
         )
         .map_err(|e| Error::Initialization(format!("scanner client: {e}")))?;
@@ -53,7 +54,7 @@ impl ScanJobHandler {
             blob_store,
             metadata_store,
             client,
-            url: config.url.trim_end_matches('/').to_string(),
+            url: config.url.as_str().trim_end_matches('/').to_string(),
             token: config.token.clone(),
         })
     }
@@ -104,7 +105,7 @@ impl ScanJobHandler {
             .client
             .post(format!("{}/scan", self.url))
             .bearer_auth(self.token.expose())
-            .json(&serde_json::json!({ "namespace": namespace, "digest": digest }))
+            .json(&json!({ "namespace": namespace, "digest": digest }))
             .send()
             .await
             .map_err(|e| Error::Execution(format!("scanner service: {e}")))?;
@@ -138,7 +139,7 @@ impl ScanJobHandler {
         report: &[u8],
     ) -> Result<(), Error> {
         let sarif =
-            MediaType::new(SARIF_MEDIA_TYPE).map_err(|e| Error::Execution(e.to_string()))?;
+            MediaType::try_new(SARIF_MEDIA_TYPE).map_err(|e| Error::Execution(e.to_string()))?;
         let config = self
             .push_blob(namespace, MediaType::oci_empty(), EMPTY_CONFIG_BODY)
             .await?;

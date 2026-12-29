@@ -59,11 +59,17 @@
 			loading = false;
 			return;
 		}
+		let stale = false;
 		fetchManifest(namespace, digest).then((result) => {
+			// Another platform was picked while the request ran.
+			if (stale) return;
 			manifest = result.manifest;
 			error = result.error;
 			loading = false;
 		});
+		return () => {
+			stale = true;
+		};
 	});
 </script>
 

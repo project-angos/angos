@@ -1,7 +1,9 @@
 use std::io::Cursor;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use chrono::{TimeDelta, Utc};
+use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -24,22 +26,33 @@ use crate::registry::test_utils::{
 use crate::registry::{Registry, RegistryConfig, Repository};
 use crate::scan::handler::ScanJobHandler;
 use crate::scan::{
-    SARIF_MEDIA_TYPE, ScanAction, ScanConfig, ScanImagePayload, ScanSummary, build_envelope,
-    scan_reports,
+    SARIF_MEDIA_TYPE, ScanAction, ScanConfig, ScanImagePayload, ScanSummary, ScannerUrl,
+    build_envelope, scan_reports,
 };
 use crate::test_fixtures::client::test_client_config;
 
 const SARIF: &[u8] = br#"{"version":"2.1.0","runs":[]}"#;
 
 #[test]
-fn scan_jobs_coalesce_on_the_image_digest() {
-    let namespace = Namespace::new("apps/web").unwrap();
+fn scan_jobs_coalesce_on_the_image_digest_and_force() {
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let digest = Digest::sha256_of_bytes(b"image");
-    let envelope = build_envelope(&payload(&namespace, &digest)).unwrap();
+    let ordinary = payload(&namespace, &digest);
+    let envelope = build_envelope(&ordinary).unwrap();
     assert_eq!(envelope.queue, Queue::Scan);
     assert_eq!(
         envelope.lock_key.as_str(),
         format!("scan.{namespace}:{digest}")
+    );
+
+    let forced = ScanImagePayload {
+        force: true,
+        ..ordinary
+    };
+    assert_ne!(
+        build_envelope(&forced).unwrap().lock_key.as_str(),
+        envelope.lock_key.as_str(),
+        "an ordinary pending job must not swallow a forced one"
     );
 }
 
@@ -49,7 +62,7 @@ fn scan_jobs_coalesce_on_the_image_digest() {
 #[tokio::test]
 async fn a_scan_job_attaches_one_report_and_reruns_as_a_no_op() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let (image, _config, _layer) =
         seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
 
@@ -107,7 +120,7 @@ async fn a_scan_job_attaches_one_report_and_reruns_as_a_no_op() {
 #[tokio::test]
 async fn a_report_a_client_pushes_is_not_an_angos_report() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let (image, _, _) = seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
     let registry = Registry::new(
         stack.blob_store.clone(),
@@ -174,7 +187,7 @@ async fn a_report_a_client_pushes_is_not_an_angos_report() {
 #[tokio::test]
 async fn a_failing_scanner_fails_the_job() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let (image, _, _) = seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
     let scanner = MockServer::start().await;
     Mock::given(method("POST"))
@@ -204,7 +217,7 @@ async fn a_failing_scanner_fails_the_job() {
 #[tokio::test]
 async fn a_cache_miss_enqueues_a_scan_job_in_a_scanning_pull_through_repository() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("mirror/web").unwrap();
+    let namespace = Namespace::try_new("mirror/web").unwrap();
     let job_store = Arc::new(JobStore::new(
         &stack.metadata_store,
         "scan-test",
@@ -227,7 +240,7 @@ async fn a_cache_miss_enqueues_a_scan_job_in_a_scanning_pull_through_repository(
             .mount(&upstream)
             .await;
     }
-    let repository = Repository::new(
+    let repository = Repository::try_new(
         "mirror",
         &RepositoryConfig {
             upstream: vec![test_client_config(upstream.uri())],
@@ -248,7 +261,7 @@ async fn a_cache_miss_enqueues_a_scan_job_in_a_scanning_pull_through_repository(
     );
     let repository = resolver.resolve(&namespace).unwrap();
     let accepted = [MediaRange::from(MediaType::oci_manifest())];
-    let latest = Tag::new("latest").unwrap();
+    let latest = Tag::try_new("latest").unwrap();
     let client = EventActor::default();
     let pull = || {
         get_manifest(
@@ -282,7 +295,7 @@ async fn a_cache_miss_enqueues_a_scan_job_in_a_scanning_pull_through_repository(
 #[tokio::test]
 async fn a_push_enqueues_a_scan_job_only_for_an_image_in_a_scanning_repository() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let (_, config, layer) =
         seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
     let job_store = Arc::new(JobStore::new(
@@ -340,7 +353,7 @@ async fn a_push_enqueues_a_scan_job_only_for_an_image_in_a_scanning_repository()
         "a report is not a scan subject"
     );
 
-    let other = Namespace::new("other/web").unwrap();
+    let other = Namespace::try_new("other/web").unwrap();
     let (_, config, layer) = seed_manifest(&stack.blob_store, &stack.metadata_store, &other).await;
     let foreign = format!(
         r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[{}],"annotations":{{"v":"3"}}}}"#,
@@ -360,7 +373,7 @@ async fn a_push_enqueues_a_scan_job_only_for_an_image_in_a_scanning_repository()
 #[tokio::test]
 async fn a_forced_scan_job_scans_a_reported_image_again() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let (image, _, _) = seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
     let scanner = MockServer::start().await;
     Mock::given(method("POST"))
@@ -463,14 +476,14 @@ fn handler_for(
         single_repo_resolver("apps", repository),
         RegistryConfig::new(job_store),
     );
-    ScanJobHandler::new(
+    ScanJobHandler::try_new(
         registry,
         stack.blob_store.clone(),
         stack.metadata_store.clone(),
         &ScanConfig {
-            url: scanner.uri(),
+            url: ScannerUrl::try_from(Url::parse(&scanner.uri()).unwrap()).unwrap(),
             token: Secret::new("s3cret".to_string()),
-            timeout_secs: 5,
+            timeout_secs: NonZeroU64::new(5).unwrap(),
             tls: ClientTls::default(),
             policy: PolicyConfig {
                 default: None,
@@ -496,7 +509,7 @@ fn payload(namespace: &Namespace, digest: &Digest) -> ScanImagePayload {
 #[tokio::test]
 async fn reported_before_skips_only_when_a_newer_report_exists() {
     let stack = fs_test_stack();
-    let namespace = Namespace::new("apps/web").unwrap();
+    let namespace = Namespace::try_new("apps/web").unwrap();
     let (image, _, _) = seed_manifest(&stack.blob_store, &stack.metadata_store, &namespace).await;
     let scanner = MockServer::start().await;
     Mock::given(method("POST"))
@@ -574,9 +587,9 @@ fn a_policy_default_decides_and_a_rule_flips_it() {
             rules: rules.iter().map(|r| CelRule::compile(r).unwrap()).collect(),
         })
     };
-    let latest = [Tag::new("latest").unwrap()];
-    let v1 = [Tag::new("v1").unwrap()];
-    let ns = Namespace::new("app").unwrap();
+    let latest = [Tag::try_new("latest").unwrap()];
+    let v1 = [Tag::try_new("v1").unwrap()];
+    let ns = Namespace::try_new("app").unwrap();
     assert!(policy(Some(ScanAction::Scan), &[]).applies_at_push(&ns, &[]));
     assert!(!policy(Some(ScanAction::Skip), &[]).applies_at_push(&ns, &[]));
     assert!(

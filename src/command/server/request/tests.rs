@@ -112,7 +112,7 @@ fn test_content_type_valid() {
     .unwrap();
     assert_eq!(
         content_type,
-        Some(MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap())
+        Some(MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap())
     );
 }
 

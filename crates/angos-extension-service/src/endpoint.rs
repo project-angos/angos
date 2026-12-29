@@ -95,7 +95,7 @@ pub fn parse(method: &Method, path: &str, query: Option<&str>) -> Option<Endpoin
     }
     // The marker is a whole path segment, so a namespace may hold the name.
     let (namespace, rest) = api_path.split_once(REPOSITORY_EXTENSION)?;
-    repository_extension(method, Namespace::new(namespace).ok()?, rest, query)
+    repository_extension(method, Namespace::try_new(namespace).ok()?, rest, query)
 }
 
 #[derive(Deserialize)]

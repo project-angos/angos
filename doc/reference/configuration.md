@@ -374,7 +374,7 @@ directory.
 | `region`                         | string | required  | AWS region                         |
 | `key_prefix`                     | string | -         | Prefix for S3 keys                 |
 | `multipart_part_size`            | string | `"50MiB"` | Minimum multipart part size (5 MiB to 5 GiB), and the `OCI-Chunk-Min-Length` announced to clients |
-| `multipart_copy_threshold`       | string | `"5GB"`   | Blob size above which S3 upload completion uses multipart copy |
+| `multipart_copy_threshold`       | string | `"5GB"`   | Blob size above which S3 upload completion uses multipart copy, at most 5 GiB |
 | `multipart_copy_chunk_size`      | string | `"100MB"` | Server-side part size for multipart copy |
 | `multipart_copy_jobs`            | usize  | `4`       | Max concurrent multipart copy jobs |
 | `multipart_uniform_parts`        | bool   | `false`   | Use uniform multipart upload mode  |
@@ -384,7 +384,7 @@ directory.
 | `circuit_breaker_threshold`      | u32    | `5`       | Consecutive failures that trip the circuit breaker open |
 | `circuit_breaker_cooldown_secs`  | u64    | `10`      | Seconds the tripped breaker stays open before a half-open probe |
 | `children_scan_concurrency`      | usize  | `16`      | Concurrent range chains a truncated children/flat scan fans out to |
-| `presign_ttl_secs`               | u64    | `1800`    | Lifetime of a generated presigned download URL |
+| `presign_ttl_secs`               | u64    | `1800`    | Lifetime of a generated presigned download URL, from 1 second to 7 days (`604800`) |
 
 #### S3 Blob Upload Modes
 
@@ -675,7 +675,7 @@ HTTP POST notifications for registry operations. See [Event Webhooks Reference](
 | `events`            | [string] | required | Event types to deliver (at least one)            |
 | `token`             | string   | -        | Bearer token sent with each delivery             |
 | `signing_secret`    | string   | -        | HMAC key signing each delivery, never sent       |
-| `timeout_ms`        | u64      | `5000`   | HTTP request timeout in milliseconds             |
+| `timeout_ms`        | non-zero u64 | `5000` | HTTP request timeout in milliseconds           |
 | `max_retries`       | u32      | policy   | Maximum retry attempts after initial failure (max 16); defaults to `3` for `required`, `0` otherwise |
 | `repository_filter` | [string] | -        | Regex patterns to match repository names         |
 | `server_ca_bundle`  | string   | -        | CA bundle trusted for the endpoint, beside the system roots |
@@ -701,9 +701,9 @@ The scanner service scanning repositories send their image pushes to, and the sc
 
 | Option         | Type     | Default  | Description                                                  |
 |----------------|----------|----------|--------------------------------------------------------------|
-| `url`          | string   | required | Base URL of the scanner service; the job posts to its `/scan` |
+| `url`          | string   | required | `http` or `https` base URL of the scanner service; the job posts to its `/scan` |
 | `token`        | string   | required | Bearer token the service expects, its `[scanner]` `token`    |
-| `timeout_secs` | u64      | `600`    | Bound on one scan request, pull and analysis included        |
+| `timeout_secs` | non-zero u64 | `600` | Bound on one scan request, pull and analysis included       |
 | `server_ca_bundle` | string | -      | CA bundle trusted for the scanner service, beside the system roots |
 | `client_certificate_bundle` | string | - | Client certificate for mTLS                             |
 | `client_private_key` | string | -    | Client key for mTLS                                          |

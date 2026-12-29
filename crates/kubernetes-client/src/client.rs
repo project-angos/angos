@@ -51,7 +51,7 @@ impl Client {
     ///
     /// Returns [`Error::Connection`] outside a pod for [`Connection::InCluster`],
     /// or when a configured certificate cannot be loaded.
-    pub fn new(connection: &Connection) -> Result<Self, Error> {
+    pub fn try_new(connection: &Connection) -> Result<Self, Error> {
         match connection {
             Connection::InCluster => {
                 let not_in_cluster = |e| {

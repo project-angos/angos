@@ -300,11 +300,11 @@ mod tests {
     async fn a_written_link_reads_back_and_stops_resolving_once_dropped() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = &Namespace::new("test-update-links").unwrap();
+            let namespace = &Namespace::try_new("test-update-links").unwrap();
             let digest1 = put_blob_direct(&test_case.blob_store(), b"content1").await;
             let digest2 = put_blob_direct(&test_case.blob_store(), b"content2").await;
 
-            let tag = LinkKind::Tag(Tag::new("v1").unwrap());
+            let tag = LinkKind::Tag(Tag::try_new("v1").unwrap());
             let revision = LinkKind::Digest(digest2.clone());
 
             seed_links(
@@ -345,10 +345,10 @@ mod tests {
     async fn a_revision_keeps_its_recorded_media_type() {
         for_each_backend(async |test_case| {
             let m = test_case.metadata_store();
-            let namespace = Namespace::new("media-type-test").unwrap();
+            let namespace = Namespace::try_new("media-type-test").unwrap();
             let digest = Digest::sha256_of_bytes(b"test content");
             let recorded =
-                MediaType::new("application/vnd.docker.distribution.manifest.v2+json").unwrap();
+                MediaType::try_new("application/vnd.docker.distribution.manifest.v2+json").unwrap();
 
             m.put_revision(&namespace, &digest, Some(recorded.clone()), None)
                 .await
@@ -370,7 +370,7 @@ mod tests {
         let revision: RevisionRecord = serde_json::from_slice(body).unwrap();
         assert_eq!(
             revision.media_type,
-            Some(MediaType::new("application/vnd.oci.image.manifest.v1+json").unwrap())
+            Some(MediaType::try_new("application/vnd.oci.image.manifest.v1+json").unwrap())
         );
     }
 }

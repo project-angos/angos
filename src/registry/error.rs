@@ -40,6 +40,9 @@ pub enum Error {
          much, or the rest of the blob in the closing PUT"
     )]
     ChunkTooSmall { min: u64 },
+    /// The store no longer holds bytes the upload had committed.
+    #[error("upload lost bytes it had stored: start it again")]
+    BlobUploadInvalid,
     #[error("manifest invalid: {0}")]
     ManifestInvalid(String),
     #[error("manifest unknown to registry")]
@@ -135,7 +138,7 @@ impl Error {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 ErrorCode::BlobUploadInvalid.as_str(),
             ),
-            Error::ChunkTooSmall { .. } => (
+            Error::ChunkTooSmall { .. } | Error::BlobUploadInvalid => (
                 StatusCode::BAD_REQUEST,
                 ErrorCode::BlobUploadInvalid.as_str(),
             ),
@@ -204,6 +207,7 @@ impl Error {
             | Error::ManifestBodyTooLarge { .. }
             | Error::BlobBodyTooLarge { .. }
             | Error::ChunkTooSmall { .. }
+            | Error::BlobUploadInvalid
             | Error::Unindexable(_)
             | Error::Io(_)
             | Error::Serde(_) => Some(self.to_string()),

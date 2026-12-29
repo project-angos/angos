@@ -105,6 +105,8 @@ rules = [
 
 `top_pushed` and `top_pulled` rank tags, so untagged manifests and grant-only blobs never match them. Each ranking lists the tags carrying the time it orders by: `top_pulled(5)` keeps up to five pulled tags, not five tags regardless, and a tag with no recorded push time is outside `top_pushed`. A tag's push time is its latest push, so CI re-pushing an unchanged image keeps the tag recent. With only count-based rules, everything untagged is deleted, including the revisions its own tag deletions orphan; that is what lets a top-n policy reclaim storage. Add a time-based rule such as `image.pushed_at > now() - days(7)` if recent untagged content must survive.
 
+Anyone who can pull influences `top_pulled`: every `GET` or `HEAD` of a tag records a pull, anonymous ones included. On a repository the public can pull from, a stranger can pull unimportant tags until they push the ones you need out of the ranking. Pair `top_pulled` there with a push-based or time-based rule, such as `top_pushed(10)` or `image.pushed_at > now() - days(30)`.
+
 ### Per-Namespace Retention
 
 A global policy covers every namespace; `image.namespace` lets one rule set treat them differently:

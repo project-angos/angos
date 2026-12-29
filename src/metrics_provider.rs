@@ -24,7 +24,7 @@ pub enum Error {
 }
 
 static METRICS: LazyLock<MetricsProvider> = LazyLock::new(|| {
-    match MetricsProvider::new() {
+    match MetricsProvider::try_new() {
         Ok(provider) => provider,
         // Only a duplicate metric registration (a programmer error any
         // metric-recording test catches) lands here.
@@ -204,7 +204,7 @@ impl MetricSpec {
 }
 
 impl MetricsProvider {
-    pub fn new() -> Result<Self, Error> {
+    pub fn try_new() -> Result<Self, Error> {
         let registry = PrometheusRegistry::new();
         Ok(Self {
             metric_http_request_total: HTTP_REQUESTS_TOTAL.counter_vec(&registry)?,
@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn http_duration_buckets_resolve_a_request_slower_than_ten_milliseconds() {
-        let provider = MetricsProvider::new().expect("MetricsProvider::new must succeed");
+        let provider = MetricsProvider::try_new().expect("MetricsProvider::new must succeed");
         provider
             .metric_http_request_duration
             .with_label_values(&["GET", "get-manifest"])

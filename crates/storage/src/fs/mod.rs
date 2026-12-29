@@ -1,9 +1,10 @@
 //! Filesystem [`ObjectStore`]: each key is a path under the root, writes are
 //! temp-file plus rename, and deletes prune the directories they empty, as S3
-//! has none. An upload is an append-mode file at its key.
+//! has none. An upload is a file at its key, written at the offset it resumes.
 
 use std::fs::{File, FileType, hard_link};
-use std::io::{self, ErrorKind, Read, SeekFrom, Write};
+use std::io::{self, Error as IoError, ErrorKind, Read, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -30,6 +31,15 @@ const ATOMIC_WRITE_TMP_PREFIX: &str = ".angos-write.";
 /// return EINVAL instead of EEXIST.
 const ENSURE_PARENT_RETRIES: u32 = 5;
 
+/// Whether a write is forced to disk before it becomes visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    /// Every write is `fsync`ed first.
+    Fsync,
+    /// The operating system flushes its page cache when it chooses.
+    Buffered,
+}
+
 #[derive(Clone, Debug)]
 pub struct Backend {
     root: PathBuf,
@@ -37,17 +47,31 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// With `sync_to_disk`, every write is `fsync`ed before it becomes visible.
     #[must_use]
-    pub fn new(root: &Path, sync_to_disk: bool) -> Self {
+    pub fn new(root: &Path, durability: Durability) -> Self {
         Self {
             root: root.to_path_buf(),
-            sync_to_disk,
+            sync_to_disk: durability == Durability::Fsync,
         }
     }
 
     fn full_path(&self, key: &str) -> PathBuf {
         self.root.join(key)
+    }
+
+    /// With `sync_to_disk`, syncs the directory `path` was just named in: a
+    /// synced file is still lost in a crash that loses its name.
+    async fn sync_parent(&self, path: &Path) -> Result<(), Error> {
+        if !self.sync_to_disk {
+            return Ok(());
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        match fs::File::open(parent).await {
+            Ok(directory) => Ok(directory.sync_all().await?),
+            // A concurrent delete pruned it, along with the name.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(backend_error("sync", parent, &e)),
+        }
     }
 
     /// Best-effort removal of the empty ancestors of `key`, up to but never
@@ -126,7 +150,7 @@ async fn ensure_parent(path: &Path) -> Result<(), Error> {
     }
 }
 
-fn backend_error(op: &str, path: &Path, error: &io::Error) -> Error {
+fn backend_error(op: &str, path: &Path, error: &IoError) -> Error {
     if error.kind() == ErrorKind::NotFound {
         Error::NotFound
     } else {
@@ -137,8 +161,8 @@ fn backend_error(op: &str, path: &Path, error: &io::Error) -> Error {
 fn staged_file(
     parent: &Path,
     sync: bool,
-    fill: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<NamedTempFile> {
+    fill: impl FnOnce(&mut File) -> Result<(), IoError>,
+) -> Result<NamedTempFile, IoError> {
     let mut temp = TempFileBuilder::new()
         .prefix(ATOMIC_WRITE_TMP_PREFIX)
         .tempfile_in(parent)?;
@@ -147,6 +171,19 @@ fn staged_file(
         temp.as_file().sync_all()?;
     }
     Ok(temp)
+}
+
+/// Links `temp` at `path` unless a file is there: the atomic create-if-absent
+/// that also holds on NFS. A `LINK` retransmitted there after it succeeded says
+/// the name exists, and only a second link on `temp` tells it apart.
+fn link_if_absent(temp: &NamedTempFile, path: &Path) -> Result<bool, IoError> {
+    match hard_link(temp.path(), path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            Ok(temp.as_file().metadata()?.nlink() == 2)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Streams `src` into a temp file renamed onto `dst`. `exact` copies that many
@@ -188,7 +225,7 @@ async fn copy_into_place(
 async fn write_beside<T, F>(target: &Path, op: &str, write: F) -> Result<T, Error>
 where
     T: Send + 'static,
-    F: Fn(&Path) -> io::Result<T> + Clone + Send + 'static,
+    F: Fn(&Path) -> Result<T, IoError> + Clone + Send + 'static,
 {
     let mut attempt = 0;
     loop {
@@ -317,24 +354,22 @@ impl ObjectStore for Backend {
                 .map_err(|e| e.error)?;
             Ok(())
         })
-        .await
+        .await?;
+        self.sync_parent(&target).await
     }
 
     async fn create_if_absent(&self, key: &str, data: Bytes) -> Result<bool, Error> {
         let target = self.full_path(key);
         let link = target.clone();
         let sync = self.sync_to_disk;
-        // `link(2)` is the atomic create-if-absent that also holds on NFS: the
-        // temp file is fully written before the name appears.
-        write_beside(&target, "create_if_absent", move |parent| {
+        // The temp file is fully written before the name appears.
+        let created = write_beside(&target, "create_if_absent", move |parent| {
             let temp = staged_file(parent, sync, |file| file.write_all(&data))?;
-            match hard_link(temp.path(), &link) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
-            }
+            link_if_absent(&temp, &link)
         })
-        .await
+        .await?;
+        self.sync_parent(&target).await?;
+        Ok(created)
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {
@@ -441,13 +476,11 @@ impl ObjectStore for Backend {
     }
 
     async fn copy(&self, source: &str, destination: &str) -> Result<u64, Error> {
-        copy_into_place(
-            self.full_path(source),
-            self.full_path(destination),
-            self.sync_to_disk,
-            None,
-        )
-        .await
+        let dst = self.full_path(destination);
+        let source = self.full_path(source);
+        let copied = copy_into_place(source, dst.clone(), self.sync_to_disk, None).await?;
+        self.sync_parent(&dst).await?;
+        Ok(copied)
     }
 
     async fn move_object(&self, source: &str, destination: &str) -> Result<(), Error> {
@@ -455,6 +488,7 @@ impl ObjectStore for Backend {
         let dst = self.full_path(destination);
         ensure_parent(&dst).await?;
         if fs::rename(&src, &dst).await.is_ok() {
+            self.sync_parent(&dst).await?;
             self.prune_empty_ancestors(source).await;
             return Ok(());
         }
@@ -465,23 +499,29 @@ impl ObjectStore for Backend {
     async fn write_upload(
         &self,
         key: &str,
+        offset: u64,
         body: ByteStream,
         len: Option<u64>,
     ) -> Result<u64, Error> {
         let path = self.full_path(key);
         ensure_parent(&path).await?;
         let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+            .create(offset == 0)
+            .write(true)
             .open(&path)
             .await
             .map_err(|e| backend_error("open", &path, &e))?;
-        let current = file.metadata().await?.len();
-        if len == Some(0) {
-            return Ok(current);
+        if file.metadata().await?.len() < offset {
+            return Err(Error::NotFound);
         }
-        let mut reader = StreamReader::new(body.map_err(io::Error::other));
-        let written = async_copy(&mut reader, &mut file).await?;
+        file.set_len(offset).await?;
+        file.seek(SeekFrom::Start(offset)).await?;
+        let mut reader = StreamReader::new(body.map_err(IoError::other));
+        let copied = async_copy(&mut reader, &mut file).await;
+        // Even after a failure: a write still in flight would land over the
+        // bytes of the retry.
+        file.flush().await?;
+        let written = copied?;
         if let Some(expected) = len
             && written != expected
         {
@@ -489,18 +529,17 @@ impl ObjectStore for Backend {
                 "fs upload short body: expected {expected} bytes, got {written}",
             )));
         }
-        file.flush().await?;
         // The bytes are the object: a manifest committed over an upload the
         // page cache had not written back would name a truncated blob.
         if self.sync_to_disk {
             file.sync_all().await?;
         }
-        current
+        offset
             .checked_add(written)
             .ok_or_else(|| Error::Backend("upload size overflow".to_string()))
     }
 
-    async fn complete_upload(&self, key: &str) -> Result<(), Error> {
+    async fn complete_upload(&self, key: &str, _size: u64) -> Result<(), Error> {
         // The data is already at `key`; only an upload with no writes needs
         // its empty object created.
         match self.head(key).await {
@@ -512,14 +551,11 @@ impl ObjectStore for Backend {
 
     async fn promote_upload(&self, key: &str, destination: &str, size: u64) -> Result<(), Error> {
         // Never a rename: a write that opened the staging file before the
-        // promotion would keep appending to the published blob through it.
-        copy_into_place(
-            self.full_path(key),
-            self.full_path(destination),
-            self.sync_to_disk,
-            Some(size),
-        )
-        .await?;
+        // promotion would keep writing to the published blob through it.
+        let dst = self.full_path(destination);
+        let staged = self.full_path(key);
+        copy_into_place(staged, dst.clone(), self.sync_to_disk, Some(size)).await?;
+        self.sync_parent(&dst).await?;
         self.delete(key).await
     }
 

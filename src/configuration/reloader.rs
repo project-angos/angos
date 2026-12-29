@@ -113,7 +113,7 @@ fn start_watchers(connection: &Connection, watches: &[Watch], changed: &Sender<(
     {
         return tasks;
     }
-    let client = match Client::new(connection) {
+    let client = match Client::try_new(connection) {
         Ok(client) => client,
         Err(e) => {
             error!("Cannot watch the Kubernetes configuration sources: {e}");

@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{instrument, warn};
 
 pub mod admin;
-mod angos_extension;
 pub mod blob;
 pub mod blob_ownership;
 pub mod blob_store;
@@ -101,7 +100,7 @@ impl RegistryConfig {
 }
 
 /// One lock per manifest a pull-through miss or refresh is fetching.
-type ManifestFetches = AsyncMutex<HashMap<(Namespace, Reference), Weak<AsyncMutex<()>>>>;
+type ManifestFetches = Mutex<HashMap<(Namespace, Reference), Weak<Mutex<()>>>>;
 
 pub struct Registry {
     blob_store: Arc<BlobStore>,
@@ -187,7 +186,7 @@ impl Registry {
             config,
             manifest_analyses: Mutex::new(HashMap::new()),
             decodes: Arc::new(Semaphore::new(layers::CONCURRENT_DECODES)),
-            manifest_fetches: AsyncMutex::default(),
+            manifest_fetches: Mutex::default(),
         })
     }
 
@@ -302,7 +301,7 @@ mod immutable_tag_tests {
 
     use angos_oci::{Digest, Namespace, Reference, Tag};
     use angos_storage::ObjectStore;
-    use angos_storage::fs::Backend as StorageFsBackend;
+    use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 
     use crate::configuration::RegexPattern;
     use crate::registry::blob_store::BlobStore;
@@ -329,12 +328,13 @@ mod immutable_tag_tests {
         repositories.insert("myrepo".to_string(), repository);
 
         let dir = TempDir::new().expect("temp dir");
-        let object: Arc<dyn ObjectStore> = Arc::new(StorageFsBackend::new(dir.path(), false));
+        let object: Arc<dyn ObjectStore> =
+            Arc::new(StorageFsBackend::new(dir.path(), Durability::Buffered));
         let metadata_store = metadata_store_over(object.clone());
         let registry = Registry::new(
             Arc::new(BlobStore::new(object, None)),
             metadata_store.clone(),
-            Arc::new(RepositoryResolver::new(Arc::new(repositories)).expect("test resolver")),
+            Arc::new(RepositoryResolver::try_new(Arc::new(repositories)).expect("test resolver")),
             RegistryConfig {
                 global_immutable_tags,
                 global_immutable_tags_exclusions: patterns(global_exclusions),
@@ -352,11 +352,11 @@ mod immutable_tag_tests {
     }
 
     fn repository_of(registry: &Registry) -> Option<&Repository> {
-        registry.repository_for_namespace(&Namespace::new("myrepo/app").unwrap())
+        registry.repository_for_namespace(&Namespace::try_new("myrepo/app").unwrap())
     }
 
     fn tag(name: &str) -> Tag {
-        Tag::new(name).unwrap()
+        Tag::try_new(name).unwrap()
     }
 
     #[tokio::test]

@@ -39,6 +39,8 @@ pub enum Error {
         status_code: StatusCode,
         code: String,
         msg: Option<String>,
+        /// Seconds the client should wait before it retries, for `Retry-After`.
+        retry_after: Option<u16>,
     },
 }
 
@@ -92,6 +94,7 @@ impl Error {
                 status_code,
                 code,
                 msg,
+                ..
             } => {
                 let message = if status_code.is_server_error() {
                     None

@@ -110,6 +110,7 @@ root_dir = "/var/registry/data"  # Can be same as blob store
 - No built-in redundancy or high availability
 - Shared filesystem (NFS, EFS) not recommended for production (see below)
 - Completing a blob upload copies its bytes into place, a reflink on XFS or btrfs but a full second write on ext4
+- On a filesystem that ignores case, the default on macOS and Windows, tags that differ only in case become one tag; Angos logs a warning at startup when it finds one
 
 ### Durability Options
 
@@ -119,7 +120,7 @@ root_dir = "/data"
 sync_to_disk = true  # fsync after writes
 ```
 
-- `sync_to_disk = true`: Every object's bytes are fsynced before the object becomes visible, uploads included, at the cost of higher write latency. Directory entries are not fsynced, so a crash can still lose the last rename on a filesystem that does not order them.
+- `sync_to_disk = true`: Angos fsyncs every object's bytes before the object becomes visible, uploads included, and then the directory that names it, at the cost of higher write latency.
 - `sync_to_disk = false` (default): Relies on OS page cache for better performance. Acceptable when the underlying storage already provides durability guarantees (e.g., battery-backed RAID, ZFS, cloud block storage with replication). Without such guarantees, data may be lost on crash or power failure.
 
 ---

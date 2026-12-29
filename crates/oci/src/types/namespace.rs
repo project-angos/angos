@@ -26,7 +26,7 @@ impl Namespace {
     ///
     /// Returns an error when `s` breaks the namespace grammar or exceeds the
     /// length cap.
-    pub fn new(s: &str) -> Result<Self, Error> {
+    pub fn try_new(s: &str) -> Result<Self, Error> {
         if s.len() <= MAX_NAMESPACE_LENGTH && s.split('/').all(is_path_component) {
             Ok(Self(s.to_owned()))
         } else {
@@ -105,12 +105,12 @@ mod tests {
 
     #[test]
     fn test_namespace_length_cap() {
-        assert!(Namespace::new(&"a".repeat(MAX_NAMESPACE_LENGTH)).is_ok());
-        assert!(Namespace::new(&"a".repeat(MAX_NAMESPACE_LENGTH + 1)).is_err());
+        assert!(Namespace::try_new(&"a".repeat(MAX_NAMESPACE_LENGTH)).is_ok());
+        assert!(Namespace::try_new(&"a".repeat(MAX_NAMESPACE_LENGTH + 1)).is_err());
     }
 
     fn ns(s: &str) -> Namespace {
-        Namespace::new(s).unwrap()
+        Namespace::try_new(s).unwrap()
     }
 
     #[test]
@@ -142,10 +142,10 @@ mod tests {
 
     #[test]
     fn remote_errors_when_mapped_namespace_exceeds_length_cap() {
-        let local = Namespace::new("repo").unwrap();
-        let target = Namespace::new(&"t".repeat(MAX_NAMESPACE_LENGTH - 10)).unwrap();
+        let local = Namespace::try_new("repo").unwrap();
+        let target = Namespace::try_new(&"t".repeat(MAX_NAMESPACE_LENGTH - 10)).unwrap();
         let sub = "a".repeat(20);
-        let ns = Namespace::new(&format!("repo/{sub}")).unwrap();
+        let ns = Namespace::try_new(&format!("repo/{sub}")).unwrap();
         assert!(ns.remote(Some(&local), Some(&target)).is_err());
     }
 
@@ -184,7 +184,7 @@ mod tests {
             "my-repo_v2.0",
         ] {
             assert!(
-                Namespace::new(name).is_ok(),
+                Namespace::try_new(name).is_ok(),
                 "{name} is legal under the distribution-spec name grammar"
             );
         }
@@ -216,7 +216,7 @@ mod tests {
             .chain(empty_components);
         for name in illegal_names {
             assert!(
-                Namespace::new(name).is_err(),
+                Namespace::try_new(name).is_err(),
                 "{name} is not legal under the distribution-spec name grammar"
             );
         }

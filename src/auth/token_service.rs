@@ -122,7 +122,7 @@ pub struct TokenIssuer {
 }
 
 impl TokenIssuer {
-    pub fn new(config: &Config, auth: &AuthConfig) -> Result<Self, Error> {
+    pub fn try_new(config: &Config, auth: &AuthConfig) -> Result<Self, Error> {
         let key = config.signing_key()?;
         if !(1..=MAX_TTL_SECS).contains(&config.ttl_secs) {
             return Err(Error::Initialization(format!(
@@ -222,7 +222,7 @@ impl TokenValidator {
     /// A token whose credential `auth` no longer configures as it was at
     /// minting is refused, which is how an operator invalidates tokens before
     /// they expire: removing, renaming or rotating that credential revokes them.
-    pub fn new(config: &Config, auth: &AuthConfig) -> Result<Self, Error> {
+    pub fn try_new(config: &Config, auth: &AuthConfig) -> Result<Self, Error> {
         let mut validation = Validation::new(ALGORITHM);
         validation.validate_aud = false;
 
@@ -289,7 +289,7 @@ mod tests {
     const AUTH: &str = r#"
         [identity.ci]
         username = "ci-bot"
-        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ"
+        password = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHQ$dGVzdGhhc2h0ZXN0aGFzaHRlc3RoYXNodGVzdGhhc2g"
 
         [oidc.github-actions]
         issuer = "https://token.actions.githubusercontent.com"
@@ -312,7 +312,7 @@ mod tests {
 
     fn issuer() -> TokenIssuer {
         let auth = toml::from_str(AUTH).expect("valid auth config");
-        TokenIssuer::new(&config(), &auth).expect("valid issuer config")
+        TokenIssuer::try_new(&config(), &auth).expect("valid issuer config")
     }
 
     fn validator() -> TokenValidator {
@@ -321,7 +321,7 @@ mod tests {
 
     fn validator_for(auth: &str) -> TokenValidator {
         let auth = toml::from_str(auth).expect("valid auth config");
-        TokenValidator::new(&config(), &auth).expect("valid validator config")
+        TokenValidator::try_new(&config(), &auth).expect("valid validator config")
     }
 
     /// Every JSON shape a provider can put in a claim, so the round trip is
@@ -420,7 +420,7 @@ mod tests {
         };
         let tokens = [
             encode(&our_header(ALGORITHM), &expired, &issuer().encoding).unwrap(),
-            TokenIssuer::new(&other_key, &toml::from_str(AUTH).unwrap())
+            TokenIssuer::try_new(&other_key, &toml::from_str(AUTH).unwrap())
                 .unwrap()
                 .issue(&oidc_identity())
                 .unwrap()
@@ -507,8 +507,8 @@ mod tests {
             ..config()
         };
 
-        assert!(TokenIssuer::new(&config, &AuthConfig::default()).is_err());
-        assert!(TokenValidator::new(&config, &AuthConfig::default()).is_err());
+        assert!(TokenIssuer::try_new(&config, &AuthConfig::default()).is_err());
+        assert!(TokenValidator::try_new(&config, &AuthConfig::default()).is_err());
     }
 
     #[test]
@@ -518,7 +518,7 @@ mod tests {
                 ttl_secs,
                 ..config()
             };
-            assert!(TokenIssuer::new(&config, &AuthConfig::default()).is_err());
+            assert!(TokenIssuer::try_new(&config, &AuthConfig::default()).is_err());
         }
     }
 
@@ -536,7 +536,7 @@ mod tests {
                 ..config()
             };
             assert!(
-                TokenIssuer::new(&config, &AuthConfig::default()).is_err(),
+                TokenIssuer::try_new(&config, &AuthConfig::default()).is_err(),
                 "{realm} must be refused"
             );
         }
@@ -578,7 +578,7 @@ mod tests {
                 realm: realm.map(str::to_string),
                 ..config()
             };
-            let issuer = TokenIssuer::new(&config, &AuthConfig::default()).unwrap();
+            let issuer = TokenIssuer::try_new(&config, &AuthConfig::default()).unwrap();
             assert_eq!(
                 issuer.challenge("https", host).unwrap(),
                 expected,

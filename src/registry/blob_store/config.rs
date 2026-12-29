@@ -6,18 +6,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytesize::ByteSize;
 use serde::Deserialize;
+use tracing::info;
 
 use angos_s3_client::{
-    Backend as S3HttpBackend, BackendConfig as S3TransportConfig, Error as S3ClientError,
+    Backend as S3HttpBackend, BackendConfig as S3ClientConfig, Error as S3ClientError,
+    TransportConfig,
 };
-use angos_storage::fs::Backend as StorageFsBackend;
+use angos_storage::fs::{Backend as StorageFsBackend, Durability};
 use angos_storage::s3::{Backend as StorageS3Backend, DEFAULT_RANGE_CONCURRENCY};
 use angos_storage::{ObjectStore, PresignedStore};
 
 use crate::registry::Error;
-use crate::registry::blob_store::{BlobStore, DEFAULT_PRESIGN_TTL_SECS};
+use crate::registry::blob_store::{BlobStore, DEFAULT_PRESIGN_TTL};
 use crate::registry::s3_connection::S3ConnectionConfig;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -25,6 +26,18 @@ pub struct FsBackendConfig {
     pub root_dir: PathBuf,
     #[serde(default)]
     pub sync_to_disk: bool,
+}
+
+impl FsBackendConfig {
+    /// The object store these settings describe, for blobs or metadata.
+    pub fn build(&self) -> StorageFsBackend {
+        let durability = if self.sync_to_disk {
+            Durability::Fsync
+        } else {
+            Durability::Buffered
+        };
+        StorageFsBackend::new(&self.root_dir, durability)
+    }
 }
 
 /// An S3-backed store, for blobs or metadata. Connection fields are required
@@ -41,65 +54,70 @@ impl S3BackendConfig {
     /// The object store these settings describe, connection and transport
     /// alike; the one place either store's S3 backend is built.
     pub fn build(&self) -> Result<StorageS3Backend, S3ClientError> {
-        let transport = S3TransportConfig {
-            multipart_copy_threshold: self.transport.multipart_copy_threshold,
-            multipart_copy_chunk_size: self.transport.multipart_copy_chunk_size,
-            multipart_copy_jobs: self.transport.multipart_copy_jobs,
-            multipart_part_size: self.transport.multipart_part_size,
-            operation_timeout_secs: self.transport.operation_timeout_secs,
-            operation_attempt_timeout_secs: self.transport.operation_attempt_timeout_secs,
-            max_attempts: self.transport.max_attempts,
-            circuit_breaker_threshold: self.transport.circuit_breaker_threshold,
-            circuit_breaker_cooldown_secs: self.transport.circuit_breaker_cooldown_secs,
+        let client = S3ClientConfig {
+            transport: self.transport.client.clone(),
             ..self.connection.to_client_config()
         };
-        let http = S3HttpBackend::new(&transport)?;
+        let http = S3HttpBackend::try_new(&client)?;
         Ok(StorageS3Backend::builder(Arc::new(http))
-            .part_size(self.transport.multipart_part_size.as_u64())
+            .part_size(self.transport.client.multipart_part_size.as_u64())
             .uniform_parts(self.transport.multipart_uniform_parts)
             .range_concurrency(self.transport.children_scan_concurrency)
             .build())
     }
 }
 
-/// Blob-store transport knobs, mirroring the non-connection fields of
-/// [`S3TransportConfig`] so credentials can stay `Secret`-wrapped in
-/// [`S3ConnectionConfig`] while operators keep the same flat TOML keys.
+/// The settings of an S3 store besides its connection, all flat TOML keys: the
+/// client's own, then those of the storage layer over it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct TransportFields {
-    pub multipart_copy_threshold: ByteSize,
-    pub multipart_copy_chunk_size: ByteSize,
-    pub multipart_copy_jobs: usize,
-    pub multipart_part_size: ByteSize,
+    #[serde(flatten)]
+    pub client: TransportConfig,
     pub multipart_uniform_parts: bool,
-    pub operation_timeout_secs: u64,
-    pub operation_attempt_timeout_secs: u64,
-    pub max_attempts: u32,
-    pub circuit_breaker_threshold: u32,
-    pub circuit_breaker_cooldown_secs: u64,
     /// Max concurrent range chains a truncated children/flat scan fans out to.
     pub children_scan_concurrency: usize,
-    /// Lifetime, in seconds, of a generated presigned download URL.
-    pub presign_ttl_secs: u64,
+    pub presign_ttl_secs: PresignTtl,
+}
+
+/// Lifetime, in seconds, of a generated presigned download URL. S3 refuses one
+/// above seven days, and a URL living 0 seconds is expired when issued.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "u64")]
+pub struct PresignTtl(Duration);
+
+impl PresignTtl {
+    const MAX_SECS: u64 = 604_800;
+}
+
+impl TryFrom<u64> for PresignTtl {
+    type Error = String;
+
+    fn try_from(secs: u64) -> Result<Self, Self::Error> {
+        if (1..=Self::MAX_SECS).contains(&secs) {
+            Ok(Self(Duration::from_secs(secs)))
+        } else {
+            Err(format!(
+                "presign_ttl_secs must be between 1 and {}, got {secs}",
+                Self::MAX_SECS
+            ))
+        }
+    }
+}
+
+impl Default for PresignTtl {
+    fn default() -> Self {
+        Self(DEFAULT_PRESIGN_TTL)
+    }
 }
 
 impl Default for TransportFields {
     fn default() -> Self {
-        let t = S3TransportConfig::default();
         Self {
-            multipart_copy_threshold: t.multipart_copy_threshold,
-            multipart_copy_chunk_size: t.multipart_copy_chunk_size,
-            multipart_copy_jobs: t.multipart_copy_jobs,
-            multipart_part_size: t.multipart_part_size,
+            client: TransportConfig::default(),
             multipart_uniform_parts: false,
-            operation_timeout_secs: t.operation_timeout_secs,
-            operation_attempt_timeout_secs: t.operation_attempt_timeout_secs,
-            max_attempts: t.max_attempts,
-            circuit_breaker_threshold: t.circuit_breaker_threshold,
-            circuit_breaker_cooldown_secs: t.circuit_breaker_cooldown_secs,
             children_scan_concurrency: DEFAULT_RANGE_CONCURRENCY,
-            presign_ttl_secs: DEFAULT_PRESIGN_TTL_SECS,
+            presign_ttl_secs: PresignTtl::default(),
         }
     }
 }
@@ -118,15 +136,16 @@ impl BlobStoreConfig {
     pub fn build_backend(&self) -> Result<BlobStore, Error> {
         match self {
             BlobStoreConfig::FS(config) => {
-                let object: Arc<dyn ObjectStore> =
-                    Arc::new(StorageFsBackend::new(&config.root_dir, config.sync_to_disk));
+                info!("Using filesystem storage backend");
+                let object: Arc<dyn ObjectStore> = Arc::new(config.build());
                 Ok(BlobStore::new(object, None))
             }
             BlobStoreConfig::S3(config) => {
+                info!("Using S3 storage backend");
                 let backend = Arc::new(config.build().map_err(|e| Error::Internal(e.to_string()))?);
                 let object: Arc<dyn ObjectStore> = backend.clone();
                 let presign: Arc<dyn PresignedStore> = backend;
-                let ttl = Duration::from_secs(config.transport.presign_ttl_secs);
+                let PresignTtl(ttl) = config.transport.presign_ttl_secs;
                 Ok(BlobStore::new(object, Some((presign, ttl))))
             }
         }
@@ -141,6 +160,13 @@ mod tests {
     use angos_secret::Secret;
 
     use super::*;
+
+    #[test]
+    fn a_presigned_url_lives_between_one_second_and_seven_days() {
+        for (secs, valid) in [(0, false), (1, true), (604_800, true), (604_801, false)] {
+            assert_eq!(PresignTtl::try_from(secs).is_ok(), valid, "{secs} s");
+        }
+    }
 
     #[tokio::test]
     async fn fs_backend_builds() {
@@ -210,7 +236,7 @@ mod tests {
         assert_eq!(cfg.connection.region, "us-west-2");
         assert_eq!(cfg.connection.key_prefix, "_blobs");
         assert!(cfg.transport.multipart_uniform_parts);
-        assert_eq!(cfg.transport.multipart_copy_jobs, 8);
+        assert_eq!(cfg.transport.client.multipart_copy_jobs, 8);
     }
 
     /// Connection fields are required, not defaulted.

@@ -172,7 +172,8 @@ impl BlobStore {
             // surfaced, as the tag walk does for tags: scrub reports and
             // reclaims such directories, so the drop is silent.
             if is_namespace
-                && let Ok(namespace) = Namespace::new(prefix.strip_suffix('/').unwrap_or(&prefix))
+                && let Ok(namespace) =
+                    Namespace::try_new(prefix.strip_suffix('/').unwrap_or(&prefix))
             {
                 namespaces.push(namespace);
             }
@@ -321,21 +322,29 @@ impl BlobStore {
             let upload_path = namespace.upload_path(session_id);
             let write_result = self
                 .object
-                .write_upload(&upload_path, body_stream, content_length)
+                .write_upload(
+                    &upload_path,
+                    record.committed_offset,
+                    body_stream,
+                    content_length,
+                )
                 .await;
             let hash_result = finish.await.map_err(|e| Error::Internal(e.to_string()))?;
             // A hash-task error wins over the storage error it triggered.
             let (backend_total, hasher, written) = match (write_result, hash_result) {
                 (Ok(size), Ok((hasher, written))) => (size, hasher, written),
                 (_, Err(e)) => return Err(e),
+                (Err(StorageError::NotFound), Ok(_)) => {
+                    warn!("Upload session lost bytes it had committed, failing closed");
+                    let _ = self.delete_upload(namespace, session_id).await;
+                    return Err(Error::BlobUploadInvalid);
+                }
                 (Err(e), Ok(_)) => return Err(e.into()),
             };
 
             // The staged object must be exactly what this session hashed: the
-            // checkpoint's bytes plus this call's. A surplus is an orphaned tail a
-            // write left behind after durably storing bytes it never checkpointed,
-            // so the digest would vouch for content the stored object does not
-            // hold. Fail the session closed here rather than promote it at the PUT.
+            // checkpoint's bytes plus this call's, or the digest would vouch for
+            // content the stored object does not hold.
             let hashed_total = record
                 .committed_offset
                 .checked_add(written)
@@ -345,7 +354,7 @@ impl BlobStore {
                     "Upload session staged {backend_total} bytes but hashed {hashed_total}, failing closed"
                 );
                 let _ = self.delete_upload(namespace, session_id).await;
-                return Err(Error::DigestInvalid);
+                return Err(Error::BlobUploadInvalid);
             }
 
             record.hash_state = BASE64_STANDARD.encode(hasher.checkpoint()?);
@@ -403,11 +412,12 @@ impl BlobStore {
         self.object.delete(&session_key).await?;
 
         let upload_key = namespace.upload_path(session_id);
-        self.object.complete_upload(&upload_key).await?;
+        self.object
+            .complete_upload(&upload_key, hashed_size)
+            .await?;
 
         // An append that fails after durably writing bytes leaves staged data
-        // the checkpoint never recorded, and the resume that follows hashes
-        // only its own bytes, so only the size can show the divergence.
+        // the checkpoint never recorded, and only the size can show it.
         let staged_size = self.object.head(&upload_key).await?.size;
         if staged_size != hashed_size {
             warn!("Staged {staged_size} bytes but hashed {hashed_size}, refusing to promote");

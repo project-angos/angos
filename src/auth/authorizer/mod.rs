@@ -27,11 +27,12 @@ pub struct Authorizer {
 
 struct AuthorizerRepository {
     access_policy: Option<AccessPolicy>,
+    /// The repository's own webhook, or the global one it inherits.
     authorization_webhook: Option<Arc<WebhookAuthorizer>>,
 }
 
 impl Authorizer {
-    pub fn new(config: &Configuration) -> Result<Self, Error> {
+    pub fn try_new(config: &Configuration) -> Result<Self, Error> {
         let global_access_policy = AccessPolicy::new(config.global.access_policy.clone());
 
         let webhook_authorizers = build_webhooks(config)?;
@@ -43,7 +44,11 @@ impl Authorizer {
             .map(|name| lookup_webhook(&webhook_authorizers, name))
             .transpose()?;
 
-        let repositories = build_repositories(config, &webhook_authorizers)?;
+        let repositories = build_repositories(
+            config,
+            &webhook_authorizers,
+            global_authorization_webhook.as_ref(),
+        )?;
 
         Ok(Self {
             global_access_policy,
@@ -173,10 +178,7 @@ impl Authorizer {
             ));
         }
 
-        Ok(auth_repo
-            .authorization_webhook
-            .as_deref()
-            .or(self.global_authorization_webhook.as_deref()))
+        Ok(auth_repo.authorization_webhook.as_deref())
     }
 
     /// Whether `identity` may see `namespace` in the catalog listing under the
@@ -263,15 +265,17 @@ fn build_webhooks(
 fn build_repositories(
     config: &Configuration,
     webhook_authorizers: &HashMap<String, Arc<WebhookAuthorizer>>,
+    global_webhook: Option<&Arc<WebhookAuthorizer>>,
 ) -> Result<HashMap<String, AuthorizerRepository>, Error> {
     let mut repositories = HashMap::with_capacity(config.repository.len());
     for (name, repo_config) in &config.repository {
         let access_policy = repo_config.access_policy.clone().map(AccessPolicy::new);
 
-        let authorization_webhook = repo_config
-            .authorization_webhook_ref()
-            .map(|name| lookup_webhook(webhook_authorizers, name))
-            .transpose()?;
+        let authorization_webhook = match repo_config.authorization_webhook.as_deref() {
+            None => global_webhook.cloned(),
+            Some("") => None,
+            Some(name) => Some(lookup_webhook(webhook_authorizers, name)?),
+        };
 
         repositories.insert(
             name.clone(),
