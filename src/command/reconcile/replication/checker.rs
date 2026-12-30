@@ -4,9 +4,11 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use tokio::time::sleep;
 use tracing::{debug, warn};
 
 use angos_oci::request::{HeadManifestRequest, ListTagsRequest};
@@ -22,6 +24,10 @@ use crate::registry::Error as RegistryError;
 use crate::registry::metadata_store::{LinkKind, MetadataStore};
 use crate::registry::repository_resolver::RepositoryResolver;
 use crate::replication::{ReplicationDownstream, record_reconcile_outcome};
+
+/// The pause before a failed probe's single retry: long enough for a dropped
+/// connection or a restarting proxy, short enough for a downstream that is down.
+const PROBE_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Enqueues a replication push for each diverging or downstream-missing tag, and
 /// for a `prune = true` downstream (one-way mirror) a replication delete for each
@@ -123,6 +129,35 @@ impl ReplicationChecker {
     }
 }
 
+/// HEADs `tag` on the downstream, once more when the first try got no usable
+/// answer. A refused credential or an unknown manifest is an answer.
+async fn probe_tag(
+    downstream: &ReplicationDownstream,
+    remote: &Namespace,
+    tag: &Tag,
+) -> Result<ManifestHeadResponse, ClientError> {
+    let head = || {
+        downstream
+            .registry_client
+            .head_manifest(HeadManifestRequest {
+                namespace: remote.clone(),
+                reference: Reference::Tag(tag.clone()),
+                accepted_types: manifest_accept_types(),
+            })
+    };
+    match head().await {
+        Err(ClientError::Internal(e)) => {
+            debug!(
+                "HEAD for '{remote}:{tag}' on downstream '{}' failed; retrying: {e}",
+                downstream.name
+            );
+            sleep(PROBE_RETRY_DELAY).await;
+            head().await
+        }
+        answer => answer,
+    }
+}
+
 /// HEADs every local tag against the downstream, bounded by
 /// `max_concurrent_pushes`, and enqueues a push for each diverging or absent
 /// one. An unresolved tag is skipped here but still counts as local for prune.
@@ -136,22 +171,14 @@ async fn reconcile_push_step(
     enum Probe {
         Push { tag: Tag, digest: Digest },
         Converged,
-        Skipped,
+        Skipped(ClientError),
     }
 
     let probes: Vec<Probe> = stream::iter(local_tags.to_vec())
         .map(|(tag, local)| async move {
             // Only a 404 means absence; any other HEAD failure skips the tag
             // rather than enqueuing a spurious push.
-            match downstream
-                .registry_client
-                .head_manifest(HeadManifestRequest {
-                    namespace: remote.clone(),
-                    reference: Reference::Tag(tag.clone()),
-                    accepted_types: manifest_accept_types(),
-                })
-                .await
-            {
+            match probe_tag(downstream, remote, &tag).await {
                 Ok(ManifestHeadResponse {
                     digest: Some(digest),
                     ..
@@ -171,7 +198,7 @@ async fn reconcile_push_step(
                         "HEAD for '{namespace}:{tag}' on downstream '{}' failed; skipping this pass: {e}",
                         downstream.name
                     );
-                    Probe::Skipped
+                    Probe::Skipped(e)
                 }
             }
         })
@@ -182,11 +209,13 @@ async fn reconcile_push_step(
     // Actions apply serially in probe order; skips are counted so a
     // persistently failing downstream stays visible.
     let mut skipped: usize = 0;
+    let mut last_error = None;
     for probe in probes {
         match probe {
             Probe::Converged => {}
-            Probe::Skipped => {
+            Probe::Skipped(e) => {
                 skipped += 1;
+                last_error = Some(e);
                 record_reconcile_outcome("skipped");
             }
             Probe::Push { tag, digest } => {
@@ -211,10 +240,10 @@ async fn reconcile_push_step(
     }
 
     // One warn per pass so a dead downstream does not flood the log.
-    if skipped > 0 {
+    if let Some(e) = last_error {
         warn!(
             "Skipped {skipped} of {} tag(s) of '{namespace}' on downstream '{}': the downstream \
-             HEAD probes failed (see debug logs); they stay unreconciled until a pass succeeds",
+             HEAD probes failed; they stay unreconciled until a pass succeeds; last error: {e}",
             local_tags.len(),
             downstream.name
         );
@@ -582,6 +611,30 @@ mod tests {
             skipped() - skipped_before,
             1,
             "a skipped tag must be counted so a persistently failing downstream is visible"
+        );
+    }
+
+    /// One failed probe must not leave its tag to the next run.
+    #[tokio::test]
+    async fn a_probe_that_fails_once_is_retried() {
+        let stack = fs_test_stack();
+        let manifest = seed_tag(&stack, &namespace(), "v1").await;
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_head(&server, NAMESPACE, "v1", None).await;
+
+        let actions = actions(
+            &checker(&stack.metadata_store, &server, false),
+            &namespace(),
+        )
+        .await;
+        assert!(
+            actions.len() == 1 && is_push(&actions[0], "v1", &manifest),
+            "{actions:?}"
         );
     }
 
