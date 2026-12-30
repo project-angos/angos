@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::{Error, RegistryClient, SMALL_BODY_LIMIT, parse_header, read_capped};
+use crate::{Error, RegistryClient, SMALL_BODY_LIMIT, parse_header, read_capped, transport_error};
 
 fn authority_for_cache_key(url: &Url) -> Result<&str, Error> {
     url.host_str()
@@ -217,7 +217,7 @@ impl RegistryClient {
             .timeout(TOKEN_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|e| Error::Internal(format!("Token request failed: {e}")))?;
+            .map_err(|e| transport_error("Token request failed", e))?;
 
         // A token service that is down or throttling has refused nothing, so
         // it must not read as a credential the registry turned away.

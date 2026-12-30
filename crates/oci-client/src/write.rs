@@ -19,7 +19,7 @@ use angos_oci::{Digest, MediaType};
 
 use crate::{
     Error, RegistryClient, SMALL_BODY_LIMIT, denied_if_forbidden, parse_header, read_capped,
-    without_query,
+    transport_error, without_query,
 };
 
 /// A downstream upload session and the auth header that opened it, which the
@@ -72,7 +72,7 @@ impl RegistryClient {
                 request
                     .send()
                     .await
-                    .map_err(|e| Error::Internal(format!("HTTP request failed: {e}")))
+                    .map_err(|e| transport_error("HTTP request failed", e))
             }
         })
         .await
@@ -221,7 +221,7 @@ impl RegistryClient {
             .body(Body::wrap_stream(ReaderStream::new(stream)))
             .send()
             .await
-            .map_err(|e| Error::Internal(format!("HTTP request failed: {e}")))?;
+            .map_err(|e| transport_error("HTTP request failed", e))?;
 
         if response.status() == StatusCode::UNAUTHORIZED {
             return Err(Error::Unauthorized(

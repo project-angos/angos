@@ -211,6 +211,9 @@ The push and staleness metrics are scrapeable on the server's `/metrics` only wh
 - Confirm the downstream's `mode` includes reconciliation (`event+reconcile` or `reconcile-only`).
 - Confirm the namespace matches the downstream's `namespace_filter`.
 
+**Reconciliation warns `Skipped N of M tag(s)`:**
+- The downstream failed the `HEAD` of those tags; a probe that got an error or no answer was already tried twice. The warning ends with the last error. The next run probes the tags again.
+
 **Debug logging:**
 ```bash
 RUST_LOG=angos::replication=debug ./angos server
