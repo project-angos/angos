@@ -12,10 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `SECURITY.md` names the supported versions and takes vulnerability reports through GitHub's private advisory form.
 - `angos reconcile index --concurrency`, 25 by default, sets how many namespaces it checks and listings it reclaims at once.
 - Upload-session responses on an S3 blob store carry `OCI-Chunk-Min-Length`, set to `multipart_part_size`.
+- Every list of the web UI has a filter, kept in the address with the sort order, and the repository, namespace and revision listings take a `filter` parameter.
+- The manifest page of the web UI opens on an Overview with the pull command, platforms, size and vulnerabilities; the raw manifest is under Technical details.
+- The web UI follows the system's increased contrast setting, and has a skip link.
 
 ### Changed
 
 - **Breaking:** the revision listing (`GET /v2/<ns>/_angos/revisions/list`) drops `tags` from each `parents` entry and lists each parent's tags once, in a top-level `parent_tags` map keyed by parent digest.
+- The web UI shows delete controls only after **Select to delete**, and confirms every delete in a dialog that says what goes and what stays, instead of a second click on the same button, which a double click could trigger.
+- The vulnerability report of the web UI groups findings by CVE.
+- The web UI says what was deleted, explains errors with what to do next, shows dates beside relative times, and uses larger, higher-contrast text.
 - A manifest push with a duplicated key fails with `MANIFEST_INVALID`, since no later read of that body could parse it.
 - Opening a layer an older version indexed walks it again; `angos reconcile index --force` walks them all ahead of time.
 - The kustomize deployment raises its memory limit from 512Mi to 1Gi, above the 400 MiB that S3 upload buffers take at the default part size.
@@ -37,6 +43,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The copy buttons of the web UI work over plain HTTP, where browsers offer no clipboard API.
+- The web UI stops its spinners when the system asks for reduced motion.
 - A refused configuration reload no longer leaves job loops running on the refused configuration, nor applies part of it to the server or the worker.
 - A reload that switches the listener from TLS to insecure applies its non-listener changes, as the opposite switch already did.
 - The layer entries endpoint answers `422 Unprocessable Entity` for a layer the indexer cannot walk, instead of enqueueing a new index job on every request, until `angos reconcile index --force` walks it again.

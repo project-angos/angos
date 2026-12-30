@@ -5,7 +5,9 @@
 	import { onMount } from 'svelte';
 	import ThemeSwitcher from '#lib/components/ThemeSwitcher.svelte';
 	import SignIn from '#lib/components/SignIn.svelte';
+	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 	import ErrorState from '#lib/components/ErrorState.svelte';
+	import NoticeBar from '#lib/components/NoticeBar.svelte';
 	import { loadConfig, getRegistryName } from '#lib/config.svelte.js';
 	import { completeSignIn } from '#lib/auth.svelte.js';
 	import { trail } from '#lib/trail.svelte.js';
@@ -19,7 +21,15 @@
 		registryName = getRegistryName();
 		signInError = await completeSignIn();
 	});
+
+	const inJobs = $derived(page.url.pathname.startsWith(resolve('/jobs')));
 </script>
+
+<a class="skip" href="#content" onclick={(event) => {
+	// Handled here: the anchor belongs to the manifest page's tabs.
+	event.preventDefault();
+	document.querySelector('main')?.focus();
+}}>Skip to the content</a>
 
 <header>
 	<a class="brand" href={resolve('/')}>
@@ -29,7 +39,7 @@
 			<rect x="10" y="54" width="70" height="10" rx="3" fill="currentColor" opacity="0.5" />
 			<rect x="10" y="72" width="80" height="10" rx="3" fill="currentColor" opacity="0.3" />
 		</svg>
-		{registryName}
+		<span>{registryName}</span>
 	</a>
 	<nav class="crumbs" aria-label="Breadcrumb">
 		{#each trail.items as item, i (i)}
@@ -41,9 +51,9 @@
 			{/if}
 		{/each}
 	</nav>
-	<nav class="pages">
-		<a href={resolve('/')} aria-current={page.url.pathname === resolve('/') ? 'page' : undefined}>Repositories</a>
-		<a href={resolve('/jobs')} aria-current={page.url.pathname.startsWith(resolve('/jobs')) ? 'page' : undefined}>Jobs</a>
+	<nav class="pages" aria-label="Sections">
+		<a href={resolve('/')} aria-current={inJobs ? undefined : 'true'}>Repositories</a>
+		<a href={resolve('/jobs')} aria-current={inJobs ? 'true' : undefined}>Jobs</a>
 	</nav>
 	<div class="theme">
 		<SignIn />
@@ -54,19 +64,23 @@
 	{/if}
 </header>
 
-<main>
+<main tabindex="-1">
 	{#if signInError}
-		<ErrorState message={signInError} />
+		<ErrorState title={signInError} />
 	{/if}
 	{@render children()}
 </main>
+
+<ConfirmDialog />
+<NoticeBar />
 
 <style>
 	header {
 		position: sticky;
 		top: 0;
 		z-index: 10;
-		height: 3rem;
+		/* The border on top, so what is centred lands on a whole pixel. */
+		height: calc(3rem + 1px);
 		display: flex;
 		align-items: center;
 		gap: 0.5rem;
@@ -93,10 +107,25 @@
 			transform: scaleX(0.9);
 		}
 	}
+	/* The bottom leaves room for the notice bar, so it never hides the last row. */
 	main {
 		max-width: 75rem;
 		margin: 0 auto;
-		padding: 1.5rem;
+		padding: 1.5rem 1.5rem 6rem;
+		outline: none;
+	}
+	.skip {
+		position: fixed;
+		top: -4rem;
+		left: 0.5rem;
+		z-index: 30;
+		padding: 0.5rem 0.75rem;
+		border-radius: var(--radius);
+		background: var(--accent);
+		color: var(--accent-fg);
+	}
+	.skip:focus {
+		top: 0.5rem;
 	}
 
 	.brand {
@@ -106,7 +135,7 @@
 		gap: 0.5rem;
 		padding: 0.25rem 0.5rem 0.25rem 0;
 		color: var(--text);
-		font-size: 0.9375rem;
+		font-size: 1rem;
 		font-weight: 600;
 		letter-spacing: -0.01em;
 		white-space: nowrap;
@@ -129,11 +158,17 @@
 	.sep {
 		color: var(--border-strong);
 	}
+	.brand span,
+	.crumbs > * {
+		text-box: trim-both cap alphabetic;
+	}
 	.here,
 	.step {
-		font-size: 0.875rem;
+		font-size: 0.9375rem;
 		font-weight: 500;
 		white-space: nowrap;
+		/* What it clips keeps room for the descenders. */
+		padding-block: 0.375rem;
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
@@ -154,7 +189,7 @@
 	.pages {
 		flex: none;
 		display: flex;
-		gap: 0.125rem;
+		gap: 0.5rem;
 	}
 	.theme {
 		flex: none;
@@ -163,10 +198,14 @@
 		gap: 0.5rem;
 	}
 	.pages a {
-		padding: 0.25rem 0.5rem;
-		border-radius: var(--radius-sm);
+		align-content: center;
+		text-box: trim-both cap alphabetic;
+		height: 2rem;
+		padding: 0 0.625rem;
+		border: 1px solid var(--border-strong);
+		border-radius: var(--radius);
 		color: var(--muted);
-		font-size: 0.875rem;
+		font-size: 0.9375rem;
 		font-weight: 500;
 		text-decoration: none;
 		white-space: nowrap;
@@ -176,7 +215,8 @@
 		background: var(--hover);
 		color: var(--text);
 	}
-	.pages a[aria-current='page'] {
+	.pages a[aria-current] {
+		border-color: var(--accent-border);
 		background: var(--accent-soft);
 		color: var(--accent-hover);
 	}
@@ -207,7 +247,7 @@
 			order: 2;
 		}
 		main {
-			padding: 1.25rem;
+			padding: 1.25rem 1.25rem 6rem;
 		}
 	}
 </style>

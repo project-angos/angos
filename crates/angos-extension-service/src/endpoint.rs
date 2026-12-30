@@ -22,11 +22,17 @@ const REPOSITORY_EXTENSION: &str = "/_angos/";
 
 #[derive(Clone, Debug)]
 pub enum Endpoint {
-    /// `GET /v2/_angos/repositories/list?order=&offset=&n=`.
-    ListRepositories { order: SortOrder, page: PageRequest },
-    /// `GET /v2/_angos/namespaces/list?repository=&under=&order=&offset=&n=`.
+    /// `GET /v2/_angos/repositories/list?order=&filter=&offset=&n=`.
+    ListRepositories {
+        order: SortOrder,
+        /// Lists only the repositories holding a namespace whose name contains
+        /// this, ignoring case; empty lists all.
+        filter: String,
+        page: PageRequest,
+    },
+    /// `GET /v2/_angos/namespaces/list?repository=&under=&order=&filter=&offset=&n=`.
     ListNamespaces(ListNamespacesRequest),
-    /// `GET /v2/<name>/_angos/revisions/list?sort=&order=&offset=&n=|digest=`.
+    /// `GET /v2/<name>/_angos/revisions/list?sort=&order=&filter=&offset=&n=|digest=`.
     ListRevisions {
         namespace: Namespace,
         selection: RevisionSelection,
@@ -104,21 +110,28 @@ struct NamespacesQuery {
     under: Option<Namespace>,
     #[serde(default)]
     order: SortOrder,
+    #[serde(default)]
+    filter: String,
 }
 
 #[derive(Deserialize)]
-struct OrderQuery {
+struct RepositoriesQuery {
     #[serde(default)]
     order: SortOrder,
+    #[serde(default)]
+    filter: String,
 }
 
-/// A `digest` selects that revision, so `sort`, `order` and the page go unread.
+/// A `digest` selects that revision, so `sort`, `order`, `filter` and the page
+/// go unread.
 #[derive(Deserialize)]
 struct RevisionsQuery {
     #[serde(default)]
     sort: RevisionSort,
     #[serde(default)]
     order: SortOrder,
+    #[serde(default)]
+    filter: String,
     digest: Option<Digest>,
 }
 
@@ -137,9 +150,10 @@ fn registry_extension(method: &Method, path: &str, params: &str) -> Option<Endpo
     match *method {
         Method::GET => match path {
             "repositories/list" => {
-                let OrderQuery { order } = serde_html_form::from_str(params).ok()?;
+                let RepositoriesQuery { order, filter } = serde_html_form::from_str(params).ok()?;
                 Some(Endpoint::ListRepositories {
                     order,
+                    filter,
                     page: serde_html_form::from_str(params).ok()?,
                 })
             }
@@ -148,11 +162,13 @@ fn registry_extension(method: &Method, path: &str, params: &str) -> Option<Endpo
                     repository,
                     under,
                     order,
+                    filter,
                 } = serde_html_form::from_str(params).ok()?;
                 Some(Endpoint::ListNamespaces(ListNamespacesRequest {
                     repository,
                     under,
                     order,
+                    filter,
                     page: serde_html_form::from_str(params).ok()?,
                 }))
             }
@@ -234,6 +250,7 @@ fn repository_extension(
             let RevisionsQuery {
                 sort,
                 order,
+                filter,
                 digest,
             } = serde_html_form::from_str(params).ok()?;
             let selection = match digest {
@@ -241,6 +258,7 @@ fn repository_extension(
                 None => RevisionSelection::Page {
                     sort,
                     order,
+                    filter,
                     page: serde_html_form::from_str(params).ok()?,
                 },
             };
@@ -301,19 +319,21 @@ mod tests {
             parse(&Method::GET, "/v2/_angos/repositories/list", None),
             Some(Endpoint::ListRepositories {
                 order: SortOrder::Asc,
+                filter,
                 page: PageRequest { offset: 0, n: None },
-            })
+            }) if filter.is_empty()
         ));
         assert!(matches!(
             parse(
                 &Method::GET,
                 "/v2/_angos/repositories/list",
-                Some("order=desc&offset=100&n=50")
+                Some("order=desc&filter=team%2Fapp&offset=100&n=50")
             ),
             Some(Endpoint::ListRepositories {
                 order: SortOrder::Desc,
+                filter,
                 page: PageRequest { offset: 100, n: Some(n) },
-            }) if n.get() == 50
+            }) if n.get() == 50 && filter == "team/app"
         ));
         assert!(matches!(
             parse(
@@ -331,14 +351,15 @@ mod tests {
             parse(
                 &Method::GET,
                 "/v2/_angos/namespaces/list",
-                Some("repository=team&under=team/app&order=desc&offset=2")
+                Some("repository=team&under=team/app&order=desc&filter=web&offset=2")
             ),
             Some(Endpoint::ListNamespaces(ListNamespacesRequest {
                 under: Some(under),
                 order: SortOrder::Desc,
+                filter,
                 page: PageRequest { offset: 2, n: None },
                 ..
-            })) if under.as_ref() == "team/app"
+            })) if under.as_ref() == "team/app" && filter == "web"
         ));
     }
 
@@ -348,19 +369,20 @@ mod tests {
             parse(
                 &Method::GET,
                 "/v2/team/app/_angos/revisions/list",
-                Some("sort=digest&order=desc&n=10")
+                Some("sort=digest&order=desc&filter=1.25&n=10")
             ),
             Some(Endpoint::ListRevisions {
                 selection: RevisionSelection::Page {
                     sort: RevisionSort::Digest,
                     order: SortOrder::Desc,
+                    filter,
                     page: PageRequest {
                         offset: 0,
                         n: Some(_)
                     },
                 },
                 ..
-            })
+            }) if filter == "1.25"
         ));
         assert!(matches!(
             parse(

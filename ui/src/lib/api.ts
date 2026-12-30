@@ -199,11 +199,18 @@ export async function authedFetch(url: string, options?: RequestInit): Promise<R
 	return response;
 }
 
+/** What went wrong: the status, then the registry's own words when it gives some. */
+async function failure(response: Response): Promise<string> {
+	const body = await response.json().catch(() => null);
+	const message = body?.errors?.[0]?.message;
+	return `HTTP ${response.status}${typeof message === 'string' && message ? `: ${message}` : ''}`;
+}
+
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<FetchResult<T>> {
 	try {
 		const response = await authedFetch(url, options);
 		if (!response.ok) {
-			return { data: null, error: `HTTP ${response.status}` };
+			return { data: null, error: await failure(response) };
 		}
 		const data: T = await response.json();
 		return { data, error: null };
@@ -215,7 +222,7 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<FetchRe
 async function send(url: string, method: 'DELETE' | 'POST'): Promise<string | null> {
 	try {
 		const response = await authedFetch(url, { method });
-		return response.ok ? null : `HTTP ${response.status}`;
+		return response.ok ? null : await failure(response);
 	} catch (e) {
 		return e instanceof Error ? e.message : method === 'DELETE' ? 'Delete failed' : 'Request failed';
 	}
@@ -223,12 +230,12 @@ async function send(url: string, method: 'DELETE' | 'POST'): Promise<string | nu
 
 export async function fetchRepositories(
 	order: SortOrder,
+	filter: string,
 	offset: number,
 	n: number
 ): Promise<FetchResult<RepositoriesResponse>> {
-	return fetchJson<RepositoriesResponse>(
-		`/v2/_angos/repositories/list?order=${order}&offset=${offset}&n=${n}`
-	);
+	const params = new URLSearchParams({ order, filter, offset: String(offset), n: String(n) });
+	return fetchJson<RepositoriesResponse>(`/v2/_angos/repositories/list?${params}`);
 }
 
 /** The repository names this page load read. They change only with the
@@ -251,7 +258,7 @@ async function readRepositoryNames(): Promise<FetchResult<string[]>> {
 	const names: string[] = [];
 	let offset: number | undefined = 0;
 	while (offset !== undefined) {
-		const result = await fetchRepositories('asc', offset, PAGE);
+		const result = await fetchRepositories('asc', '', offset, PAGE);
 		if (!result.data) {
 			return { data: null, error: result.error };
 		}
@@ -266,6 +273,7 @@ export async function fetchNamespaces(
 	repository: string,
 	under: string,
 	order: SortOrder,
+	filter: string,
 	offset: number,
 	n: number
 ): Promise<FetchResult<NamespacesResponse>> {
@@ -273,6 +281,7 @@ export async function fetchNamespaces(
 		repository,
 		under,
 		order,
+		filter,
 		offset: String(offset),
 		n: String(n)
 	});
@@ -283,12 +292,12 @@ export async function fetchRevisions(
 	namespace: string,
 	sort: RevisionSort,
 	order: SortOrder,
+	filter: string,
 	offset: number,
 	n: number
 ): Promise<FetchResult<RevisionsResponse>> {
-	return fetchJson<RevisionsResponse>(
-		`/v2/${namespace}/_angos/revisions/list?sort=${sort}&order=${order}&offset=${offset}&n=${n}`
-	);
+	const params = new URLSearchParams({ sort, order, filter, offset: String(offset), n: String(n) });
+	return fetchJson<RevisionsResponse>(`/v2/${namespace}/_angos/revisions/list?${params}`);
 }
 
 export async function fetchRevision(
@@ -370,7 +379,7 @@ export async function fetchManifest(namespace: string, reference: string): Promi
 			headers: { 'Accept': MANIFEST_ACCEPT_HEADER, 'X-Angos-No-Redirect': '1' }
 		});
 		if (!response.ok) {
-			return { manifest: null, digest: null, error: `HTTP ${response.status}` };
+			return { manifest: null, digest: null, error: await failure(response) };
 		}
 		const digest = response.headers.get('Docker-Content-Digest');
 		const manifest: Manifest = await response.json();
@@ -400,7 +409,7 @@ export async function fetchReferrers(
 	try {
 		const response = await authedFetch(`/v2/${namespace}/referrers/${digest}?${params}`);
 		if (!response.ok) {
-			return { data: null, error: `HTTP ${response.status}` };
+			return { data: null, error: await failure(response) };
 		}
 		const index: { manifests?: Descriptor[] } = await response.json();
 		const referrers = (index.manifests ?? []).map(descriptor => ({
@@ -500,7 +509,7 @@ export async function fetchLayerEntries(namespace: string, digest: string): Prom
 			return { listing: null, pending: true, error: null };
 		}
 		if (!response.ok) {
-			return { listing: null, pending: false, error: `HTTP ${response.status}` };
+			return { listing: null, pending: false, error: await failure(response) };
 		}
 		return { listing: await response.json(), pending: false, error: null };
 	} catch (e) {

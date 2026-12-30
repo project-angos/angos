@@ -1,40 +1,35 @@
 <script lang="ts">
 	import type { RevisionSort, SortOrder, UploadEntry } from '#lib/api.js';
-	import { formatSize, formatTimeAgo, selectedUploadsConfirmKey, type TreeRowNode } from '#lib/utils.js';
+	import { formatSize, type TreeRowNode } from '#lib/utils.js';
 	import Card from './Card.svelte';
-	import DeleteButton from './DeleteButton.svelte';
 	import SortHeader from './SortHeader.svelte';
+	import Time from './Time.svelte';
 	import TreeRow from './TreeRow.svelte';
 
 	interface Props {
 		path: string;
 		rows: TreeRowNode[];
 		uploads: UploadEntry[];
+		/** Whether the checkboxes and delete controls show. */
+		selecting: boolean;
 		selectedUploads: Set<string>;
-		selectingManifests: boolean;
 		selectedManifests: Set<string>;
-		/** Digests the selection would delete as orphans, ticked and locked. */
+		/** Digests the selection would delete as orphans, shown ticked. */
 		impliedDeletes: Set<string>;
-		deleteConfirm: string | null;
-		deleting: boolean;
 		expanded: Set<string>;
 		ontoggleexpand: (digest: string, event: MouseEvent) => void;
-		onconfirmchange: (value: string | null) => void;
-		/** Deletes a manifest by digest or a tag by name. */
-		ondelete: (reference: string) => void;
-		oncancelupload: (uuid: string) => void;
+		ondeletetag: (tag: string) => void;
+		ondeleteselected: () => void;
+		oncanceluploads: () => void;
 		onuploadselectionchange: (selected: Set<string>) => void;
-		oncancelselecteduploads: () => void;
 		onmanifestselectionchange: (selected: Set<string>) => void;
 		/** One row's checkbox: picks, drops, spares or takes back. */
 		toggleManifestSelection: (digest: string) => void;
-		getdeleteconfirmlabel: (digests: string[]) => string;
-		manifestSort: RevisionSort;
-		manifestOrder: SortOrder;
-		/** A re-sort is loading: the sorted column's header spins. */
-		sortingManifests: boolean;
-		onsortmanifests: (sort: RevisionSort) => void;
-		/** Uploads across every page; `uploads` holds those loaded. */
+		sort: RevisionSort;
+		order: SortOrder;
+		sortHref: (sort: RevisionSort) => string;
+		/** Rows across every page; `rows` and `uploads` hold those loaded. */
+		manifestsTotal: number;
 		uploadsTotal: number;
 		/** Whether a listing holds a page past those loaded. */
 		moreUploads: boolean;
@@ -49,26 +44,22 @@
 		path,
 		rows,
 		uploads,
+		selecting,
 		selectedUploads,
-		selectingManifests,
 		selectedManifests,
 		impliedDeletes,
-		deleteConfirm,
-		deleting,
 		expanded,
 		ontoggleexpand,
-		onconfirmchange,
-		ondelete,
-		oncancelupload,
+		ondeletetag,
+		ondeleteselected,
+		oncanceluploads,
 		onuploadselectionchange,
-		oncancelselecteduploads,
 		onmanifestselectionchange,
 		toggleManifestSelection,
-		getdeleteconfirmlabel,
-		manifestSort,
-		manifestOrder,
-		sortingManifests,
-		onsortmanifests,
+		sort,
+		order,
+		sortHref,
+		manifestsTotal,
 		uploadsTotal,
 		moreUploads,
 		moreManifests,
@@ -76,6 +67,13 @@
 		onloadmoreuploads,
 		onloadmoremanifests
 	}: Props = $props();
+
+	// Pulls are recorded only when the operator turns that on; without it the
+	// column would hold nothing.
+	const pulls = $derived(
+		rows.some((row) => row.last_pulled_at || row.children.some((child) => child.last_pulled_at))
+	);
+	const deleting = $derived(selectedManifests.size + impliedDeletes.size);
 
 	// Select-all covers the rows on screen at depth zero; a nested row is
 	// picked on its own once its parent is expanded.
@@ -106,67 +104,109 @@
 	}
 </script>
 
-{#if uploads.length > 0}
-	<Card title="Uploads in progress" count={uploadsTotal} variant="warning">
+{#if rows.length > 0}
+	<Card title="Images and artifacts" count={manifestsTotal}>
 		{#snippet headerActions()}
-			{#if selectedUploads.size > 0}
-				<DeleteButton
-					label={`cancel selected (${selectedUploads.size})`}
-					isConfirming={deleteConfirm === selectedUploadsConfirmKey}
-					disabled={deleting}
-					onconfirm={oncancelselecteduploads}
-					oncancel={() => onconfirmchange(null)}
-					onrequestconfirm={() => onconfirmchange(selectedUploadsConfirmKey)}
-				/>
+			{#if selecting}
+				<button type="button" class="danger" disabled={deleting === 0} onclick={ondeleteselected}>
+					Delete selected ({deleting})
+				</button>
 			{/if}
 		{/snippet}
 		<table>
 			<thead>
 				<tr>
-					<th class="col-select">
-						<label>
-							<input
-								type="checkbox"
-								aria-label="Select all uploads"
-								checked={allUploadsSelected}
-								disabled={deleting}
-								onchange={toggleAllUploads}
-							/>
-						</label>
-					</th>
-					<th>UUID</th>
-					<th>Size</th>
-					<th>Started</th>
-					<th class="col-medium">Actions</th>
-				</tr>
-			</thead>
-			<tbody>
-				{#each uploads as upload}
-					<tr>
-						<td class="col-select">
+					{#if selecting}
+						<th class="col-select">
 							<label>
 								<input
 									type="checkbox"
-									aria-label={`Select upload ${upload.uuid}`}
-									checked={selectedUploads.has(upload.uuid)}
-									disabled={deleting}
-									onchange={() => toggleUploadSelection(upload.uuid)}
+									aria-label="Select all"
+									checked={allManifestsSelected}
+									onchange={toggleAllManifests}
 								/>
 							</label>
-						</td>
+						</th>
+					{/if}
+					<SortHeader label="Tag" order={sort === 'tag' ? order : null} href={sortHref('tag')} />
+					<SortHeader label="Digest" order={sort === 'digest' ? order : null} href={sortHref('digest')} />
+					<th class="col-wide">Pushed</th>
+					{#if pulls}<th class="col-wide">Last pulled</th>{/if}
+				</tr>
+			</thead>
+			<tbody>
+				{#each rows as node (`${node.kind}:${node.digest}`)}
+					<TreeRow
+						{path}
+						{node}
+						depth={0}
+						{expanded}
+						{pulls}
+						{selecting}
+						selected={selectedManifests}
+						implied={impliedDeletes}
+						ontoggleselect={toggleManifestSelection}
+						{ontoggleexpand}
+						{ondeletetag}
+					/>
+				{/each}
+			</tbody>
+		</table>
+		{#if moreManifests}
+			<div class="load-more">
+				<button class="secondary" onclick={onloadmoremanifests} disabled={loadingMore === 'manifests'}>Load more</button>
+			</div>
+		{/if}
+	</Card>
+{/if}
+
+{#if uploads.length > 0}
+	<Card title="Uploads in progress" count={uploadsTotal}>
+		{#snippet headerActions()}
+			{#if selecting}
+				<button type="button" class="danger" disabled={selectedUploads.size === 0} onclick={oncanceluploads}>
+					Cancel selected ({selectedUploads.size})
+				</button>
+			{/if}
+		{/snippet}
+		<table>
+			<thead>
+				<tr>
+					{#if selecting}
+						<th class="col-select">
+							<label>
+								<input
+									type="checkbox"
+									aria-label="Select all uploads"
+									checked={allUploadsSelected}
+									onchange={toggleAllUploads}
+								/>
+							</label>
+						</th>
+					{/if}
+					<th>Upload</th>
+					<th>Received so far</th>
+					<th class="col-wide">Started</th>
+				</tr>
+			</thead>
+			<tbody>
+				{#each uploads as upload (upload.uuid)}
+					<tr>
+						{#if selecting}
+							<td class="col-select">
+								<label>
+									<input
+										type="checkbox"
+										aria-label={`Select upload ${upload.uuid}`}
+										checked={selectedUploads.has(upload.uuid)}
+										onchange={() => toggleUploadSelection(upload.uuid)}
+									/>
+								</label>
+							</td>
+						{/if}
 						<td><code class="uuid">{upload.uuid}</code></td>
 						<td class="nowrap">{formatSize(upload.size)}</td>
-						<td>{formatTimeAgo(upload.started_at)}</td>
-						<td>
-							<DeleteButton
-								label="cancel"
-								isConfirming={deleteConfirm === `upload:${upload.uuid}`}
-								disabled={deleting}
-								onconfirm={() => oncancelupload(upload.uuid)}
-								oncancel={() => onconfirmchange(null)}
-								onrequestconfirm={() => onconfirmchange(`upload:${upload.uuid}`)}
-							/>
-						</td>
+						<td><Time at={upload.started_at} /></td>
 					</tr>
 				{/each}
 			</tbody>
@@ -177,70 +217,4 @@
 			</div>
 		{/if}
 	</Card>
-{/if}
-
-<table>
-	<thead>
-		<tr>
-			{#if selectingManifests}
-				<th class="col-select">
-					<label>
-						<input
-							type="checkbox"
-							aria-label="Select all manifests"
-							checked={allManifestsSelected}
-							disabled={deleting}
-							onchange={toggleAllManifests}
-						/>
-					</label>
-				</th>
-			{/if}
-			<SortHeader
-				label="Digest"
-				order={manifestSort === 'digest' ? manifestOrder : null}
-				busy={sortingManifests && manifestSort === 'digest'}
-				onsort={() => onsortmanifests('digest')}
-			/>
-			<SortHeader
-				label="Tags / Platform"
-				order={manifestSort === 'tag' ? manifestOrder : null}
-				busy={sortingManifests && manifestSort === 'tag'}
-				onsort={() => onsortmanifests('tag')}
-			/>
-			<th>Pushed</th>
-			<th>Pulled</th>
-			<th class="col-actions">Actions</th>
-		</tr>
-	</thead>
-	<tbody>
-		{#if rows.length === 0}
-			<tr>
-				<td colspan={selectingManifests ? 6 : 5} class="empty">No manifests found</td>
-			</tr>
-		{:else}
-			{#each rows as node (`${node.kind}:${node.digest}`)}
-				<TreeRow
-					{path}
-					{node}
-					depth={0}
-					{expanded}
-					{deleteConfirm}
-					{deleting}
-					selecting={selectingManifests}
-					selected={selectedManifests}
-					implied={impliedDeletes}
-					ontoggleselect={toggleManifestSelection}
-					{getdeleteconfirmlabel}
-					{ontoggleexpand}
-					{ondelete}
-					{onconfirmchange}
-				/>
-			{/each}
-		{/if}
-	</tbody>
-</table>
-{#if moreManifests}
-	<div class="load-more">
-		<button class="secondary" onclick={onloadmoremanifests} disabled={loadingMore === 'manifests'}>Load more</button>
-	</div>
 {/if}

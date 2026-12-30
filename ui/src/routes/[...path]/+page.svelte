@@ -1,18 +1,20 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { goto } from '$app/navigation';
+	import { goto, refreshAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import { getRegistryName } from '#lib/config.svelte.js';
-	import { PAGE, fetchRevision, fetchRevisions, fetchUploads, fetchManifest, fetchNamespaces, fetchReferrers, type FetchResult, type ManifestResult, type NamespacesResponse, type RevisionsResponse, type UploadsResponse, deleteManifest as apiDeleteManifest, cancelUpload as apiCancelUpload, type UploadEntry, type ParentRef, type Manifest, type ManifestEntry, type ReferrerInfo, type RevisionSort, type SortOrder } from '#lib/api.js';
-	import { buildTreeRows, cascadeSummary, deleteCascade, descendantNamespaces, imageReference, isDigest, isInteractiveTarget, manifestUrl, selectedManifestsConfirmKey, type NamespaceDescendant, type TreeRowNode } from '#lib/utils.js';
+	import { PAGE, fetchRevision, fetchRevisions, fetchUploads, fetchManifest, fetchNamespaces, fetchReferrers, type FetchResult, type ManifestResult, type NamespacesResponse, type RevisionsResponse, type UploadsResponse, deleteManifest as apiDeleteManifest, cancelUpload as apiCancelUpload, type UploadEntry, type ParentRef, type Manifest, type ManifestEntry, type ReferrerInfo, type RevisionSort } from '#lib/api.js';
+	import { confirmation, type Failure } from '#lib/feedback.svelte.js';
+	import { buildTreeRows, deleteCascade, descendantNamespaces, describeDelete, imageReference, isDigest, isInteractiveTarget, manifestUrl, plural, shortDigest, withQuery, type NamespaceDescendant, type TreeRowNode } from '#lib/utils.js';
 	import LoadingState from '#lib/components/LoadingState.svelte';
 	import ErrorState from '#lib/components/ErrorState.svelte';
 	import Breadcrumb from '#lib/components/Breadcrumb.svelte';
+	import FilterBox from '#lib/components/FilterBox.svelte';
 	import ManifestView from '#lib/components/ManifestView.svelte';
 	import RepositoryTree from '#lib/components/RepositoryTree.svelte';
 	import Card from '#lib/components/Card.svelte';
 	import CopyButton from '#lib/components/CopyButton.svelte';
-	import DeleteButton from '#lib/components/DeleteButton.svelte';
 	import SortHeader from '#lib/components/SortHeader.svelte';
 	import type { BrowseParams, InitialView } from './+page';
 
@@ -41,9 +43,9 @@
 	let immutableTags = $state(false);
 	let immutableTagsExclusions: string[] = $state([]);
 	let uploads: UploadEntry[] = $state([]);
+	// Every delete control stays hidden until the user asks to select.
+	let selecting = $state(false);
 	let selectedUploads: Set<string> = $state(new Set());
-	// Select mode over the manifest table, for deleting several at once.
-	let selectingManifests = $state(false);
 	let selectedManifests: Set<string> = $state(new Set());
 	// Rows unticked out of a cascade: kept, along with what they in turn hold.
 	let sparedManifests: Set<string> = $state(new Set());
@@ -51,6 +53,7 @@
 	let manifest: Manifest | null = $state(null);
 	let digest: string | null = $state(null);
 	let tags: string[] = $state([]);
+	let pushedAt: string | undefined = $state(undefined);
 	let referencedBy: ParentRef[] = $state([]);
 	let parentTags: Record<string, string[]> = $state({});
 	let childReferrers: Map<string, ReferrerInfo[]> = $state(new Map());
@@ -59,11 +62,6 @@
 	let childReferrersNext: Map<string, string> = $state(new Map());
 	let loadingReferrers: string | null = $state(null);
 
-	let namespaceOrder: SortOrder = $state('asc');
-	let manifestSort: RevisionSort = $state('tag');
-	let manifestOrder: SortOrder = $state('asc');
-	// The table a re-sort is reloading, whose header spins meanwhile.
-	let sorting: 'namespaces' | 'manifests' | null = $state(null);
 	// Where each paged listing continues, and the rows it holds across pages.
 	let namespacesNext: number | undefined = $state(undefined);
 	let namespacesTotal = $state(0);
@@ -80,26 +78,36 @@
 	// Failures of an action taken on the current view, shown as a banner so the
 	// view itself survives; `error` stays reserved for a load that produced no
 	// view at all.
-	let actionError: string | null = $state(null);
-	let deleteConfirm: string | null = $state(null);
-	let deleting = $state(false);
+	let actionError: Failure | null = $state(null);
 	let expanded: Set<string> = $state(new Set());
 
 	// Monotonic token: each load claims the next value, so a slow response from
 	// a superseded load is discarded instead of overwriting the current view.
 	let loadToken = 0;
 
+	const query = $derived(data.query);
 	// The registry may be configured to skip the counts, which the table then drops.
 	const counted = $derived(children.some((child) => child.tag_count !== undefined));
 
-	// What the path holds, for the lede: a prefix has namespaces, a leaf has
-	// manifests, and a nested name may have both.
-	const summary = $derived.by(() => {
-		const parts = [];
-		if (namespacesTotal > 0) parts.push(`${namespacesTotal} namespace${namespacesTotal === 1 ? '' : 's'}`);
-		if (manifestsTotal > 0) parts.push(`${manifestsTotal} manifest${manifestsTotal === 1 ? '' : 's'}`);
-		return parts.join(', ') || 'Nothing here yet';
-	});
+	// What the path holds: a prefix has namespaces, a leaf has manifests, and a
+	// nested name may have both.
+	const summary = $derived(
+		[
+			...(namespacesTotal > 0 ? [plural(namespacesTotal, 'namespace')] : []),
+			...(manifestsTotal > 0 ? [plural(manifestsTotal, 'manifest')] : [])
+		].join(' and ')
+	);
+
+	const hint = $derived(
+		[...(children.length > 0 ? ['namespace name'] : []), ...(rows.length > 0 ? ['tag or digest'] : [])].join(', ')
+	);
+
+	/** The page sorted by a manifest column, the other way when it already is. */
+	const sortHref = (sort: RevisionSort) =>
+		withQuery(page.url, {
+			sort: sort === 'tag' ? '' : sort,
+			order: sort === query.sort && query.order === 'asc' ? 'desc' : ''
+		});
 
 	function toggleExpand(digest: string, event: MouseEvent) {
 		event.stopPropagation();
@@ -108,18 +116,28 @@
 		expanded = next;
 	}
 
+	function stopSelecting() {
+		selecting = false;
+		clearSelection();
+	}
+
+	function clearSelection() {
+		selectedUploads = new Set();
+		selectedManifests = new Set();
+		sparedManifests = new Set();
+	}
+
 	// A navigation: the route's load already fetched the new view, which
 	// replaces the old one whole; the first load's arrives after it renders.
-	// The listings start over in their default order.
+	let shownPath = '';
 	$effect.pre(() => {
-		const { view } = data;
+		const { view, path } = data;
 		untrack(() => {
 			const token = ++loadToken;
 			actionError = null;
-			deleteConfirm = null;
-			namespaceOrder = 'asc';
-			manifestSort = 'tag';
-			manifestOrder = 'asc';
+			// Sorting and filtering stay on the page, and in select mode.
+			if (path !== shownPath) stopSelecting();
+			shownPath = path;
 			if (view instanceof Promise) {
 				loading = true;
 				view.then((resolved) => {
@@ -135,6 +153,7 @@
 		loading = false;
 		if (view.kind === 'manifest') {
 			tags = [];
+			pushedAt = undefined;
 			referencedBy = [];
 			parentTags = {};
 			childReferrers = new Map();
@@ -147,35 +166,18 @@
 		}
 	}
 
-	function sortNamespaces() {
-		namespaceOrder = namespaceOrder === 'asc' ? 'desc' : 'asc';
-		sorting = 'namespaces';
-		loadBrowse(data.path, true);
-	}
-
-	function sortManifests(sort: RevisionSort) {
-		manifestOrder = sort === manifestSort && manifestOrder === 'asc' ? 'desc' : 'asc';
-		manifestSort = sort;
-		sorting = 'manifests';
-		loadBrowse(data.path);
-	}
-
-	// Refreshes the view in place, keeping as many rows as are loaded. `relist`
-	// also refetches the namespace listing, by far the most expensive call, which
-	// an action on this namespace leaves unaffected. Above every repository there
-	// is nothing to list but the names the route resolved.
-	async function loadBrowse(namespace: string, relist = false) {
+	// Refreshes the manifests and uploads in place, keeping as many rows as are
+	// loaded. The namespace listing, by far the most expensive call, is one a
+	// delete here leaves unaffected.
+	async function refreshRows() {
 		const token = ++loadToken;
 		const n = (loaded: number) => Math.max(loaded, PAGE);
-		const [revisionsResult, uploadsResult, namespacesResult] = await Promise.all([
-			fetchRevisions(namespace, manifestSort, manifestOrder, 0, n(rows.length)),
-			fetchUploads(namespace, 0, n(uploads.length)),
-			!relist || data.repository === null
-				? Promise.resolve(null)
-				: fetchNamespaces(data.repository, namespace, namespaceOrder, 0, n(children.length))
+		const [revisionsResult, uploadsResult] = await Promise.all([
+			fetchRevisions(data.path, query.sort, query.order, query.filter, 0, n(rows.length)),
+			fetchUploads(data.path, 0, n(uploads.length))
 		]);
 		if (token !== loadToken) return;
-		applyBrowse(revisionsResult, uploadsResult, namespacesResult, relist);
+		applyBrowse(revisionsResult, uploadsResult, null, false);
 	}
 
 	function applyBrowse(
@@ -190,18 +192,19 @@
 			rows = buildTreeRows(manifests);
 			manifestsNext = revisionsResult.data.next;
 			manifestsTotal = revisionsResult.data.total;
+			revealMatches();
 		}
 		uploads = uploadsResult.data?.uploads ?? [];
 		uploadsNext = uploadsResult.data?.next;
 		uploadsTotal = uploadsResult.data?.total ?? 0;
 		if (uploadsResult.error) {
-			actionError = `Could not load the uploads (${uploadsResult.error}).`;
+			actionError = { title: 'Could not load the uploads.', error: uploadsResult.error };
 		}
 		if (relist) {
 			children = descendantNamespaces(
 				namespacesResult
 					? (namespacesResult.data?.namespaces ?? [])
-					: data.repositoryNames.map((name) => ({ name })),
+					: data.repositoryNames.filter((name) => name.includes(query.filter.toLowerCase())).map((name) => ({ name })),
 				data.path
 			);
 			namespacesNext = namespacesResult?.data?.next;
@@ -213,13 +216,20 @@
 			immutableTags = namespacesResult.data.immutable_tags;
 			immutableTagsExclusions = namespacesResult.data.immutable_tags_exclusions;
 		}
-		selectedUploads = new Set();
-		// A new path is a new view: select mode does not follow across it.
-		selectedManifests = new Set();
-		sparedManifests = new Set();
-		selectingManifests = false;
-		sorting = null;
+		clearSelection();
 		loadingMore = null;
+	}
+
+	// A filter naming a digest inside a manifest opens it, or its row would show
+	// no reason for being there.
+	function revealMatches() {
+		const hash = query.filter.toLowerCase().split(':').at(-1) ?? '';
+		if (hash.length < 4) return;
+		const holds = (row: TreeRowNode): boolean =>
+			row.children.some((child) => child.digest.split(':')[1]?.startsWith(hash) || holds(child));
+		const matching = (nodes: TreeRowNode[]): string[] =>
+			nodes.filter(holds).flatMap((row) => [row.digest, ...matching(row.children)]);
+		expanded = new Set([...expanded, ...matching(rows)]);
 	}
 
 	// Appends a listing's next page, unless a newer load replaced the view
@@ -237,7 +247,7 @@
 		if (result.data) {
 			append(result.data);
 		} else {
-			actionError = `Could not load more ${listing} (${result.error}).`;
+			actionError = { title: `Could not load more ${listing}.`, error: result.error ?? '' };
 		}
 	}
 
@@ -247,7 +257,7 @@
 		const offset = namespacesNext;
 		loadMore(
 			'namespaces',
-			() => fetchNamespaces(repository, data.path, namespaceOrder, offset, PAGE),
+			() => fetchNamespaces(repository, data.path, query.names, query.filter, offset, PAGE),
 			(page) => {
 				// A namespace pushed meanwhile shifts the pages, and a second click refetches one.
 				const loaded = new Set(children.map((child) => child.path));
@@ -263,7 +273,7 @@
 		const offset = manifestsNext;
 		loadMore(
 			'manifests',
-			() => fetchRevisions(data.path, manifestSort, manifestOrder, offset, PAGE),
+			() => fetchRevisions(data.path, query.sort, query.order, query.filter, offset, PAGE),
 			(page) => {
 				// A platform manifest two indexes hold arrives with each; one copy stays.
 				const loaded = new Set(manifests.map((m) => m.digest));
@@ -271,6 +281,7 @@
 				rows = buildTreeRows(manifests);
 				manifestsNext = page.next;
 				manifestsTotal = page.total;
+				revealMatches();
 			}
 		);
 	}
@@ -311,6 +322,7 @@
 			const entry = manifests.find(m => m.digest === digest);
 			if (entry) {
 				tags = entry.tags;
+				pushedAt = entry.pushed_at;
 				referencedBy = entry.parents ?? [];
 			}
 			parentTags = revisionsResult.data.parent_tags ?? {};
@@ -340,7 +352,7 @@
 		const result = await fetchReferrers(data.path, childDigest, last);
 		loadingReferrers = null;
 		if (result.error || !result.data) {
-			actionError = `Could not load more referrers (${result.error}).`;
+			actionError = { title: 'Could not load more attachments.', error: result.error ?? '' };
 			return;
 		}
 
@@ -357,25 +369,9 @@
 		childReferrersNext = cursors;
 	}
 
-	// Refresh the view a delete was taken from. Reloading by a reference that
-	// was just deleted would 404 and strand the user on an error page although
-	// the delete succeeded, so leave for the digest when it still resolves and
-	// for the namespace otherwise.
-	async function reloadAfterDelete(deletedReference: string) {
-		if (data.reference === null) {
-			await loadBrowse(data.path);
-		} else if (data.reference !== deletedReference) {
-			await loadManifest(data.path, data.reference);
-		} else if (digest && digest !== deletedReference) {
-			await goto(manifestUrl(data.path, digest));
-		} else {
-			await goto(resolve(data.path));
-		}
-	}
-
-	// What the current selection would take along: shown ticked and locked on
-	// the rows themselves, so an index's children read as going with it while a
-	// child another index still names visibly stays.
+	// What the current selection would take along: shown ticked on the rows
+	// themselves, so an index's children read as going with it while a child
+	// another index still names visibly stays.
 	const impliedDeletes = $derived.by(() => {
 		if (selectedManifests.size === 0) return new Set<string>();
 		const cascade = deleteCascade(manifests, [...selectedManifests], sparedManifests);
@@ -396,126 +392,117 @@
 		selectedManifests = selected;
 	}
 
-	// The confirm label of a digest delete names what it takes along.
-	const deleteConfirmLabel = (digests: string[]) =>
-		`confirm${cascadeSummary(deleteCascade(manifests, digests, sparedManifests))}`;
+	/** Runs one delete per target. One already gone counts as done, so a retry finishes the rest. */
+	async function deleteEach(targets: string[], remove: (target: string) => Promise<string | null>) {
+		const errors = await Promise.all(targets.map(remove));
+		const failed = errors.map((error) => error !== null && !error.startsWith('HTTP 404'));
+		return {
+			gone: targets.filter((_, i) => !failed[i]),
+			error: errors.find((_, i) => failed[i]) ?? null
+		};
+	}
+
+	const partial = (gone: number, total: number, noun: string, error: string): Failure => ({
+		title:
+			gone === 0
+				? 'Nothing was deleted.'
+				: `${gone} of ${plural(total, noun)} ${gone === 1 ? 'was' : 'were'} deleted, ${total - gone} not.`,
+		error
+	});
 
 	// Deletes `digests` and what their going orphans, the roots first so a
 	// child is only ever removed once nothing names it. One request each: the
 	// registry has no bulk delete, and deleting stays per manifest there.
-	// Reports a partial failure and returns the digests that went.
-	async function deleteWithCascade(digests: string[]) {
-		const rootResults = await Promise.all(
-			digests.map((digest) => apiDeleteManifest(data.path, digest))
-		);
-		const rootsGone = digests.filter((_, i) => rootResults[i] === null);
-		const cascade = deleteCascade(manifests, rootsGone, sparedManifests);
+	async function deleteWithCascade(digests: string[], spared: Set<string>): Promise<Failure | null> {
+		const remove = (digest: string) => apiDeleteManifest(data.path, digest);
+		const roots = await deleteEach(digests, remove);
+		const cascade = deleteCascade(manifests, roots.gone, spared);
 		const extra = [...cascade.platforms, ...cascade.referrers];
-		const extraResults = await Promise.all(
-			extra.map((digest) => apiDeleteManifest(data.path, digest))
-		);
-		const gone = new Set([...rootsGone, ...extra.filter((_, i) => extraResults[i] === null)]);
-		const total = digests.length + extra.length;
-		if (gone.size < total) {
-			actionError = `Could not delete ${total - gone.size} of ${total} manifests.`;
-		}
-		return gone;
-	}
-
-	async function deleteByReference(reference: string) {
-		deleting = true;
-		actionError = null;
-		// A tag delete keeps the manifest, so nothing cascades from it.
-		if (isDigest(reference)) {
-			const gone = await deleteWithCascade([reference]);
-			rows = rows.filter((row) => !gone.has(row.digest));
-			deleteConfirm = null;
-			deleting = false;
-			if (gone.has(reference)) {
-				await reloadAfterDelete(reference);
-			}
-			return;
-		}
-		const err = await apiDeleteManifest(data.path, reference);
-		// The controls come back as soon as the registry answers, not after the
-		// far slower refresh below.
-		deleting = false;
-		if (err) {
-			actionError = `Could not delete ${reference} (${err}).`;
-			return;
-		}
-		deleteConfirm = null;
-		// Drop the tag from its row at once, so the click shows straight away;
-		// the refresh reconciles whatever else the delete reclaimed.
-		rows = rows.map((row) =>
-			row.tags.includes(reference)
-				? { ...row, tags: row.tags.filter((tag) => tag !== reference) }
-				: row
-		);
-		await reloadAfterDelete(reference);
-	}
-
-	// Deleting by digest removes the manifest and every tag pointing at it, so
-	// there is nothing left to reload here and the view always leaves for the
-	// namespace.
-	async function deleteByHash() {
-		if (!digest) return;
-		deleting = true;
-		actionError = null;
-		const gone = await deleteWithCascade([digest]);
-		deleting = false;
-		if (!gone.has(digest)) {
-			actionError = 'Could not delete the manifest.';
-			return;
-		}
-		// Leaving the page clears its banner, and this one is about the page left.
-		const failure = actionError;
-		await goto(resolve(data.path));
-		if (failure) actionError = failure;
-	}
-
-	async function cancelUpload(uuid: string) {
-		deleting = true;
-		actionError = null;
-		const err = await apiCancelUpload(data.path, uuid);
-		if (err) {
-			actionError = `Could not cancel the upload (${err}).`;
-		} else {
-			deleteConfirm = null;
-			await loadBrowse(data.path);
-		}
-		deleting = false;
-	}
-
-	// Rows that went are dropped at once and the controls come back before the
-	// refresh, which reconciles what the deletes cascaded to.
-	async function deleteSelectedManifests() {
-		deleting = true;
-		actionError = null;
-		const gone = await deleteWithCascade([...selectedManifests]);
+		const orphans = await deleteEach(extra, remove);
+		const gone = new Set([...roots.gone, ...orphans.gone]);
+		// Rows that went are dropped at once; the refresh reconciles the rest.
 		rows = rows.filter((row) => !gone.has(row.digest));
-		selectedManifests = new Set();
-		sparedManifests = new Set();
-		selectingManifests = false;
-		deleteConfirm = null;
-		deleting = false;
-		await loadBrowse(data.path);
+		selectedManifests = new Set([...selectedManifests].filter((digest) => !gone.has(digest)));
+		const error = roots.error ?? orphans.error;
+		return error ? partial(gone.size, digests.length + extra.length, 'manifest', error) : null;
 	}
 
-	async function cancelSelectedUploads() {
-		deleting = true;
-		actionError = null;
+	function askDeleteTag(tag: string) {
+		confirmation.current = {
+			title: `Delete the tag ${tag}?`,
+			removes: [`The tag ${tag} of ${data.path}`],
+			keeps: ['The image it points to, unless a retention rule of this registry removes it later'],
+			action: 'Delete the tag',
+			done: `The tag ${tag} was deleted.`,
+			run: async () => {
+				const { error } = await deleteEach([tag], (tag) => apiDeleteManifest(data.path, tag));
+				if (error) return { title: 'The tag was not deleted.', error };
+				if (data.reference === null) {
+					// Dropped from its row at once; the refresh reconciles the rest.
+					rows = rows.map((row) =>
+						row.tags.includes(tag) ? { ...row, tags: row.tags.filter((other) => other !== tag) } : row
+					);
+					refreshRows();
+				} else if (data.reference !== tag) {
+					loadManifest(data.path, data.reference);
+				} else {
+					// The page was opened by the tag that went: its digest still resolves.
+					await goto(digest ? manifestUrl(data.path, digest) : resolve(data.path));
+				}
+				return null;
+			}
+		};
+	}
+
+	function askDeleteManifest() {
+		if (!digest) return;
+		const target = digest;
+		confirmation.current = {
+			title: `Delete ${data.path}@${shortDigest(target)}?`,
+			...describeDelete(manifests, [target]),
+			action: 'Delete the manifest',
+			done: `The manifest ${shortDigest(target)} was deleted.`,
+			run: async () => {
+				const failure = await deleteWithCascade([target], new Set());
+				// The page has nothing left to show, so it leaves for the namespace.
+				if (!failure) await goto(resolve(data.path));
+				return failure;
+			}
+		};
+	}
+
+	function askDeleteSelected() {
+		const digests = [...selectedManifests];
+		const spared = new Set(sparedManifests);
+		const count = digests.length + impliedDeletes.size;
+		confirmation.current = {
+			title: `Delete ${plural(count, 'manifest')} from ${data.path}?`,
+			...describeDelete(manifests, digests, spared),
+			action: `Delete ${plural(count, 'manifest')}`,
+			done: `${plural(count, 'manifest')} deleted.`,
+			run: async () => {
+				const failure = await deleteWithCascade(digests, spared);
+				if (!failure) refreshRows();
+				return failure;
+			}
+		};
+	}
+
+	function askCancelUploads() {
 		const uuids = [...selectedUploads];
-		const results = await Promise.all(
-			uuids.map((uuid) => apiCancelUpload(data.path, uuid))
-		);
-		deleteConfirm = null;
-		await loadBrowse(data.path);
-		const failed = results.filter((err) => err !== null).length;
-		if (failed > 0) {
-			actionError = `Could not cancel ${failed} of ${uuids.length} uploads.`;
-		}
-		deleting = false;
+		confirmation.current = {
+			title: `Cancel ${plural(uuids.length, 'upload')} to ${data.path}?`,
+			removes: [`What ${uuids.length === 1 ? 'this upload has' : 'these uploads have'} sent so far`],
+			keeps: ['Every image already pushed'],
+			action: `Cancel ${plural(uuids.length, 'upload')}`,
+			done: `${plural(uuids.length, 'upload')} cancelled.`,
+			run: async () => {
+				const { gone, error } = await deleteEach(uuids, (uuid) => apiCancelUpload(data.path, uuid));
+				if (error) return partial(gone.length, uuids.length, 'upload', error);
+				refreshRows();
+				return null;
+			}
+		};
 	}
 </script>
 
@@ -524,7 +511,6 @@
 </svelte:head>
 
 <Breadcrumb items={[
-	{ label: 'Repositories', href: resolve('/') },
 	...(data.repository === null
 		? [{ label: data.path, href: resolve(data.path) }]
 		: [
@@ -538,50 +524,15 @@
 	<h1>{data.path}{#if isManifestView}<span class="reference">{fullName.slice(data.path.length)}</span>{/if}</h1>
 	<CopyButton text={fullName} label={isManifestView ? 'Copy the reference' : 'Copy the namespace'} />
 </div>
-{#if !isManifestView}
-	<!-- The count and the manifest-table actions share a line. -->
-	<div class="lede-row">
-		<p class="lede">{loading ? '\u00a0' : summary}</p>
-		{#if rows.length > 0}
-			<div class="table-actions">
-				{#if selectingManifests && selectedManifests.size > 0}
-					<DeleteButton
-						label={`delete selected (${selectedManifests.size + impliedDeletes.size})`}
-						confirmLabel={deleteConfirm === selectedManifestsConfirmKey
-							? deleteConfirmLabel([...selectedManifests])
-							: 'confirm'}
-						isConfirming={deleteConfirm === selectedManifestsConfirmKey}
-						disabled={deleting}
-						onconfirm={deleteSelectedManifests}
-						oncancel={() => (deleteConfirm = null)}
-						onrequestconfirm={() => (deleteConfirm = selectedManifestsConfirmKey)}
-					/>
-				{/if}
-				<button
-					class="secondary"
-					onclick={() => {
-						selectingManifests = !selectingManifests;
-						selectedManifests = new Set();
-						sparedManifests = new Set();
-						deleteConfirm = null;
-					}}
-					disabled={deleting}
-				>
-					{selectingManifests ? 'Done' : 'Select'}
-				</button>
-			</div>
-		{/if}
-	</div>
-{/if}
 
 {#if actionError}
-	<ErrorState message={actionError} />
+	<ErrorState title={actionError.title} error={actionError.error} />
 {/if}
 
 {#if loading}
-	<LoadingState message={isManifestView ? 'Loading manifest' : 'Loading'} />
+	<LoadingState message="Loading" />
 {:else if error}
-	<ErrorState message={`Could not load the ${isManifestView ? 'manifest' : 'namespace'} (${error}).`} />
+	<ErrorState title="Could not load {fullName}." {error} onretry={refreshAll} />
 {:else if data.reference !== null && manifest}
 	<ManifestView
 		path={data.path}
@@ -589,36 +540,41 @@
 		{manifest}
 		{digest}
 		{tags}
+		{pushedAt}
 		{referencedBy}
 		{parentTags}
 		{childReferrers}
 		{childReferrersNext}
 		{loadingReferrers}
 		onloadmorereferrers={loadMoreReferrers}
-		{deleteConfirm}
-		{deleting}
-		ondeletetag={deleteByReference}
-		ondeletebyhash={deleteByHash}
-		deleteconfirmlabel={digest ? deleteConfirmLabel([digest]) : 'confirm'}
-		onconfirmchange={(value) => deleteConfirm = value}
+		ondeletetag={askDeleteTag}
+		ondeletemanifest={askDeleteManifest}
 	/>
 {:else}
+	<div class="listing-bar">
+		<FilterBox {hint} result="{summary || 'Nothing'} found" />
+		{#if selecting || rows.length > 0 || uploads.length > 0}
+			<button type="button" class="secondary" onclick={() => (selecting ? stopSelecting() : (selecting = true))}>
+				{selecting ? 'Done' : 'Select to delete'}
+			</button>
+		{/if}
+	</div>
+
 	{#if pullThroughCache || immutableTags}
 		<div class="config-panel">
 			{#if pullThroughCache}
 				<div class="config-item">
-					<span class="config-label">Upstream</span>
+					<span class="config-label">Copies from</span>
 					<span class="config-value">{upstreamUrls.join(', ')}</span>
 				</div>
 			{/if}
 			{#if immutableTags}
 				<div class="config-item">
 					<span class="config-label">Immutable tags</span>
-					{#if immutableTagsExclusions.length > 0}
-						<span class="config-value">except: {immutableTagsExclusions.join(', ')}</span>
-					{:else}
-						<span class="config-value enabled">Enabled</span>
-					{/if}
+					<span>
+						A tag cannot be moved to another image once pushed{#if immutableTagsExclusions.length > 0}, except tags
+							matching {#each immutableTagsExclusions as pattern, i}{i > 0 ? ', ' : ''}<code>{pattern}</code>{/each}{/if}.
+					</span>
 				</div>
 			{/if}
 		</div>
@@ -631,13 +587,15 @@
 					<tr>
 						<!-- Above every repository the rows are repository names, which the
 						     namespace listing does not serve. -->
-						<SortHeader
-							label="Namespace"
-							order={namespaceOrder}
-							busy={sorting === 'namespaces'}
-							onsort={sortNamespaces}
-							disabled={data.repository === null}
-						/>
+						{#if data.repository === null}
+							<th>Namespace</th>
+						{:else}
+							<SortHeader
+								label="Namespace"
+								order={query.names}
+								href={withQuery(page.url, { names: query.names === 'asc' ? 'desc' : '' })}
+							/>
+						{/if}
 						{#if counted}
 							<th class="col-medium">Tags</th>
 							<th class="col-medium">Manifests</th>
@@ -651,9 +609,9 @@
 						<tr class="clickable" onclick={(event) => { if (!isInteractiveTarget(event)) goto(href); }}>
 							<td><a class="row-link" {href}>{child.label}</a></td>
 							{#if counted}
-								<td>{child.tag_count ? child.tag_count : '-'}</td>
-								<td>{child.manifest_count ? child.manifest_count : '-'}</td>
-								<td>{child.upload_count ? child.upload_count : '-'}</td>
+								<td>{child.tag_count}</td>
+								<td>{child.manifest_count}</td>
+								<td>{child.upload_count}</td>
 							{/if}
 						</tr>
 					{/each}
@@ -669,56 +627,49 @@
 
 	<!-- A pure prefix lists its namespaces alone; the manifest table appears
 	     when the path holds manifests or uploads, or nothing at all. -->
-	{#if rows.length > 0 || uploads.length > 0 || children.length === 0}
-	<RepositoryTree
-		path={data.path}
-		{rows}
-		{uploads}
-		{selectedUploads}
-		{selectingManifests}
-		{selectedManifests}
-		{impliedDeletes}
-		{deleteConfirm}
-		{deleting}
-		{expanded}
-		ontoggleexpand={toggleExpand}
-		onconfirmchange={(value) => deleteConfirm = value}
-		ondelete={deleteByReference}
-		oncancelupload={cancelUpload}
-		onuploadselectionchange={(selected) => selectedUploads = selected}
-		oncancelselecteduploads={cancelSelectedUploads}
-		onmanifestselectionchange={(selected) => selectedManifests = selected}
-		{toggleManifestSelection}
-		getdeleteconfirmlabel={deleteConfirmLabel}
-		{manifestSort}
-		{manifestOrder}
-		sortingManifests={sorting === 'manifests'}
-		onsortmanifests={sortManifests}
-		{uploadsTotal}
-		moreUploads={uploadsNext !== undefined}
-		moreManifests={manifestsNext !== undefined}
-		{loadingMore}
-		onloadmoreuploads={loadMoreUploads}
-		onloadmoremanifests={loadMoreManifests}
-	/>
+	{#if rows.length > 0 || uploads.length > 0}
+		<RepositoryTree
+			path={data.path}
+			{rows}
+			{uploads}
+			{selecting}
+			{selectedUploads}
+			{selectedManifests}
+			{impliedDeletes}
+			{expanded}
+			ontoggleexpand={toggleExpand}
+			ondeletetag={askDeleteTag}
+			ondeleteselected={askDeleteSelected}
+			oncanceluploads={askCancelUploads}
+			onuploadselectionchange={(selected) => selectedUploads = selected}
+			onmanifestselectionchange={(selected) => selectedManifests = selected}
+			{toggleManifestSelection}
+			sort={query.sort}
+			order={query.order}
+			{sortHref}
+			{manifestsTotal}
+			{uploadsTotal}
+			moreUploads={uploadsNext !== undefined}
+			moreManifests={manifestsNext !== undefined}
+			{loadingMore}
+			onloadmoreuploads={loadMoreUploads}
+			onloadmoremanifests={loadMoreManifests}
+		/>
+	{:else if children.length === 0}
+		<p class="empty">
+			{query.filter ? `Nothing here matches “${query.filter}”.` : 'There is nothing here yet. Push an image to this name to fill it.'}
+		</p>
 	{/if}
 {/if}
 
 <style>
-	.lede-row {
+	.listing-bar {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: 0.75rem;
-		margin-bottom: 1.25rem;
-	}
-	.lede-row .lede {
-		margin: 0;
-	}
-	.table-actions {
-		display: flex;
-		align-items: center;
-		gap: 0.5rem;
+		margin-bottom: 1rem;
 	}
 	.title {
 		display: flex;

@@ -9,7 +9,7 @@ const registry = 'http://127.0.0.1:8900';
 const out = process.argv[2];
 
 const exact = (page, selector, text) => page.locator(selector, { hasText: new RegExp(`^${text}$`) });
-const expandAnnotations = (page) => page.locator('.toggle-annotations').first().click();
+const openDetails = (page) => page.locator('summary', { hasText: 'Technical details' }).click();
 // An open file's pane is at most as tall as the window: one as tall as the page
 // shows it the way a tall screen does.
 const fitWindow = async (page) =>
@@ -26,8 +26,8 @@ const VIEWS = [
 			for (const toggle of await page.locator('button.tree-toggle').all()) await toggle.click();
 		}
 	},
-	{ name: 'manifest-details', url: '/library/nginx:1.25-alpine', prepare: expandAnnotations },
-	{ name: 'manifest-index', url: '/library/alpine:3.19' },
+	{ name: 'manifest-details', url: '/library/nginx:1.25-alpine' },
+	{ name: 'manifest-index', url: '/library/alpine:3.19', prepare: openDetails },
 	{ name: 'pull-history', url: '/library/nginx:1.25-alpine#history' },
 	{ name: 'vulnerabilities', url: '/library/alpine:3.19#vulnerabilities/linux/amd64' },
 	{
@@ -101,7 +101,7 @@ const VIEWS = [
 		url: '/library/nginx:1.25-alpine#filesystem',
 		prepare: (page) => page.getByRole('button', { name: 'Waste' }).click()
 	},
-	{ name: 'oras-files', url: '/artifacts/charts/demo:1.0', prepare: expandAnnotations },
+	{ name: 'oras-files', url: '/artifacts/charts/demo:1.0' },
 	{ name: 'jobs', url: '/jobs/replication' }
 ];
 

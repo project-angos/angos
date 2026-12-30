@@ -1,22 +1,20 @@
 <script lang="ts">
-	import AnnotationToggle from './AnnotationToggle.svelte';
+	import { shortDigest } from '#lib/utils.js';
+	import CopyButton from './CopyButton.svelte';
 
 	interface Props {
 		digest: string;
 		href?: string;
-		annotations?: Record<string, string>;
-		expanded?: boolean;
-		ontoggle?: () => void;
 	}
 
-	let { digest, href, annotations, expanded = false, ontoggle }: Props = $props();
+	let { digest, href }: Props = $props();
 </script>
 
-{#if href}
-	<a {href}><code>{digest}</code></a>
-{:else}
-	<code>{digest}</code>
-{/if}
-{#if annotations && ontoggle}
-	<AnnotationToggle {expanded} {ontoggle} />
-{/if}
+<span class="nowrap">
+	{#if href}
+		<a {href}><code title={digest}>{shortDigest(digest)}</code></a>
+	{:else}
+		<code title={digest}>{shortDigest(digest)}</code>
+	{/if}
+	<CopyButton text={digest} label="Copy the whole digest" />
+</span>

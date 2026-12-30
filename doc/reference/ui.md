@@ -163,6 +163,14 @@ rules = [
 
 ## Views
 
+Every list has a **Filter** box. What is typed there, and the order a table is sorted in, are kept in
+the address, so they survive a reload, the back button and a shared link. Repositories and namespaces
+are matched on their full name, manifests on a tag they or what they hold carry, or on the first
+characters of a digest, at least 4 of them.
+
+Times are shown as a date with how long ago that was, digests by their first 12 characters with a
+button that copies the whole digest.
+
 ### Repository List
 
 <picture>
@@ -171,10 +179,10 @@ rules = [
   <img alt="Repository List" src="../images/ui-repositories-light.png" />
 </picture>
 
-Displays the configured repositories in two tables, the hosted ones first and the pull-through caches, when any are configured, after them, each with:
+Displays the configured repositories in two tables, **Hosted here** and, when any are configured, **Copies of other registries (pull-through caches)**, each with:
 - Repository name
 - Upstream registry, for a cache
-- **Immutable** badge, when immutable tags are enabled
+- **tags cannot change** badge, when immutable tags are enabled
 - Namespace count
 
 ### Namespace List
@@ -187,9 +195,8 @@ Displays the configured repositories in two tables, the hosted ones first and th
 
 Displays images within a repository:
 - Image name (namespace)
-- Manifest count
-- Upload count (if any in progress)
-- Repository configuration summary
+- Tag, manifest and upload counts
+- Where a cache copies from, and what immutable tags allow
 
 ### Manifest List
 
@@ -200,29 +207,29 @@ Displays images within a repository:
 </picture>
 
 Tree view of all manifests:
-- Multi-platform indexes with expandable children
-- Platform badges (e.g., `linux/amd64`, `linux/arm64`)
-- Attestations badges: SBOM, SLSA, signature, vulnerability report, etc.
-- Tags as clickable badges
-- Digest (shortened, click to copy full)
+- Tags as links, or the platform (e.g., `linux/amd64`) or attachment (SBOM, SLSA provenance, signature, vulnerability report) a nested row is
+- What a row holds, such as "7 platforms", opened with the button before it
+- Digest
 - Push time
-- Last pull time (if tracked): the newest pull by digest or through any of its tags
+- Last pull time (if tracked): the newest pull by digest or through any of its tags. Opening a manifest in the web UI reads it like any client does, so it is recorded as a pull too
 
 ### Manifest Details
 
-The page opens with a **title**, the full name it was addressed by (`namespace:tag` or `namespace@digest`) with a copy button, and splits the detail into tabs. Each tab has its own URL, the anchor naming it (`#history`, `#vulnerabilities`, `#filesystem`) and none for OCI, so a tab can be linked to; an anchor naming a tab the manifest lacks opens OCI. On a multi-platform index the platform shown follows, as in `#vulnerabilities/linux/arm64`.
+The page opens with a **title**, the full name it was addressed by (`namespace:tag` or `namespace@digest`) with a copy button, and splits the detail into tabs. Each tab has its own URL, the anchor naming it (`#history`, `#vulnerabilities`, `#filesystem`) and none for Overview, so a tab can be linked to; an anchor naming a tab the manifest lacks opens Overview. On a multi-platform index the platform shown follows, as in `#vulnerabilities/linux/arm64`.
 
-#### OCI
+#### Overview
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/ui-manifest-details-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="../images/ui-manifest-details-light.png" />
-  <img alt="Manifest Details, OCI tab" src="../images/ui-manifest-details-light.png" />
+  <img alt="Manifest Details, Overview tab" src="../images/ui-manifest-details-light.png" />
 </picture>
 
-The manifest (digest, tags with delete buttons, media type, artifact type, subject, expandable annotations, a delete action), the config, the layers (or, for an ORAS artifact, its files with download links), an index's platform manifests, the referrers (signatures, SBOMs, reports), and what references the manifest. Referrers load the first 100 with the view; a "Load more referrers" control fetches the next page, which needs the `get-referrers` action.
+What an image is mostly opened for: the command that downloads it, with a copy button (`docker pull`, or `helm pull` for a chart and `oras pull` for any other artifact), its tags, platforms, download size and push time, the vulnerabilities found, and what is attached to it. An ORAS artifact lists its files with download links.
 
-For a multi-platform index, the platform manifests are listed with their referrers nested beneath, each attestation carrying its `SBOM`, `SLSA` or `vuln` badge:
+**Technical details**, closed until opened and then open on every manifest until the page is reloaded, holds the rest: the manifest (digest, media type, artifact type, subject, annotations), the config, the layers, an index's platform manifests, the attachments (signatures, SBOMs, reports), and what the manifest is part of. Attachments load the first 100 with the view; a "Load more attachments" control fetches the next page, which needs the `get-referrers` action. **Delete** holds the [delete](#delete-operations) buttons.
+
+For a multi-platform index, the technical details list the platform manifests with their attachments nested beneath:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/ui-manifest-index-dark.png" />
@@ -238,7 +245,7 @@ For a multi-platform index, the platform manifests are listed with their referre
   <img alt="Pull History tab" src="../images/ui-pull-history-light.png" />
 </picture>
 
-The newest 100 recorded pulls of the reference the view was addressed by, a tag and a digest recorded separately, each naming the client that pulled. The heading states the configured retention, since superseded entries are collected past it; recording happens only when `update_pull_time` is enabled.
+The recorded pulls of the reference the view was addressed by, a tag and a digest recorded separately, newest first and 100 at a time, each naming the client that pulled. The filter matches the client and its address among the pulls loaded. The heading states the configured retention, since superseded entries are collected past it; recording happens only when `update_pull_time` is enabled.
 
 #### Vulnerabilities
 
@@ -248,7 +255,7 @@ The newest 100 recorded pulls of the reference the view was addressed by, a tag 
   <img alt="Vulnerabilities tab" src="../images/ui-vulnerabilities-light.png" />
 </picture>
 
-Shown only when a report is attached, with the total finding count in a grey square on the tab: the report inline, its findings filterable by severity, each with the package, installed and fixed versions and a link to the advisory, and the scanner named. A multi-platform index gets a sub-tab per platform manifest that has a report. The counts also appear next to the `vuln` badge in the manifest tree and in referrer lists, as count pills coloured by severity with the severity named on hover.
+Shown only when a report is attached, with the worst severity found and its count on the tab: one row per vulnerability, worst first, with a link to the advisory and every package it affects, each with its installed and fixed versions. Rows can be narrowed to a severity and filtered by CVE, package or description. Each affected package counts as one finding, here and wherever else counts are shown, such as beside a report in the manifest list, always with the severity in words. A multi-platform index gets a sub-tab per platform manifest that has a report.
 
 #### Filesystem
 
@@ -288,7 +295,8 @@ Shows in-progress blob uploads:
 - Upload UUID
 - Current size
 - Start time
-- Cancel button
+
+**Select to delete** adds a checkbox per upload, and **Cancel selected** cancels the ticked ones.
 
 ### Jobs
 
@@ -300,8 +308,10 @@ Shows in-progress blob uploads:
 
 Lists the durable background work of each queue, one URL per queue (`/jobs/cache`, `/jobs/replication`, `/jobs/scan`, `/jobs/index`), selected by the tabs at the top; `/jobs` opens the cache queue. Two tables:
 
-- **Pending & In-flight**: the kind, lock key, attempt count and queued time of each job, with a `backoff` badge on one waiting out a retry delay, and a delete action.
-- **Failed**: the jobs that exhausted their attempts and dead-lettered, with the last error, a **retry** that re-queues one and a delete that discards it.
+- **Failed**: the jobs that exhausted their attempts and dead-lettered, with the last error and a **Retry** that queues one again.
+- **Waiting or running**: the type, target, attempt count and queued time of each job, with a **waiting to retry** badge on one waiting out a retry delay.
+
+**Select to delete** adds a checkbox per job, and **Delete selected** deletes the ticked ones still on screen. The filter matches the type, target and last error of the jobs loaded.
 
 ---
 
@@ -309,34 +319,34 @@ Lists the durable background work of each queue, one URL per queue (`/jobs/cache
 
 ### Delete Operations
 
-Delete buttons require double-click confirmation:
-1. First click: Arms the button (changes to red)
-2. Second click: Executes the deletion
-3. Click elsewhere: Disarms
+A list shows no delete control until **Select to delete** is pressed, and a manifest page keeps its own under **Delete**. Every one opens the same dialog, which says what will be deleted and what will stay, and that it cannot be undone. **Cancel** has the focus, so Enter and Esc both leave everything as it is, and a double click on the button that opened the dialog confirms nothing.
+
+A message at the bottom of the page says what was deleted, and stays until it is dismissed or another page is opened. When a delete fails, the dialog stays open, says how many went, and **Try again** finishes the rest.
 
 **Deletable items:**
 - Tags (removes tag, keeps the manifest unless a retention policy allows its deletion)
 - Manifests (by digest), with what their going would orphan
 - Uploads (cancels in-progress uploads)
+- Jobs
 
 **Deleting a manifest takes its orphans with it.** Deleting an index also deletes the platform
 manifests no other index names and that carry no tag of their own, and the referrers (signatures,
 SBOMs, scan reports) of everything removed, since a referrer without its subject has nothing left
-to describe. A platform manifest another index still names, and anything tagged, stays. The armed
-confirm button names what goes, as `confirm (+2 platform, +1 attestation)`. The registry's own
-`DELETE` is per manifest and unchanged: this is the web UI deleting what a retention policy would
+to describe. A platform manifest another index still names, and anything tagged, stays. The
+registry's own `DELETE` is per manifest and unchanged: this is the web UI deleting what a retention policy would
 otherwise reclaim later, which matters most when no retention policy is configured, since untagged
 manifests are then kept indefinitely.
 
-**Deleting several manifests:** the **Select** button above the manifest table puts a checkbox
-on every row, with one in the header that covers the rows at the top level. **delete selected
-(N)** then arms and confirms like any other delete and sends one delete per manifest; the rows
-that went disappear at once and the refresh reconciles the rest. **Done** leaves select mode, and
-so does opening another page; the whole checkbox cell is the target, not only the box.
+**Deleting several manifests:** **Select to delete** puts a checkbox on every row, with one in the
+header that covers the rows at the top level, and a delete button on every tag. What a ticked
+manifest would take with it is shown ticked too, and can be unticked to keep it. **Delete selected
+(N)** opens the dialog and then sends one delete per manifest; the rows that went disappear at once
+and the refresh reconciles the rest. **Done** leaves select mode, and so does opening another page;
+the whole checkbox cell is the target, not only the box.
 
 ### Copy to Clipboard
 
-The manifest page's title carries a copy button; it copies the full name, `namespace:tag` or `namespace@sha256:...`, so what is copied can be pulled as is.
+The manifest page's title carries a copy button; it copies the full name, `namespace:tag` or `namespace@sha256:...`, so what is copied can be pulled as is. The pull command and every digest have a copy button too. A button that copied keeps its check mark until something else is copied. Copying works over plain HTTP too; if the browser refuses, a prompt shows the text to copy by hand.
 
 ### Theme Toggle
 
@@ -344,9 +354,13 @@ Toggle between light, dark and system themes with the switcher at the right of t
 
 ![Dark and Light Theme](../images/ui-dark-light.png)
 
+### Accessibility
+
+Text has a contrast of at least 4.5:1 against its background in both themes, and nothing is told by colour alone. The UI follows the system's **reduce motion** and **increase contrast** settings, never refreshes a list on its own and never closes a message on a timer. Everything works from the keyboard, with a **Skip to the content** link first on every page.
+
 ### Annotations Expansion
 
-Click `[+]` to expand annotation values. Well-known annotation keys are displayed with friendly names:
+**Show annotations** expands them. Well-known annotation keys are displayed with friendly names:
 - `org.opencontainers.image.title` → Title
 - `org.opencontainers.image.description` → Description
 - `org.opencontainers.image.version` → Version
@@ -386,18 +400,21 @@ Multi-platform images show platform information:
 | `linux/arm64`   | Linux on ARM64         |
 | `linux/arm/v7`  | Linux on ARMv7         |
 | `windows/amd64` | Windows on x86_64      |
-| `unknown`       | Platform not specified |
+| `platform not stated` | Platform not specified |
 
 ---
 
 ## Error States
 
+An error says what did not happen, why, and what to do next, with a **Try again** button where trying again may help and the HTTP status and the registry's own message as a technical detail.
+
 | State        | Display                              |
 |--------------|--------------------------------------|
-| Loading      | Spinner animation                    |
-| Not found    | 404 message with navigation          |
-| Unauthorized | Sign-in starts, or a 401 message when already signed in |
-| Forbidden    | 403 message explaining access denied |
+| Loading      | Spinner and the word "Loading"       |
+| Not found    | It does not exist, or the account cannot see it |
+| Unauthorized | Sign-in starts, or a message to sign in again when already signed in |
+| Forbidden    | The account is not allowed, and whom to ask |
+| No answer, or a registry error | **Try again** |
 | Server error | 500 message with retry option        |
 
 ---

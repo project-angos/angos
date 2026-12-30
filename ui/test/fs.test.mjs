@@ -11,8 +11,24 @@ register(
 				: next(specifier, context);`
 		)
 );
-const { buildTreeRows, mergeLayers, fsDuplicates, fsRisks, fsRows, formatMode, imageReference, parseSarif } =
-	await import('../src/lib/utils.ts');
+const {
+	buildTreeRows,
+	describeDelete,
+	explainError,
+	formatMode,
+	formatRelative,
+	fsDuplicates,
+	fsRisks,
+	fsRows,
+	groupFindings,
+	imageReference,
+	matchesFilter,
+	mergeLayers,
+	parseSarif,
+	pullCommand,
+	withQuery,
+	worstFinding
+} = await import('../src/lib/utils.ts');
 
 const entry = (path, kind, size = 0, sha256) => ({
 	path,
@@ -209,4 +225,79 @@ test('the listing nests children by platform, then referrers, and keeps a self-r
 		],
 		['self', 'root', undefined, false, false, []]
 	]);
+});
+
+test('a delete names what goes, tags and attachments included, and what stays', () => {
+	const digest = (c) => `sha256:${c.repeat(64)}`;
+	const manifests = [
+		{ digest: digest('1'), tags: ['v1', 'latest'] },
+		{ digest: digest('2'), tags: [], parents: [{ digest: digest('1') }], referrers: [{ digest: digest('5') }] },
+		// Another index still names it.
+		{ digest: digest('3'), tags: [], parents: [{ digest: digest('1') }, { digest: digest('4') }] },
+		{ digest: digest('4'), tags: ['v2'] },
+		{ digest: digest('5'), tags: [] }
+	];
+	assert.deepEqual(describeDelete(manifests, [digest('1')]), {
+		removes: [
+			'The manifest sha256:111111111111',
+			'The tags v1, latest',
+			'1 platform image',
+			'1 attachment, such as signatures, SBOMs and scan reports'
+		],
+		keeps: ['1 platform image still in use elsewhere or tagged']
+	});
+	assert.deepEqual(describeDelete(manifests, [digest('1')], new Set([digest('2')])).keeps, [
+		'1 item you unticked, and anything attached to it',
+		'1 platform image still in use elsewhere or tagged'
+	]);
+});
+
+test('the pull command names the tool that reads what the manifest holds', () => {
+	const command = (reference, manifest) => pullCommand('reg:5000', 'apps/web', reference, manifest);
+	const image = { layers: [{ mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip' }] };
+	const chart = { config: { mediaType: 'application/vnd.cncf.helm.config.v1+json' }, layers: [] };
+	assert.equal(command('v1', image), 'docker pull reg:5000/apps/web:v1');
+	assert.equal(command('sha256:ab', { manifests: [] }), 'docker pull reg:5000/apps/web@sha256:ab');
+	assert.equal(command('1.0', chart), 'helm pull oci://reg:5000/apps/web --version 1.0');
+	assert.equal(command('v1', { artifactType: 'text/x', ...image }), 'oras pull reg:5000/apps/web:v1');
+});
+
+test('one row per vulnerability, and the worst severity over an index is not a sum', () => {
+	const finding = (id, severity, pkg) => ({ id, severity, description: '', pkg });
+	const groups = groupFindings([
+		finding('CVE-1', 'high', 'musl'),
+		finding('CVE-1', 'high', 'musl-utils'),
+		finding('CVE-2', 'low', 'tar')
+	]);
+	assert.deepEqual(
+		groups.map(({ id, packages }) => [id, packages.map(({ name }) => name)]),
+		[
+			['CVE-1', ['musl', 'musl-utils']],
+			['CVE-2', ['tar']]
+		]
+	);
+	const counts = (high, low) => ({ counts: { critical: 0, high, medium: 0, low, unknown: 0 } });
+	assert.deepEqual(worstFinding([counts(2, 9), counts(3, 0)]), { severity: 'high', count: 3 });
+	assert.equal(worstFinding([counts(0, 0)]), null);
+});
+
+test('a filter ignores case, lives in the query, and leaves the rest of the address alone', () => {
+	assert.ok(matchesFilter('NGINX', undefined, 'library/nginx'));
+	assert.ok(!matchesFilter('redis', undefined, 'library/nginx'));
+	const url = new URL('https://reg/apps?order=desc&q=old#filesystem/etc');
+	assert.equal(withQuery(url, { q: 'a b' }), '/apps?order=desc&q=a+b#filesystem/etc');
+	assert.equal(withQuery(url, { q: '', order: '' }), '/apps#filesystem/etc');
+});
+
+test('a time under a minute old is just now', () => {
+	const now = Date.parse('2026-01-01T12:00:00Z');
+	assert.equal(formatRelative('2026-01-01T11:59:30Z', now), 'just now');
+	assert.equal(formatRelative('2026-01-01T12:00:30Z', now), 'just now');
+	assert.equal(formatRelative('2026-01-01T09:30:00Z', now), '2 hours ago');
+});
+
+test('an error offers a retry only where one may help', () => {
+	const retry = (error) => explainError(error).retry;
+	assert.ok(retry('Failed to fetch') && retry('HTTP 503: down') && retry('HTTP 401'));
+	assert.ok(!retry('HTTP 403') && !retry('HTTP 404') && !retry('HTTP 400'));
 });

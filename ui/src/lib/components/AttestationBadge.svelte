@@ -8,11 +8,11 @@
 	let { type }: Props = $props();
 
 	const labels: Record<AttestationType, string> = {
-		slsa: 'SLSA',
+		slsa: 'SLSA provenance',
 		sbom: 'SBOM',
-		signature: 'sig',
-		vuln: 'vuln',
-		artifact: 'artifact',
+		signature: 'signature',
+		vuln: 'vulnerability report',
+		artifact: 'attachment',
 	};
 </script>
 

@@ -7,19 +7,21 @@
 	--surface: #fff;
 	--sidebar: #f7f7f5;
 	--text: rgb(var(--ink));
-	--muted: rgba(var(--ink), 0.65);
-	--faint: rgba(var(--ink), 0.45);
-	--border: rgba(var(--ink), 0.09);
-	--border-strong: rgba(var(--ink), 0.16);
+	--muted: rgba(var(--ink), 0.78);
+	--border: rgba(var(--ink), 0.14);
+	--border-strong: rgba(var(--ink), 0.3);
+	/* All an empty checkbox shows, so 3:1 against what it sits on. */
+	--outline: rgba(var(--ink), 0.6);
 	--subtle: rgba(var(--ink), 0.04);
 	--hover: rgba(var(--ink), 0.06);
 	--hover-strong: rgba(var(--ink), 0.08);
-	--field: rgba(242, 241, 238, 0.6);
-	/* The accent is the logo's cyan; a soft wash of it marks what is current. */
-	--accent: #0891b2;
-	--accent-hover: #0e7490;
+	/* The accent is the logo's cyan, dark enough for white text on it; a soft
+	   wash of it marks what is current. */
+	--accent: #0e7490;
+	--accent-hover: #155e75;
 	--accent-fg: #fff;
 	--accent-soft: rgba(8, 145, 178, 0.12);
+	--accent-border: rgba(8, 145, 178, 0.35);
 	--link: #0e7490;
 	--danger: #dc2626;
 	--danger-hover: #b91c1c;
@@ -53,15 +55,11 @@
 	--radius: 4px;
 	--radius-lg: 6px;
 	--shadow-xs: rgba(15, 15, 15, 0.1) 0 1px 2px;
-	--shadow-ring: rgba(15, 15, 15, 0.1) 0 0 0 1px;
-	--shadow-well: rgba(15, 15, 15, 0.1) 0 1px 2px inset;
+	--shadow-ring: var(--border-strong) 0 0 0 1px;
 	--shadow-lg:
 		rgba(15, 15, 15, 0.05) 0 0 0 1px,
 		rgba(15, 15, 15, 0.1) 0 3px 6px,
 		rgba(15, 15, 15, 0.2) 0 9px 24px;
-	--focus:
-		rgba(8, 145, 178, 0.57) 0 0 0 1px inset,
-		rgba(8, 145, 178, 0.35) 0 0 0 2px;
 	--ring: #0891b2;
 	--font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
 	color-scheme: light;
@@ -73,15 +71,15 @@
 	--surface: #202020;
 	--sidebar: #202020;
 	--text: rgba(var(--ink), 0.81);
-	--muted: rgba(var(--ink), 0.46);
-	--faint: rgba(var(--ink), 0.3);
-	--border: rgba(var(--ink), 0.094);
+	--muted: rgba(var(--ink), 0.65);
+	--border: rgba(var(--ink), 0.14);
+	--outline: rgba(var(--ink), 0.45);
 	--hover: rgba(var(--ink), 0.055);
-	--field: rgba(var(--ink), 0.055);
 	--accent: #06b6d4;
 	--accent-hover: #22d3ee;
 	--accent-fg: #082f3a;
 	--accent-soft: rgba(6, 182, 212, 0.18);
+	--accent-border: rgba(6, 182, 212, 0.35);
 	--link: #67e8f9;
 	--danger-fg: #fca5a5;
 	--danger-bg: rgba(239, 68, 68, 0.16);
@@ -110,13 +108,23 @@
 	--chip-purple-fg: #c4b5fd;
 	--ring: #22d3ee;
 	--shadow-xs: rgba(0, 0, 0, 0.3) 0 1px 2px;
-	--shadow-ring: rgba(var(--ink), 0.12) 0 0 0 1px;
-	--shadow-well: rgba(0, 0, 0, 0.3) 0 1px 2px inset;
 	--shadow-lg:
 		rgba(var(--ink), 0.1) 0 0 0 1px,
 		rgba(0, 0, 0, 0.3) 0 3px 6px,
 		rgba(0, 0, 0, 0.5) 0 9px 24px;
 	color-scheme: dark;
+}
+
+@media (prefers-contrast: more) {
+	:root {
+		--text: rgb(var(--ink));
+		--muted: rgb(var(--ink));
+		--border: rgba(var(--ink), 0.5);
+		--border-strong: rgba(var(--ink), 0.8);
+		--outline: rgb(var(--ink));
+		--accent-border: var(--accent);
+		--danger-border: var(--danger-fg);
+	}
 }
 
 *,
@@ -128,7 +136,7 @@
 body {
 	margin: 0;
 	font:
-		15px/1.5 ui-sans-serif,
+		1rem/1.5 ui-sans-serif,
 		-apple-system,
 		BlinkMacSystemFont,
 		'Segoe UI',
@@ -152,7 +160,7 @@ h1 {
 
 h2,
 h3 {
-	font-size: 0.9375rem;
+	font-size: 1rem;
 	font-weight: 600;
 	letter-spacing: -0.01em;
 	margin: 1.5rem 0 0.625rem;
@@ -169,12 +177,17 @@ h3 {
 
 .muted {
 	color: var(--muted);
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 }
 
 a {
 	color: var(--link);
 	text-decoration: none;
+}
+
+:focus-visible {
+	outline: 2px solid var(--ring);
+	outline-offset: 2px;
 }
 
 a:hover {
@@ -259,7 +272,7 @@ table {
 	width: 100%;
 	border-collapse: separate;
 	border-spacing: 0;
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 	border: 1px solid var(--border);
 	border-radius: var(--radius-lg);
 	background: var(--surface);
@@ -269,7 +282,7 @@ th,
 td {
 	text-align: left;
 	vertical-align: middle;
-	padding: 0.4rem 0.75rem;
+	padding: 0.625rem 0.75rem;
 	border-bottom: 1px solid var(--border);
 }
 
@@ -281,7 +294,7 @@ td {
 
 th {
 	font-weight: 500;
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 	color: var(--muted);
 	white-space: nowrap;
 }
@@ -305,12 +318,7 @@ tfoot td {
 }
 
 .row-link {
-	color: inherit;
-	text-decoration: none;
-}
-
-.row-link:hover {
-	text-decoration: underline;
+	font-weight: 500;
 }
 
 .label {
@@ -324,14 +332,10 @@ tfoot td {
 }
 
 .empty {
+	margin: 0;
 	text-align: center;
 	color: var(--muted);
 	padding: 2rem 1rem;
-}
-
-.untagged,
-.no-features {
-	color: var(--faint);
 }
 
 .child-row td {
@@ -346,7 +350,7 @@ tfoot td {
 .annotation {
 	display: inline-block;
 	margin-right: 1rem;
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 }
 
 .annotation-key {
@@ -355,7 +359,7 @@ tfoot td {
 
 .subject-meta {
 	color: var(--muted);
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 	margin-left: 0.5rem;
 }
 
@@ -390,6 +394,7 @@ tfoot td {
 .col-select {
 	position: relative;
 	width: 2.5rem;
+	min-width: 2.5rem;
 	padding: 0;
 }
 
@@ -411,7 +416,7 @@ tfoot td {
 button,
 .btn {
 	font: inherit;
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 	font-weight: 500;
 	display: inline-flex;
 	align-items: center;
@@ -437,15 +442,12 @@ button:hover,
 	text-decoration: none;
 }
 
-button:focus-visible,
-.btn:focus-visible {
-	outline: 2px solid var(--ring);
-	outline-offset: 1px;
-}
-
-/* The quiet button is the surface colour with its edge drawn as a shadow. */
+/* The quiet button is the surface colour with its edge drawn as a shadow. With
+   that edge it stands 2.25rem tall, like the fields and toggles beside it. */
 button.secondary,
 .btn.secondary {
+	min-height: 2.125rem;
+	padding-block: 0.25rem;
 	background: var(--surface);
 	color: var(--text);
 	box-shadow:
@@ -459,7 +461,10 @@ button.secondary:hover,
 }
 
 button.danger {
+	min-height: 2.125rem;
+	padding-block: 0.25rem;
 	background: var(--danger);
+	box-shadow: var(--danger-hover) 0 0 0 1px;
 	color: #fff;
 }
 
@@ -485,6 +490,19 @@ button.danger:disabled:hover {
 }
 
 /* A button that reads as text, for toggles and downloads inside a cell. */
+/* Centred on the letters rather than on the line, whose spare room and rounding
+   lift the text a pixel or two. Only a block can be trimmed: beside an icon the
+   control stays a flex box and its text goes in an element of its own. */
+button.secondary,
+.btn.secondary,
+button.danger,
+.view-toggle > * {
+	display: inline-block;
+	align-content: center;
+	text-align: center;
+	text-box: trim-both cap alphabetic;
+}
+
 button.link,
 .download-link {
 	display: inline;
@@ -505,31 +523,8 @@ button.link,
 }
 
 /* A sortable column's header reads as the header itself. */
-th button.sort,
-th button.sort:hover {
-	padding: 0;
-	background: none;
-	box-shadow: none;
+th a.sort {
 	color: inherit;
-	font: inherit;
-	opacity: 1;
-}
-
-th button.sort:enabled:hover {
-	color: var(--text);
-}
-
-th button.sort.busy::after {
-	content: '';
-	display: inline-block;
-	width: 0.75em;
-	height: 0.75em;
-	margin-left: 0.375rem;
-	vertical-align: -0.1em;
-	border: 2px solid var(--border);
-	border-top-color: var(--muted);
-	border-radius: 50%;
-	animation: spin 0.7s linear infinite;
 }
 
 button.link:hover,
@@ -538,48 +533,17 @@ button.link:hover,
 	text-decoration: underline;
 }
 
-/* Row actions are compact, and a delete stays quiet until it is armed. */
+/* A delete outside the dialog is an offer, so it stays quiet. */
+button.danger.quiet {
+	background: var(--danger-bg);
+	box-shadow: var(--danger-border) 0 0 0 1px;
+	color: var(--danger-fg);
+	white-space: normal;
+}
+
 table button,
 .header-actions button {
-	padding: 0.2rem 0.5rem;
-	font-size: 0.75rem;
-}
-
-table button.danger,
-.header-actions button.danger {
-	background: var(--danger-bg);
-	box-shadow: none;
-	color: var(--danger-fg);
-}
-
-table button.danger:hover,
-.header-actions button.danger:hover {
-	background: var(--danger);
-	color: #fff;
-}
-
-.delete-confirm {
-	display: inline-flex;
-	gap: 0.25rem;
-}
-
-.delete-confirm .cancel {
-	background: var(--surface);
-	color: var(--text);
-	box-shadow: var(--shadow-ring);
-}
-
-.delete-confirm .cancel:hover {
-	background: var(--hover);
-}
-
-.delete-confirm .confirm {
-	background: var(--danger);
-	color: #fff;
-}
-
-.delete-confirm .confirm:hover {
-	background: var(--danger-hover);
+	padding: 0.25rem 0.625rem;
 }
 
 .actions {
@@ -591,6 +555,8 @@ table button.danger:hover,
 /* A segmented control: quiet buttons in one ring, the active one tinted. */
 .view-toggle {
 	display: inline-flex;
+	flex-wrap: wrap;
+	max-width: 100%;
 	border-radius: var(--radius);
 	box-shadow: var(--shadow-ring);
 	overflow: hidden;
@@ -598,8 +564,9 @@ table button.danger:hover,
 
 .view-toggle button,
 .view-toggle a {
+	min-height: 2.125rem;
 	padding: 0.25rem 0.625rem;
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 	font-weight: 500;
 	border-radius: 0;
 	background: var(--surface);
@@ -619,9 +586,16 @@ table button.danger:hover,
 }
 
 .view-toggle button.active,
-.view-toggle a[aria-current='page'] {
+.view-toggle a[aria-current] {
 	background: var(--accent-soft);
 	color: var(--accent-hover);
+	font-weight: 600;
+	box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* The control clips what overflows it, so the ring goes inside. */
+.view-toggle :focus-visible {
+	outline-offset: -2px;
 }
 
 .view-toggle button:disabled:hover {
@@ -629,8 +603,8 @@ table button.danger:hover,
 }
 
 /* ===== TABS ===== */
-/* The manifest view's sections. A row of underlined buttons; the active one
-   takes the accent, and a count rides in a grey square. */
+/* The manifest view's sections. A row of underlined links; the active one
+   takes the accent. */
 .tabs {
 	display: flex;
 	flex-wrap: wrap;
@@ -644,7 +618,7 @@ table button.danger:hover,
 	align-items: center;
 	padding: 0.4rem 0.75rem;
 	color: var(--muted);
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 	font-weight: 500;
 	border-bottom: 2px solid transparent;
 	margin-bottom: -1px;
@@ -661,27 +635,94 @@ table button.danger:hover,
 	border-bottom-color: var(--accent);
 }
 
-.tab-badge {
+.tabs .severity {
 	margin-left: 0.4rem;
-	padding: 0.05rem 0.4rem;
-	border-radius: var(--radius-sm);
-	background: var(--chip-gray-bg);
-	color: var(--chip-gray-fg);
-	font-size: 0.75rem;
-	font-weight: 500;
+}
+
+.section {
+	margin: 0 0 1rem;
+}
+
+.section > summary {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	min-height: 3.125rem;
+	list-style: none;
+	padding: 0.75rem 1rem;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	background: var(--surface);
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.section > summary > span,
+.menu > summary > span {
+	text-box: trim-both cap alphabetic;
+}
+
+.section > summary:hover {
+	background: var(--hover);
+}
+
+.section[open] > summary {
+	margin-bottom: 1rem;
+}
+
+/* The chevron of whatever opens, drawn like the other icons: it points at its
+   label when closed, down when open. A menu's always points down. */
+.section > summary::before,
+.menu > summary::after {
+	content: '';
+	flex: none;
+	width: 1rem;
+	height: 1rem;
+	background: var(--muted);
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 5 7 7-7 7'/%3E%3C/svg%3E")
+		center / contain no-repeat;
+	transition: rotate 0.15s;
+}
+
+.section > summary:hover::before,
+.menu > summary:hover::after {
+	background: var(--text);
+}
+
+.section[open] > summary::before,
+.menu > summary::after {
+	rotate: 90deg;
+}
+
+/* The icon's own blank edge, so the stroke lines up with the text above. */
+.section > summary::before {
+	margin-left: -0.25rem;
+}
+
+.section > summary::-webkit-details-marker,
+.menu > summary::-webkit-details-marker {
+	display: none;
+}
+
+/* Forced colors drop a plain background, which is all a mask has to show. */
+@media (forced-colors: active) {
+	.section > summary::before,
+	.menu > summary::after {
+		background: CanvasText !important;
+	}
 }
 
 /* ===== FIELDS ===== */
 input[type='checkbox'] {
 	appearance: none;
 	flex: none;
-	width: 1rem;
-	height: 1rem;
+	width: 1.25rem;
+	height: 1.25rem;
 	margin: 0;
 	padding: 0;
 	border-radius: var(--radius-sm);
 	background: var(--surface);
-	box-shadow: inset 0 0 0 1px var(--border-strong);
+	box-shadow: inset 0 0 0 1px var(--outline);
 	cursor: pointer;
 	vertical-align: -0.15em;
 }
@@ -693,34 +734,57 @@ input[type='checkbox']:hover {
 input[type='checkbox']:checked {
 	background: var(--accent)
 		url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23fff' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 8.5 3 3 6-6'/%3E%3C/svg%3E")
-		center / 0.75rem no-repeat;
+		center / 1rem no-repeat;
 	box-shadow: none;
-}
-
-input[type='checkbox']:focus-visible {
-	outline: 2px solid var(--ring);
-	outline-offset: 1px;
 }
 
 input[type='text'],
 input[type='search'],
 select {
 	font: inherit;
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 	color: inherit;
-	padding: 0.3rem 0.5rem;
-	border: 0;
+	height: 2.25rem;
+	padding: 0 0.625rem;
+	border: 1px solid var(--border-strong);
 	border-radius: var(--radius);
-	background: var(--field);
-	box-shadow: var(--shadow-well);
+	background: var(--surface);
 }
 
-input[type='text']:focus-visible,
-input[type='search']:focus-visible,
-select:focus-visible {
-	outline: none;
-	background: var(--surface);
-	box-shadow: var(--focus);
+::placeholder {
+	color: var(--muted);
+	opacity: 1;
+}
+
+/* A filter over a list, saying in words what it leaves. */
+.filter {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem 0.75rem;
+	max-width: 100%;
+	margin: 0 0 1rem;
+}
+
+:is(.toolbar, .listing-bar, .fs-toolbar) .filter {
+	margin: 0;
+}
+
+.filter label {
+	display: flex;
+	align-items: baseline;
+	gap: 0.5rem;
+	max-width: 100%;
+}
+
+.filter input {
+	width: 18rem;
+	max-width: 100%;
+	min-width: 0;
+}
+
+.filter-result {
+	color: var(--muted);
 }
 
 /* ===== MENU ===== */
@@ -729,20 +793,12 @@ select:focus-visible {
 	position: relative;
 }
 
-.menu summary {
+.menu summary.btn {
+	display: inline-flex;
 	list-style: none;
-	padding: 0.3rem 0.625rem;
-	font-size: 0.8125rem;
+	padding: 0.25rem 0.625rem;
+	font-size: 0.875rem;
 	user-select: none;
-}
-
-.menu summary::-webkit-details-marker {
-	display: none;
-}
-
-.menu summary span[aria-hidden] {
-	color: var(--muted);
-	font-size: 0.7rem;
 }
 
 /* The card scrolls sideways for wide tables, which would clip an open menu. */
@@ -768,7 +824,7 @@ select:focus-visible {
 	gap: 0.5rem;
 	padding: 0.35rem 0.5rem;
 	border-radius: var(--radius-sm);
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 	white-space: nowrap;
 	cursor: pointer;
 }
@@ -786,7 +842,7 @@ select:focus-visible {
 	border-radius: 0;
 	background: none;
 	color: var(--muted);
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 	font-weight: 400;
 	box-shadow: none;
 }
@@ -807,9 +863,8 @@ select:focus-visible {
 	background: var(--subtle);
 }
 
-.fs-toolbar input[type='search'] {
+.fs-toolbar .filter {
 	flex: 1;
-	min-width: 8rem;
 }
 
 /* Tree rows: guide lines hang in the indent, drawn on the cell itself. */
@@ -893,7 +948,7 @@ select:focus-visible {
 	gap: 0.15rem;
 	padding: 0.4rem 0.875rem;
 	border-bottom: 1px solid var(--border);
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 	color: var(--muted);
 }
 
@@ -950,7 +1005,7 @@ select:focus-visible {
 }
 
 .fs-tile.dim {
-	opacity: 0.5;
+	color: var(--muted);
 }
 
 .fs-tile .fs-icon {
@@ -965,11 +1020,11 @@ select:focus-visible {
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 }
 
 .fs-tile-meta {
-	font-size: 0.7rem;
+	font-size: 0.8125rem;
 	color: var(--muted);
 }
 
@@ -1037,7 +1092,7 @@ tr.selected td {
 
 button.link.fs-path {
 	font-family: var(--font-mono);
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 	font-weight: 400;
 	text-align: left;
 	white-space: normal;
@@ -1046,7 +1101,7 @@ button.link.fs-path {
 
 .fs-toggle-meta {
 	margin-left: 0.25rem;
-	color: var(--faint);
+	color: var(--muted);
 	font-weight: 400;
 }
 
@@ -1054,11 +1109,11 @@ button.link.fs-path {
    leaves it room to stay in view while a longer list scrolls. */
 .fs-preview {
 	position: sticky;
-	top: 3rem;
+	top: calc(3rem + 1px);
 	min-width: 0;
 	display: flex;
 	flex-direction: column;
-	max-height: calc(100vh - 3rem);
+	max-height: calc(100vh - 3rem - 1px);
 	background: var(--surface);
 }
 
@@ -1129,7 +1184,7 @@ button.link.fs-path {
 	flex-wrap: wrap;
 	align-items: center;
 	gap: 0.25rem 0.75rem;
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 	color: var(--muted);
 }
 
@@ -1256,7 +1311,7 @@ button.badge.fs-version.active {
 	padding-right: 0.75rem;
 	border-right: 1px solid var(--border);
 	background: var(--sidebar) !important;
-	color: var(--faint);
+	color: var(--muted);
 	text-align: right;
 	user-select: none;
 }
@@ -1287,7 +1342,7 @@ button.badge.fs-version.active {
 
 .fs-preview-body > .fs-truncated {
 	border-top: 1px solid var(--border);
-	font-size: 0.8125rem;
+	font-size: 0.875rem;
 }
 
 /* The header wraps to two rows here, and the pane sticks under both. */
@@ -1315,7 +1370,7 @@ button.badge.fs-version.active {
 /* Syntax colors from the chip palette, so they follow the theme. */
 .hljs-comment,
 .hljs-quote {
-	color: var(--faint);
+	color: var(--muted);
 	font-style: italic;
 }
 
@@ -1466,7 +1521,7 @@ button.badge.fs-version.active {
 	gap: 0.5rem;
 	padding: 1.5rem 0;
 	color: var(--muted);
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 	/* Holds its place unseen at first, so a quick load never flashes it. */
 	animation: reveal 0s 0.3s both;
 }
@@ -1505,25 +1560,40 @@ button.badge.fs-version.active {
 .error,
 .notice {
 	display: flex;
-	align-items: center;
-	gap: 0.5rem;
+	align-items: flex-start;
+	gap: 0.625rem;
 	margin: 0 0 1rem;
-	padding: 0.625rem 0.75rem;
+	padding: 0.75rem 1rem;
 	border: 1px solid var(--border);
 	border-radius: var(--radius);
 	background: var(--subtle);
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 	line-height: 1.5;
 }
 
 .error {
 	border-color: var(--danger-border);
 	background: var(--danger-bg);
+}
+
+.error strong,
+.error svg {
+	flex: none;
 	color: var(--danger-fg);
 }
 
-.error svg {
-	flex: none;
+.error p {
+	margin: 0.25rem 0 0;
+}
+
+.error button {
+	margin: 0.5rem 0;
+}
+
+.error .detail {
+	color: var(--muted);
+	font-size: 0.875rem;
+	overflow-wrap: anywhere;
 }
 
 /* ===== CHIPS ===== */
@@ -1531,15 +1601,14 @@ button.badge.fs-version.active {
    size, a soft wash, dark text of the same hue. */
 .badge,
 .tag,
-.tag-standalone,
 .platform,
 .attestation,
 .severity {
 	display: inline-flex;
 	align-items: center;
-	padding: 0.05rem 0.4rem;
+	padding: 0.125rem 0.5rem;
 	border-radius: var(--radius-sm);
-	font-size: 0.75rem;
+	font-size: 0.875rem;
 	font-weight: 500;
 	line-height: 1.4;
 	white-space: nowrap;
@@ -1549,73 +1618,70 @@ button.badge.fs-version.active {
 }
 
 .badge.immutable,
-.badge.backoff,
+.badge.waiting,
 .badge.waste-unchanged {
 	background: var(--chip-yellow-bg);
 	color: var(--chip-yellow-fg);
 }
 
-.badge.backoff {
-	margin-left: 0.4rem;
-}
-
-.tag,
-.tag-standalone {
+.tag {
 	background: var(--chip-cyan-bg);
 	color: var(--chip-cyan-fg);
 }
 
+/* Underlined, so a chip that opens something differs from one that does not. */
+a.tag,
+a .platform,
+a .attestation {
+	text-decoration: underline;
+	text-decoration-thickness: 1px;
+	text-underline-offset: 2px;
+}
+
+a:hover > .platform,
+a:hover > .attestation,
 a.tag:hover {
-	text-decoration: none;
 	filter: brightness(0.94);
 }
 
-.tag-standalone {
-	margin: 0.1rem 0.2rem 0.1rem 0;
-}
-
-/* A tag with its delete control: one chip, the cross on its right edge. */
-.tag-with-delete {
+/* A tag, and its delete control when selecting: one chip, the cross on its right edge. */
+.tag-item {
 	display: inline-flex;
-	align-items: stretch;
-	margin: 0.1rem 0.2rem 0.1rem 0;
+	margin: 0.125rem 0.25rem 0.125rem 0;
 	border-radius: var(--radius-sm);
 	overflow: hidden;
 	vertical-align: middle;
 }
 
-.tag-with-delete .tag {
+.tag-item .tag {
 	border-radius: 0;
+}
+
+.tag-item :focus-visible {
+	outline-offset: -2px;
 }
 
 .tag-delete {
-	display: inline-flex;
-	align-items: center;
-	padding: 0 0.35rem;
+	min-width: 1.75rem;
+	min-height: 1.75rem;
+	padding: 0;
+	border-left: 1px solid var(--surface);
 	border-radius: 0;
-	background: var(--chip-cyan-bg);
-	color: var(--chip-cyan-fg);
-	font-size: 0.75rem;
+	background: var(--danger-bg);
+	color: var(--danger-fg);
+	font-size: 1rem;
 	line-height: 1;
 	box-shadow: none;
-	opacity: 0.7;
 }
 
 .tag-delete:hover {
-	background: var(--chip-cyan-bg);
-	opacity: 1;
-}
-
-.tag-delete.danger,
-.tag-delete.danger:hover {
 	background: var(--danger);
 	color: #fff;
-	opacity: 1;
 }
 
 .platform {
 	font-family: var(--font-mono);
-	font-size: 0.7rem;
+	font-size: 0.8125rem;
 }
 
 .attestation-slsa {
@@ -1640,8 +1706,8 @@ a.tag:hover {
 
 .scan-summary {
 	display: inline-flex;
+	flex-wrap: wrap;
 	gap: 0.25rem;
-	margin-left: 0.4rem;
 	vertical-align: middle;
 }
 
@@ -1689,7 +1755,7 @@ a.tag:hover {
 	background: var(--surface);
 	border: 1px solid var(--border);
 	border-radius: var(--radius-lg);
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 }
 
 .config-item {
@@ -1706,24 +1772,8 @@ a.tag:hover {
 	overflow-wrap: anywhere;
 }
 
-.config-value.enabled {
-	color: var(--ok-fg);
-}
-
 .toggle-annotations {
-	padding: 0 0.3rem;
-	margin-left: 0.4rem;
-	background: none;
-	box-shadow: none;
-	color: var(--muted);
-	font-family: var(--font-mono);
-	font-size: 0.8rem;
-	font-weight: 400;
-}
-
-.toggle-annotations:hover {
-	background: var(--hover);
-	color: var(--text);
+	margin-left: 0.5rem;
 }
 
 /* ===== TREE ===== */
@@ -1831,7 +1881,7 @@ a.tag:hover {
 	box-shadow: none;
 	color: var(--muted);
 	font-family: var(--font-mono);
-	font-size: 0.7rem;
+	font-size: 0.8125rem;
 	line-height: 1;
 	z-index: 1;
 }
@@ -1935,20 +1985,23 @@ a.tag:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-	* {
+	*,
+	*::before,
+	*::after {
 		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
 		transition-duration: 0.01ms !important;
 	}
 }
 
 @media (max-width: 48rem) {
 	table {
-		font-size: 0.8125rem;
+		font-size: 0.875rem;
 	}
 
 	th,
 	td {
-		padding: 0.35rem 0.5rem;
+		padding: 0.5rem;
 	}
 
 	.label {

@@ -399,8 +399,12 @@ async fn dispatch_angos(
         AngosEndpoint::ListPulls(request) => {
             Ok(registry.handle_list_pulls(request).await?.into_response()?)
         }
-        AngosEndpoint::ListRepositories { order, page } => Ok(registry
-            .handle_list_repositories(order, page, &|namespace: &Namespace| {
+        AngosEndpoint::ListRepositories {
+            order,
+            filter,
+            page,
+        } => Ok(registry
+            .handle_list_repositories(order, &filter, page, &|namespace: &Namespace| {
                 context.catalog_lists_namespace(namespace, identity)
             })
             .await?

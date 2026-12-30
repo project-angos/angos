@@ -1,16 +1,12 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import {
-		formatTimeAgo,
-		isInteractiveTarget,
-		manifestUrl,
-		type TreeRowNode
-	} from '#lib/utils.js';
-	import TagList from './TagList.svelte';
-	import PlatformBadge from './PlatformBadge.svelte';
+	import { formatPlatform, isInteractiveTarget, manifestUrl, plural, type TreeRowNode } from '#lib/utils.js';
 	import AttestationBadge from './AttestationBadge.svelte';
+	import DigestLink from './DigestLink.svelte';
+	import PlatformBadge from './PlatformBadge.svelte';
 	import ScanSummary from './ScanSummary.svelte';
-	import DeleteButton from './DeleteButton.svelte';
+	import TagList from './TagList.svelte';
+	import Time from './Time.svelte';
 	import TreeRow from './TreeRow.svelte';
 
 	interface Props {
@@ -19,16 +15,14 @@
 		depth: number;
 		parentHasNext?: boolean;
 		expanded: Set<string>;
-		deleteConfirm: string | null;
-		deleting: boolean;
+		/** Whether the table has a column for the last pull. */
+		pulls: boolean;
 		selecting: boolean;
 		selected: Set<string>;
 		implied: Set<string>;
 		ontoggleselect: (digest: string) => void;
-		getdeleteconfirmlabel: (digests: string[]) => string;
 		ontoggleexpand: (digest: string, event: MouseEvent) => void;
-		ondelete: (reference: string) => void;
-		onconfirmchange: (value: string | null) => void;
+		ondeletetag: (tag: string) => void;
 	}
 
 	let {
@@ -37,16 +31,13 @@
 		depth,
 		parentHasNext = false,
 		expanded,
-		deleteConfirm,
-		deleting,
+		pulls,
 		selecting,
 		selected,
 		implied,
 		ontoggleselect,
-		getdeleteconfirmlabel,
 		ontoggleexpand,
-		ondelete,
-		onconfirmchange
+		ondeletetag
 	}: Props = $props();
 
 	const isExpanded = $derived(expanded.has(node.digest));
@@ -54,23 +45,28 @@
 		depth === 0 ? 'has-children' : depth === 1 ? 'tree-branch' : 'nested-tree-branch'
 	);
 	const rowClass = $derived(depth === 0 ? 'root-row clickable' : 'child-row clickable');
-	const confirmKey = $derived(`digest:${node.digest}`);
+	const href = $derived(manifestUrl(path, node.digest));
+	/** What expanding the row shows, in words. */
+	const contents = $derived.by(() => {
+		const platforms = node.children.filter((child) => child.kind === 'child').length;
+		const attachments = node.children.length - platforms;
+		return [
+			...(platforms > 0 ? [plural(platforms, 'platform')] : []),
+			...(attachments > 0 ? [plural(attachments, 'attachment')] : [])
+		].join(', ');
+	});
+	const name = $derived(node.tags[0] ?? (formatPlatform(node.platform) || 'this row'));
 </script>
 
-<tr class={rowClass} onclick={(e) => { if (!isInteractiveTarget(e)) goto(manifestUrl(path, node.digest)); }}>
+<tr class={rowClass} onclick={(e) => { if (!isInteractiveTarget(e)) goto(href); }}>
 	{#if selecting}
 		{@const isImplied = implied.has(node.digest)}
 		<td class="col-select">
-			<label
-				title={isImplied
-					? 'Deleted with the manifest that refers to it; untick to keep it'
-					: undefined}
-			>
+			<label title={isImplied ? 'Goes with the manifest above it; untick to keep it' : undefined}>
 				<input
 					type="checkbox"
 					aria-label={`Select manifest ${node.digest}`}
 					checked={selected.has(node.digest) || isImplied}
-					disabled={deleting}
 					onchange={() => ontoggleselect(node.digest)}
 				/>
 			</label>
@@ -81,38 +77,45 @@
 		class:expanded={depth === 0 && isExpanded}
 		class:has-next={depth > 0 && node.hasNext}
 		class:has-attestations={depth === 1 && node.canExpand && isExpanded}
-	>{#if depth === 2 && parentHasNext}<span class="parent-line"></span>{/if}{#if node.canExpand}<button class="tree-toggle" onclick={(e) => ontoggleexpand(node.digest, e)}><span class="toggle-icon">{isExpanded ? '−' : '+'}</span></button>{#if depth === 1 && isExpanded}<span class="branch-line"></span>{/if}{:else}<span class="tree-toggle leaf"></span>{/if}<a class="row-link" href={manifestUrl(path, node.digest)}><code>{node.digest}</code></a></td>
-	<td>
+	>
+		{#if depth === 2 && parentHasNext}<span class="parent-line"></span>{/if}
+		{#if node.canExpand}
+			<button
+				type="button"
+				class="tree-toggle"
+				aria-expanded={isExpanded}
+				aria-label="Show what {name} contains: {contents}"
+				onclick={(e) => ontoggleexpand(node.digest, e)}
+			>
+				<span class="toggle-icon" aria-hidden="true">{isExpanded ? '−' : '+'}</span>
+			</button>
+			{#if depth === 1 && isExpanded}<span class="branch-line"></span>{/if}
+		{:else}
+			<span class="tree-toggle leaf"></span>
+		{/if}
 		{#if node.kind === 'root'}
 			<TagList
 				tags={node.tags}
-				{deleteConfirm}
-				disabled={deleting}
-				{ondelete}
-				{onconfirmchange}
 				getHref={(tag) => manifestUrl(path, tag)}
+				ondelete={selecting ? ondeletetag : undefined}
 			/>
 		{:else if node.kind === 'child'}
-			<PlatformBadge platform={node.platform} />
+			<a class="row-link" {href}><PlatformBadge platform={node.platform} /></a>
 		{:else if node.attestationType}
-			<span class="nowrap">
-				<AttestationBadge type={node.attestationType} />
-				<ScanSummary annotations={node.annotations} compact />
-			</span>
+			<a class="row-link" {href}><AttestationBadge type={node.attestationType} /></a>
+			<ScanSummary annotations={node.annotations} />
 		{/if}
+		{#if contents}<span class="contents">{contents}</span>{/if}
 	</td>
-	<td>{#if node.showDates}{node.pushed_at ? formatTimeAgo(node.pushed_at) : '-'}{/if}</td>
-	<td>{#if node.showDates}{node.last_pulled_at ? formatTimeAgo(node.last_pulled_at) : '-'}{/if}</td>
-	<td>
-		<DeleteButton
-			isConfirming={deleteConfirm === confirmKey}
-			confirmLabel={deleteConfirm === confirmKey ? getdeleteconfirmlabel([node.digest]) : 'confirm'}
-			disabled={deleting}
-			onconfirm={() => ondelete(node.digest)}
-			oncancel={() => onconfirmchange(null)}
-			onrequestconfirm={() => onconfirmchange(confirmKey)}
-		/>
-	</td>
+	<td><DigestLink digest={node.digest} {href} /></td>
+	<td>{#if node.showDates && node.pushed_at}<Time at={node.pushed_at} />{/if}</td>
+	{#if pulls}
+		<td>
+			{#if node.showDates}
+				{#if node.last_pulled_at}<Time at={node.last_pulled_at} />{:else}<span class="muted">no pull recorded</span>{/if}
+			{/if}
+		</td>
+	{/if}
 </tr>
 {#if isExpanded}
 	{#each node.children as child (`${child.kind}:${child.digest}`)}
@@ -122,16 +125,22 @@
 			depth={depth + 1}
 			parentHasNext={node.hasNext}
 			{expanded}
-			{deleteConfirm}
-			{deleting}
+			{pulls}
 			{selecting}
 			{selected}
 			{implied}
 			{ontoggleselect}
-			{getdeleteconfirmlabel}
 			{ontoggleexpand}
-			{ondelete}
-			{onconfirmchange}
+			{ondeletetag}
 		/>
 	{/each}
 {/if}
+
+<style>
+	.contents {
+		margin-left: 0.25rem;
+		color: var(--muted);
+		font-size: 0.875rem;
+		white-space: nowrap;
+	}
+</style>

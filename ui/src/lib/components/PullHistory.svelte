@@ -2,10 +2,13 @@
 	import { onMount } from 'svelte';
 	// Aliased: the component's own generated type owns the `PullHistory` name here.
 	import { fetchPullHistory, type PullHistory as PullHistoryBody } from '#lib/api.js';
-	import { formatRetention, formatTimeAgo } from '#lib/utils.js';
+	import { page } from '$app/state';
+	import { formatRetention, matchesFilter, plural } from '#lib/utils.js';
 	import Card from './Card.svelte';
+	import FilterBox from './FilterBox.svelte';
 	import LoadingState from './LoadingState.svelte';
 	import ErrorState from './ErrorState.svelte';
+	import Time from './Time.svelte';
 
 	interface Props {
 		namespace: string;
@@ -21,7 +24,11 @@
 	let loadingMore = $state(false);
 	let moreError: string | null = $state(null);
 
-	onMount(async () => {
+	onMount(load);
+
+	async function load() {
+		loading = true;
+		error = null;
 		const result = await fetchPullHistory(namespace, target);
 		loading = false;
 		if (result.error) {
@@ -29,7 +36,7 @@
 		} else {
 			history = result.data;
 		}
-	});
+	}
 
 	async function loadMore() {
 		if (!history?.next) return;
@@ -41,6 +48,15 @@
 			history = { ...result.data, entries: [...history.entries, ...result.data.entries] };
 		}
 	}
+
+	const shown = $derived.by(() => {
+		const filter = page.url.searchParams.get('q') ?? '';
+		return (
+			history?.entries.filter((entry) =>
+				matchesFilter(filter, entry.client, entry.client_ip, entry.method)
+			) ?? []
+		);
+	});
 
 	// The retention is only known once the registry has answered, so the label
 	// states it from the response rather than from a compiled-in assumption.
@@ -55,21 +71,29 @@
 	{#if loading}
 		<LoadingState message="Loading pull history" />
 	{:else if error}
-		<ErrorState message="Could not load pull history ({error})." />
+		<ErrorState title="Could not load the pull history." {error} onretry={load} />
 	{:else if history}
 		{#if moreError}
-			<ErrorState message="Could not load more pulls ({moreError})." />
+			<ErrorState title="Could not load more pulls." error={moreError} onretry={loadMore} />
+		{/if}
+		{#if history.entries.length > 0}
+			<div class="toolbar">
+				<FilterBox
+					hint="client or IP address"
+					result="{plural(shown.length, 'pull')} found{history.next ? ` in the ${history.entries.length} loaded` : ''}"
+				/>
+			</div>
 		{/if}
 		<table>
 			<thead>
 				<tr>
 					<th>Client</th>
 					<th class="col-medium">IP address</th>
-					<th class="col-medium">Pulled</th>
+					<th class="col-wide">Pulled</th>
 				</tr>
 			</thead>
 			<tbody>
-				{#each history.entries as entry}
+				{#each shown as entry}
 					<tr>
 						<td>
 							{#if entry.method}
@@ -77,16 +101,20 @@
 							{/if}
 							{#if entry.method !== 'anonymous'}{entry.client}{/if}
 						</td>
-						<td>{entry.client_ip ?? '—'}</td>
-						<td title={entry.at}>{formatTimeAgo(entry.at)}</td>
+						<td>{entry.client_ip ?? 'not recorded'}</td>
+						<td><Time at={entry.at} /></td>
 					</tr>
 				{:else}
 					<tr>
 						<!-- Not "never pulled": recording is off unless the
 						     operator enables it. -->
 						<td colspan="3" class="empty">
-							No pulls recorded. Pull recording requires
-							<code>update_pull_time</code> to be enabled.
+							{#if history.entries.length > 0}
+								No pull matches the filter.
+							{:else}
+								No pulls recorded. The registry records them only when its
+								<code>update_pull_time</code> setting is on.
+							{/if}
 						</td>
 					</tr>
 				{/each}
@@ -101,6 +129,10 @@
 </Card>
 
 <style>
+	.toolbar {
+		padding: 0.75rem 0.875rem;
+		border-bottom: 1px solid var(--border);
+	}
 	.method {
 		margin-right: 0.4rem;
 	}

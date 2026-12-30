@@ -11,7 +11,9 @@ import {
 	type FetchResult,
 	type ManifestResult,
 	type NamespacesResponse,
+	type RevisionSort,
 	type RevisionsResponse,
+	type SortOrder,
 	type UploadsResponse
 } from '#lib/api.js';
 import { isFirstLoad, resolveRepository } from '#lib/utils.js';
@@ -28,6 +30,15 @@ export type InitialView =
 			namespaces: FetchResult<NamespacesResponse> | null;
 	  };
 
+/** The URL's sort orders and filter, which the listings are read with. */
+export interface BrowseQuery {
+	filter: string;
+	sort: RevisionSort;
+	order: SortOrder;
+	/** The namespace table's own order, since a path may show both tables. */
+	names: SortOrder;
+}
+
 export interface BrowseParams {
 	/** Full registry path being browsed, never empty. */
 	path: string;
@@ -37,11 +48,12 @@ export interface BrowseParams {
 	reference: string | null;
 	/** Configured repository names, reused to list what sits above one. */
 	repositoryNames: string[];
+	query: BrowseQuery;
 	/** Still pending on the first load, which renders before it arrives. */
 	view: InitialView | Promise<InitialView>;
 }
 
-export const load: PageLoad = async ({ params }): Promise<BrowseParams> => {
+export const load: PageLoad = async ({ params, url }): Promise<BrowseParams> => {
 	// Empty segments come from a trailing or doubled slash and name nothing.
 	const segments = params.path.split('/').filter(Boolean);
 	if (segments.length === 0) {
@@ -73,20 +85,38 @@ export const load: PageLoad = async ({ params }): Promise<BrowseParams> => {
 
 	// Fetched here rather than on mount so a navigation swaps the whole view
 	// at once instead of blanking it behind a spinner.
-	const view = fetchView(path, repository, reference);
-	return { path, repository, reference, repositoryNames: names, view: isFirstLoad() ? view : await view };
+	const query = browseQuery(reference === null ? url.searchParams : new URLSearchParams());
+	const view = fetchView(path, repository, reference, query);
+	return { path, repository, reference, repositoryNames: names, query, view: isFirstLoad() ? view : await view };
 };
 
-async function fetchView(path: string, repository: string | null, reference: string | null): Promise<InitialView> {
+// Only a listing reads the URL's query: SvelteKit reruns the load when what it
+// read changes, and a manifest's tabs keep their own filters there.
+function browseQuery(params: URLSearchParams): BrowseQuery {
+	const order = (name: string) => (params.get(name) === 'desc' ? 'desc' : 'asc');
+	return {
+		filter: params.get('q') ?? '',
+		sort: params.get('sort') === 'digest' ? 'digest' : 'tag',
+		order: order('order'),
+		names: order('names')
+	};
+}
+
+async function fetchView(
+	path: string,
+	repository: string | null,
+	reference: string | null,
+	{ filter, sort, order, names }: BrowseQuery
+): Promise<InitialView> {
 	if (reference !== null) {
 		const manifest = await fetchManifest(path, reference);
 		const revision = manifest.digest ? await fetchRevision(path, manifest.digest) : null;
 		return { kind: 'manifest', manifest, revision };
 	}
 	const [revisions, uploads, namespaces] = await Promise.all([
-		fetchRevisions(path, 'tag', 'asc', 0, PAGE),
+		fetchRevisions(path, sort, order, filter, 0, PAGE),
 		fetchUploads(path, 0, PAGE),
-		repository === null ? Promise.resolve(null) : fetchNamespaces(repository, path, 'asc', 0, PAGE)
+		repository === null ? Promise.resolve(null) : fetchNamespaces(repository, path, names, filter, 0, PAGE)
 	]);
 	return { kind: 'browse', revisions, uploads, namespaces };
 }

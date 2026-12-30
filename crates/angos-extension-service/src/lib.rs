@@ -100,6 +100,8 @@ pub struct ListNamespacesRequest {
     /// repository or one of its namespaces.
     pub under: Option<Namespace>,
     pub order: SortOrder,
+    /// Lists only the names containing this, ignoring case; empty lists all.
+    pub filter: String,
     pub page: PageRequest,
 }
 
@@ -169,6 +171,10 @@ pub enum RevisionSelection {
     Page {
         sort: RevisionSort,
         order: SortOrder,
+        /// Lists only the top-level revisions with a tag containing this or a
+        /// digest starting with it, from 4 characters, their own or that of a
+        /// revision they hold, ignoring case; empty lists all.
+        filter: String,
         page: PageRequest,
     },
     Digest(Digest),

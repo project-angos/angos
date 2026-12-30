@@ -1,38 +1,21 @@
 <script lang="ts">
 	interface Props {
 		tags: string[];
-		/** The page's confirm key; a tag's is `tag:<name>`. */
-		deleteConfirm?: string | null;
-		disabled?: boolean;
+		getHref: (tag: string) => string;
+		/** Asks to delete a tag; its button shows only when given. */
 		ondelete?: (tag: string) => void;
-		onconfirmchange?: (value: string | null) => void;
-		getHref?: (tag: string) => string;
 	}
 
-	let {
-		tags,
-		deleteConfirm = null,
-		disabled = false,
-		ondelete,
-		onconfirmchange,
-		getHref
-	}: Props = $props();
+	let { tags, getHref, ondelete }: Props = $props();
 </script>
 
-{#each tags as tag}
-	{#if ondelete}
-		<span class="tag-with-delete">
-			<a class="tag" href={getHref?.(tag)}>{tag}</a>
-			{#if deleteConfirm === `tag:${tag}`}
-				<button class="tag-delete danger" onclick={() => ondelete?.(tag)} {disabled} title="Confirm delete tag">✓</button>
-				<button class="tag-delete" onclick={() => onconfirmchange?.(null)} title="Cancel">✗</button>
-			{:else}
-				<button class="tag-delete" onclick={() => onconfirmchange?.(`tag:${tag}`)} title="Delete tag {tag}">×</button>
-			{/if}
-		</span>
-	{:else}
-		<span class="tag-standalone">{tag}</span>
-	{/if}
+{#each tags as tag (tag)}
+	<span class="tag-item">
+		<a class="tag" href={getHref(tag)}>{tag}</a>
+		{#if ondelete}
+			<button type="button" class="tag-delete" onclick={() => ondelete(tag)} aria-label="Delete the tag {tag}" title="Delete the tag {tag}">×</button>
+		{/if}
+	</span>
 {:else}
-	<span class="untagged">untagged</span>
+	<span class="muted">untagged</span>
 {/each}

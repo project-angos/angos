@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { fetchManifest, type Manifest } from '#lib/api.js';
-	import { formatTimeAgo, manifestUrl } from '#lib/utils.js';
+	import { formatDate, manifestUrl } from '#lib/utils.js';
 	import DigestLink from './DigestLink.svelte';
 	import Card from './Card.svelte';
 	import ScanReport from './ScanReport.svelte';
@@ -36,7 +36,7 @@
 	const scannedAt = $derived(current?.annotations?.['org.opencontainers.image.created']);
 	const scanner = $derived(current?.annotations?.['io.angos.scan.scanner']);
 	const scanned = $derived(
-		scannedAt ? `scanned ${formatTimeAgo(scannedAt)}${scanner ? ` by ${scanner}` : ''}` : ''
+		scannedAt ? `Scanned ${formatDate(scannedAt)}${scanner ? ` by ${scanner}` : ''}` : ''
 	);
 
 	let manifest = $state<Manifest | null>(null);
@@ -85,16 +85,17 @@
 
 {#if current}
 	<p class="report-of">
-		Report artifact <DigestLink digest={current.digest} href={manifestUrl(namespace, current.digest)} />
-		{#if scanned}<span>· {scanned}</span>{/if}
+		{#if scanned}<span>{scanned}.</span>{/if}
+		<span>Full report:</span>
+		<DigestLink digest={current.digest} href={manifestUrl(namespace, current.digest)} />
 	</p>
 {/if}
 
 <!-- The same card the report fills, so loading it does not reflow the tab. -->
 {#if error || loading}
-	<Card title="Vulnerability report">
+	<Card title="Vulnerabilities">
 		{#if error}
-			<ErrorState message="Could not load the report ({error})." />
+			<ErrorState title="Could not load the report." {error} />
 		{:else}
 			<LoadingState message="Loading the report" />
 		{/if}
@@ -109,10 +110,11 @@
 	}
 	.report-of {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.375rem;
 		margin: 0 0 0.75rem;
 		color: var(--muted);
-		font-size: 0.875rem;
+		font-size: 0.9375rem;
 	}
 </style>

@@ -5,17 +5,15 @@
 		label: string;
 		/** The direction the listing is sorted in by this column, `null` when by another. */
 		order: SortOrder | null;
-		onsort: () => void;
-		/** A re-sort is loading: a spinner stands in for the arrow. */
-		busy?: boolean;
-		disabled?: boolean;
+		/** The page sorted by this column, or the other way when it already is. */
+		href: string;
 	}
 
-	let { label, order, onsort, busy = false, disabled = false }: Props = $props();
+	let { label, order, href }: Props = $props();
 </script>
 
 <th aria-sort={order === null ? undefined : order === 'asc' ? 'ascending' : 'descending'}>
-	<button class="sort" class:busy onclick={onsort} {disabled} aria-busy={busy}>
-		{label}{#if order !== null && !busy}<span aria-hidden="true">{order === 'asc' ? ' ↑' : ' ↓'}</span>{/if}
-	</button>
+	<a class="sort" {href} data-sveltekit-reset="false" data-sveltekit-preload-data="false">
+		{label}<span aria-hidden="true">{order === null ? ' ↕' : order === 'asc' ? ' ↑' : ' ↓'}</span>
+	</a>
 </th>

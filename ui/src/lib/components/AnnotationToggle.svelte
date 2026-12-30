@@ -7,12 +7,6 @@
 	let { expanded, ontoggle }: Props = $props();
 </script>
 
-<button
-	class="toggle-annotations"
-	onclick={ontoggle}
-	title="Toggle annotations"
-	aria-label="Toggle annotations"
-	aria-expanded={expanded}
->
-	{expanded ? '[-]' : '[+]'}
+<button type="button" class="link toggle-annotations" onclick={ontoggle} aria-expanded={expanded}>
+	{expanded ? 'Hide annotations' : 'Show annotations'}
 </button>
