@@ -113,6 +113,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Angos logs a warning at startup when the metadata filesystem ignores case, as macOS and Windows volumes do by default, because tags that differ only in case become one tag there.
 - `angos reconcile`, and `angos prune` clearing orphan namespaces, no longer abort with `S3 operation exceeded 900s timeout` on a large registry: the namespace walk finishes its content probes before handing out a namespace, instead of leaving some to time out while one is processed.
 - `angos reconcile replication` probes a tag again after half a second when a downstream answers with an error or not at all, instead of leaving the tag to the next run, and its warning about skipped tags gives the last error.
+- `angos reconcile replication` delivers the pushes it queued even when its namespace walk fails, and still exits with the failure.
 - A failed request to an upstream or a downstream logs its cause, such as a reset connection or a timeout, instead of only that sending failed, and leaves out the query of its URL.
 
 ### Security

@@ -54,7 +54,8 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
     })?;
 
     // Sequential on purpose: there is no per-namespace concurrency knob here.
-    check::check_namespaces(&metadata_store, &checker, sink.as_ref(), 1).await?;
+    // A walk cut short still drains what it enqueued before failing the run.
+    let walked = check::check_namespaces(&metadata_store, &checker, sink.as_ref(), 1).await;
     if let Some(job_store) = job_store {
         // The drain ends at the first empty poll and would strand a deferred
         // job, so every loop may serve the same downstream.
@@ -63,7 +64,7 @@ pub async fn run(options: &Options, config: &Configuration) -> Result<(), Error>
             ReplicationJobHandler::new(repositories, blob_store, metadata_store, concurrency);
         drain(&job_store, &handler, concurrency).await;
     }
-    Ok(())
+    walked
 }
 
 /// Drains the enqueued jobs, since no running worker is assumed. A claim loop
@@ -89,4 +90,80 @@ async fn drain(job_store: &JobStore, handler: &ReplicationJobHandler, concurrenc
     });
     let drained: u64 = join_all(loops).await.into_iter().sum();
     info!("Replication drain complete: processed {drained} job(s)");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use angos_oci::{Namespace, Tag};
+
+    use super::*;
+    use crate::command::maintenance::action::{Action, JobAction};
+    use crate::command::maintenance::executor::ActionSink;
+    use crate::metrics_provider;
+    use crate::registry::keys::CAT_ROOT;
+    use crate::test_fixtures::configuration::parse_config;
+
+    /// A run whose walk fails still delivers the jobs already queued.
+    #[tokio::test]
+    async fn a_failed_walk_still_drains_the_queue() {
+        metrics_provider::initialize_metrics();
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v2/nginx/manifests/stray"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = TempDir::new().unwrap();
+        let config = parse_config(&format!(
+            r#"
+            [blob_store.fs]
+            root_dir = "{}"
+
+            [server]
+            bind_address = "0.0.0.0"
+
+            [[repository.nginx.downstream]]
+            name = "eu"
+            url = "{}"
+            "#,
+            dir.path().display(),
+            server.uri()
+        ))
+        .unwrap();
+        let StoreContext {
+            blob_store,
+            metadata_store,
+            ..
+        } = bootstrap::maintenance_context(&config).await.unwrap();
+        let job_store = run_job_store(&metadata_store, "test");
+        Executor::new(blob_store, metadata_store, job_store.clone(), None)
+            .apply(Action::Job(JobAction::EnqueueReplicationDelete {
+                downstream: "eu".to_string(),
+                namespace: Namespace::try_new("nginx").unwrap(),
+                tag: Tag::try_new("stray").unwrap(),
+            }))
+            .await
+            .unwrap();
+        // A file where the catalog directory belongs fails its listing.
+        let catalog = dir.path().join(CAT_ROOT);
+        fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        fs::write(&catalog, b"").unwrap();
+
+        let options = Options { dry_run: false };
+        assert!(run(&options, &config).await.is_err());
+        assert_eq!(
+            job_store
+                .count_pending(Queue::Replication, 0)
+                .await
+                .unwrap(),
+            0
+        );
+    }
 }
