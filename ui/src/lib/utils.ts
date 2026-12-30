@@ -10,11 +10,11 @@ export interface TreeRowNode {
 	kind: TreeRowKind;
 	/** Whether a following sibling exists (drives the `has-next` connector). */
 	hasNext: boolean;
-	/** Tags for the second column (root rows only). */
+	/** Tags naming the row (root rows only). */
 	tags: string[];
-	/** Platform badge for the second column (child rows only). */
+	/** Platform naming the row (child rows only). */
 	platform?: Platform;
-	/** Attestation badge for the second column (attestation/referrer rows). */
+	/** What names an attestation or referrer row. */
 	attestationType?: AttestationType;
 	/** The referrer's annotations, carrying a scan summary when it is a report. */
 	annotations?: Record<string, string>;
@@ -174,23 +174,63 @@ export function manifestUrl(path: string, reference: string): string {
 	return resolve(imageReference(path, reference));
 }
 
-export const selectedUploadsConfirmKey = 'uploads:selected';
-export const selectedManifestsConfirmKey = 'manifests:selected';
+/** A digest cut to what tells it apart, as Docker shortens an ID. */
+export function shortDigest(digest: string): string {
+	const [algorithm, hash = ''] = digest.split(':');
+	return hash.length > 12 ? `${algorithm}:${hash.slice(0, 12)}` : digest;
+}
+
+/** The command that downloads what `reference` names, by the tool that reads it. */
+export function pullCommand(host: string, path: string, reference: string, manifest: Manifest): string {
+	const target = `${host}/${imageReference(path, reference)}`;
+	if (manifest.config?.mediaType === 'application/vnd.cncf.helm.config.v1+json') {
+		return isDigest(reference)
+			? `helm pull oci://${target}`
+			: `helm pull oci://${host}/${path} --version ${reference}`;
+	}
+	const isImage =
+		!!manifest.manifests || !!manifest.layers?.some((layer) => /layer\.|rootfs/.test(layer.mediaType));
+	return isImage && !manifest.artifactType ? `docker pull ${target}` : `oras pull ${target}`;
+}
+
+/** `url` with its query changed: an empty value drops its parameter. */
+export function withQuery(
+	url: Pick<URL, 'pathname' | 'search' | 'hash'>,
+	changes: Record<string, string>
+): string {
+	const params = new URLSearchParams(url.search);
+	for (const [name, value] of Object.entries(changes)) {
+		if (value) params.set(name, value);
+		else params.delete(name);
+	}
+	return `${url.pathname}${params.size > 0 ? `?${params}` : ''}${url.hash}`;
+}
+
+/** Whether any of `values` contains `filter`, ignoring case; an empty one matches all. */
+export function matchesFilter(filter: string, ...values: (string | undefined)[]): boolean {
+	const text = filter.toLowerCase();
+	return text === '' || values.some((value) => value?.toLowerCase().includes(text));
+}
+
+/** `1 manifest`, `2 manifests`. */
+export function plural(count: number, one: string, many = `${one}s`): string {
+	return `${count} ${count === 1 ? one : many}`;
+}
 
 const WELL_KNOWN_ANNOTATIONS: Record<string, string> = {
-	'org.opencontainers.image.created': 'created',
-	'org.opencontainers.image.authors': 'authors',
-	'org.opencontainers.image.url': 'url',
-	'org.opencontainers.image.documentation': 'documentation',
-	'org.opencontainers.image.source': 'source',
-	'org.opencontainers.image.version': 'version',
-	'org.opencontainers.image.revision': 'revision',
-	'org.opencontainers.image.vendor': 'vendor',
-	'org.opencontainers.image.licenses': 'licenses',
-	'org.opencontainers.image.title': 'title',
-	'org.opencontainers.image.description': 'description',
-	'org.opencontainers.image.base.digest': 'base_digest',
-	'org.opencontainers.image.base.name': 'base_name',
+	'org.opencontainers.image.created': 'Created',
+	'org.opencontainers.image.authors': 'Authors',
+	'org.opencontainers.image.url': 'Website',
+	'org.opencontainers.image.documentation': 'Documentation',
+	'org.opencontainers.image.source': 'Source code',
+	'org.opencontainers.image.version': 'Version',
+	'org.opencontainers.image.revision': 'Source revision',
+	'org.opencontainers.image.vendor': 'Vendor',
+	'org.opencontainers.image.licenses': 'Licenses',
+	'org.opencontainers.image.title': 'Title',
+	'org.opencontainers.image.description': 'Description',
+	'org.opencontainers.image.base.digest': 'Base image digest',
+	'org.opencontainers.image.base.name': 'Base image',
 };
 
 export function formatSize(bytes: number): string {
@@ -213,18 +253,93 @@ export function formatPlatform(platform?: Platform): string {
 	return result;
 }
 
-export function formatTimeAgo(dateString: string): string {
-	const date = new Date(dateString);
-	const now = new Date();
-	const seconds = Math.floor((now.getTime() - date.getTime()) / 1000);
+const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
+	['year', 31536000],
+	['month', 2592000],
+	['day', 86400],
+	['hour', 3600],
+	['minute', 60]
+];
+const relative = new Intl.RelativeTimeFormat('en');
+const exact = new Intl.DateTimeFormat('en-GB', {
+	day: 'numeric',
+	month: 'short',
+	year: 'numeric',
+	hour: '2-digit',
+	minute: '2-digit'
+});
 
-	if (seconds < 60) return `${seconds}s ago`;
-	const minutes = Math.floor(seconds / 60);
-	if (minutes < 60) return `${minutes}m ago`;
-	const hours = Math.floor(minutes / 60);
-	if (hours < 24) return `${hours}h ago`;
-	const days = Math.floor(hours / 24);
-	return `${days}d ago`;
+/** How long ago in whole words, `3 days ago`; seconds are only noise. */
+export function formatRelative(date: string, now = Date.now()): string {
+	const seconds = Math.max(0, Math.floor((now - new Date(date).getTime()) / 1000));
+	const [unit, size] = RELATIVE_UNITS.find(([, size]) => seconds >= size) ?? [];
+	return unit && size ? relative.format(-Math.floor(seconds / size), unit) : 'just now';
+}
+
+/** The local date and time, the month in letters so its order cannot be misread. */
+export function formatDate(date: string): string {
+	return exact.format(new Date(date));
+}
+
+interface Explanation {
+	/** What happened, in words. */
+	what: string;
+	/** What to do about it. */
+	next: string;
+	/** Whether doing the same again may work. */
+	retry: boolean;
+}
+
+/** An `api` error as what happened and what to do next. */
+export function explainError(error: string): Explanation {
+	const status = Number(/^HTTP (\d{3})/.exec(error)?.[1]);
+	if (!status) {
+		return {
+			what: 'The registry did not answer.',
+			next: 'Check your network connection, then try again.',
+			retry: true
+		};
+	}
+	if (status === 401) {
+		return {
+			what: 'You are not signed in, or your sign-in expired.',
+			next: 'Sign in, then try again.',
+			retry: true
+		};
+	}
+	if (status === 403) {
+		return {
+			what: 'Your account is not allowed to do this.',
+			next: 'Ask whoever runs this registry for access. Trying again will not help.',
+			retry: false
+		};
+	}
+	if (status === 404) {
+		return {
+			what: 'It does not exist, or your account cannot see it.',
+			next: 'Check the name in the address bar, or go back to the repositories.',
+			retry: false
+		};
+	}
+	if (status === 409) {
+		return {
+			what: 'A rule of this registry protects it, or something else changed it at the same time.',
+			next: 'Try again once. If it fails again, a rule protects it.',
+			retry: true
+		};
+	}
+	if (status === 429 || status >= 500) {
+		return {
+			what: 'The registry has a problem. You did nothing wrong.',
+			next: 'Wait a minute, then try again.',
+			retry: true
+		};
+	}
+	return {
+		what: 'The registry refused the request.',
+		next: 'Give the technical detail below to whoever runs this registry.',
+		retry: false
+	};
 }
 
 /**
@@ -308,19 +423,47 @@ export function deleteCascade(
 	return { platforms, referrers };
 }
 
-/** The cascade as a delete button's confirm label spells it, empty when nothing cascades. */
-export function cascadeSummary(cascade: DeleteCascade): string {
-	const parts: string[] = [];
-	if (cascade.platforms.length > 0) parts.push(`+${cascade.platforms.length} platform`);
-	if (cascade.referrers.length > 0) {
-		parts.push(`+${cascade.referrers.length} attestation${cascade.referrers.length === 1 ? '' : 's'}`);
+/**
+ * What deleting `digests` removes and what it leaves, in words, for the user
+ * to read before confirming.
+ */
+export function describeDelete(
+	manifests: ManifestEntry[],
+	digests: string[],
+	spared: Set<string> = new Set()
+): { removes: string[]; keeps: string[] } {
+	const { platforms, referrers } = deleteCascade(manifests, digests, spared);
+	const removed = new Set([...digests, ...platforms, ...referrers]);
+	const tags = manifests.filter((m) => removed.has(m.digest)).flatMap((m) => m.tags);
+	const shared = manifests.filter(
+		(m) =>
+			!removed.has(m.digest) &&
+			!spared.has(m.digest) &&
+			(m.parents ?? []).some((parent) => removed.has(parent.digest))
+	).length;
+
+	const removes = [
+		digests.length === 1 ? `The manifest ${shortDigest(digests[0])}` : plural(digests.length, 'manifest')
+	];
+	if (tags.length > 0) removes.push(`${tags.length === 1 ? 'The tag' : 'The tags'} ${tags.join(', ')}`);
+	if (platforms.length > 0) removes.push(plural(platforms.length, 'platform image'));
+	if (referrers.length > 0) {
+		removes.push(`${plural(referrers.length, 'attachment')}, such as signatures, SBOMs and scan reports`);
 	}
-	return parts.length > 0 ? ` (${parts.join(', ')})` : '';
+	const keeps = [];
+	if (spared.size > 0) {
+		keeps.push(`${plural(spared.size, 'item')} you unticked, and anything attached to ${spared.size === 1 ? 'it' : 'them'}`);
+	}
+	if (shared > 0) keeps.push(`${plural(shared, 'platform image')} still in use elsewhere or tagged`);
+	return { removes, keeps };
 }
 
+/** Whether a click on a row is meant for something in it: a control, or text being selected. */
 export function isInteractiveTarget(event: MouseEvent): boolean {
 	const target = event.target as HTMLElement;
-	return !!target.closest('button, a, label') || target.tagName === 'INPUT';
+	return (
+		!!target.closest('button, a, label') || target.tagName === 'INPUT' || !!getSelection()?.toString()
+	);
 }
 
 export function getAnnotationLabel(key: string): string {
@@ -845,6 +988,37 @@ export function parseSarif(document: unknown): ParsedReport {
 	const rank = (severity: Severity) => SEVERITIES.indexOf(severity);
 	findings.sort((a, b) => rank(a.severity) - rank(b.severity) || a.id.localeCompare(b.id));
 	return { findings, summary: { scanner, counts, total: findings.length } };
+}
+
+export interface Vulnerability {
+	id: string;
+	severity: Severity;
+	description: string;
+	url?: string;
+	packages: { name?: string; installed?: string; fixed?: string }[];
+}
+
+/** The findings, sorted by severity, grouped by vulnerability at its worst one. */
+export function groupFindings(findings: Finding[]): Vulnerability[] {
+	const groups = new Map<string, Vulnerability>();
+	for (const { id, severity, description, url, pkg, installed, fixed } of findings) {
+		const group = groups.get(id) ?? { id, severity, description, url, packages: [] };
+		group.packages.push({ name: pkg, installed, fixed });
+		groups.set(id, group);
+	}
+	return [...groups.values()];
+}
+
+/**
+ * The worst severity the reports hold, with the most findings one of them has
+ * at it. Not their sum: an index's platforms mostly share their findings.
+ */
+export function worstFinding(summaries: ScanSummary[]): { severity: Severity; count: number } | null {
+	for (const severity of SEVERITIES) {
+		const count = Math.max(0, ...summaries.map((summary) => summary.counts[severity]));
+		if (count > 0) return { severity, count };
+	}
+	return null;
 }
 
 /** The newest vulnerability report among `referrers` that carries a summary. */

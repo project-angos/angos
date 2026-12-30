@@ -134,7 +134,7 @@ The job appears under `GET /v2/_angos/jobs/list?queue=scan`, and under the `scan
 oras discover registry.example.com/apps/web:1.0
 ```
 
-The web UI shows it on the manifest's Vulnerabilities tab, whichever scanner wrote it, listing every finding with its package, fixed version and advisory link, and badges the report in the tree with the severity counts.
+The web UI shows it on the manifest's Vulnerabilities tab, whichever scanner wrote it, one row per vulnerability with its affected packages, their fixed versions and an advisory link, and shows the severity counts beside the report in the manifest list.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/ui-vulnerabilities-dark.png" />

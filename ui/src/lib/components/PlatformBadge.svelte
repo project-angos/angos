@@ -12,5 +12,5 @@
 {#if platform}
 	<span class="platform">{formatPlatform(platform)}</span>
 {:else}
-	<span class="untagged">-</span>
+	<span class="platform">platform not stated</span>
 {/if}

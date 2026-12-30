@@ -40,12 +40,16 @@
 	.theme-switcher {
 		display: inline-flex;
 		flex: none;
+		border: 1px solid var(--border-strong);
 		border-radius: var(--radius);
-		box-shadow: var(--shadow-ring);
 		overflow: hidden;
 	}
+	/* Square, the divider beside it left out; 2rem tall with the outer border. */
 	button {
-		padding: 0.3rem 0.45rem;
+		box-sizing: content-box;
+		width: calc(2rem - 2px);
+		height: calc(2rem - 2px);
+		padding: 0;
 		border-radius: 0;
 		background: var(--surface);
 		color: var(--muted);
@@ -58,13 +62,17 @@
 		background: var(--hover);
 		color: var(--text);
 	}
+	/* The control clips what overflows it, so the ring goes inside. */
+	button:focus-visible {
+		outline-offset: -2px;
+	}
 	button.active {
-		background: var(--hover-strong);
-		color: var(--text);
+		background: var(--accent-soft);
+		color: var(--accent-hover);
 	}
 	svg {
-		width: 0.875rem;
-		height: 0.875rem;
+		width: 1rem;
+		height: 1rem;
 		fill: none;
 		stroke: currentColor;
 		stroke-width: 2;

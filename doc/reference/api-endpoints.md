@@ -307,6 +307,7 @@ List the configured repositories with their namespace counts.
 
 Query parameters:
 - `order` - `asc` (default) or `desc`, by name
+- `filter` - Lists only the repositories holding a visible namespace whose full name contains this text, ignoring case; `namespace_count` then counts the matching ones
 - `offset`, `n` - The [page](#listing-pages)
 
 It is filtered by access policy, as the catalog is. Visible content is the criterion: a
@@ -343,6 +344,7 @@ Query parameters:
 - `repository` - The repository to list (required)
 - `under` - Lists only the namespaces nested below this one, which must be the repository or one of its namespaces
 - `order` - `asc` (default) or `desc`, by name
+- `filter` - Lists only the namespaces whose full name contains this text, ignoring case; none matching is an empty page, not a `404`
 - `offset`, `n` - The [page](#listing-pages)
 
 The listing is filtered by access policy: only the namespaces the caller could list tags under are
@@ -394,7 +396,8 @@ Query parameters:
 - `sort` - `tag` (default), each revision's first tag with untagged revisions last in either order, or `digest`
 - `order` - `asc` (default) or `desc`
 - `offset`, `n` - The [page](#listing-pages), counted in top-level revisions
-- `digest` - Lists that revision instead of a page, wherever it sits; `sort`, `order` and the page are ignored
+- `filter` - Lists only the top-level revisions that carry, or hold a revision that carries, a tag containing this text, ignoring case, or a digest starting with it, given at least 4 characters of the hash, with or without its algorithm
+- `digest` - Lists that revision instead of a page, wherever it sits; `sort`, `order`, `filter` and the page are ignored
 
 A page holds top-level revisions, those no other revision holds, each followed by the revisions it
 holds: an index's platform manifests, and the referrers of either. `total` counts top-level

@@ -298,6 +298,18 @@ fn reach(holds: &[Vec<usize>], top: usize, seen: &mut HashSet<usize>) -> Vec<usi
     reached
 }
 
+/// Whether the lowercase `filter` names `digest`, or one of its tags.
+fn revision_matches(inputs: &ListingInputs, digest: &Digest, filter: &str) -> bool {
+    // A digest matches from its start, as it is shown shortened, and from 4
+    // characters: fewer would match hashes at random.
+    let hash = filter.rsplit_once(':').map_or(filter, |(_, hash)| hash);
+    (hash.len() >= 4 && digest.hash().starts_with(hash))
+        || inputs.digest_to_tags.get(digest).is_some_and(|tags| {
+            tags.iter()
+                .any(|tag| tag.as_ref().to_lowercase().contains(filter))
+        })
+}
+
 /// Which of `inputs.revisions` a listing serves, in order, with the top-level
 /// count and the next page's offset. A top-level revision is one no other
 /// holds, as the web UI nests them: each selected one is followed by what it
@@ -349,7 +361,12 @@ fn select_revisions(
             let total = tops.len();
             (tops, total, None)
         }
-        &RevisionSelection::Page { sort, order, page } => {
+        &RevisionSelection::Page {
+            sort,
+            order,
+            ref filter,
+            page,
+        } => {
             let held: HashSet<usize> = holds.iter().flatten().copied().collect();
             let mut tops: Vec<usize> = (0..revisions.len())
                 .filter(|index| !held.contains(index))
@@ -364,6 +381,14 @@ fn select_revisions(
                 if !reach(&holds, index, &mut seen).is_empty() {
                     tops.push(index);
                 }
+            }
+            if !filter.is_empty() {
+                let filter = filter.to_lowercase();
+                tops.retain(|&top| {
+                    reach(&holds, top, &mut HashSet::new())
+                        .into_iter()
+                        .any(|index| revision_matches(inputs, &revisions[index], &filter))
+                });
             }
             tops.sort_unstable();
             let first_tag = |index: usize| {
@@ -401,6 +426,7 @@ impl Registry {
     pub async fn handle_list_repositories(
         &self,
         order: SortOrder,
+        filter: &str,
         page: PageRequest,
         visibility: &(dyn Fn(&Namespace) -> bool + Sync),
     ) -> Result<RepositoriesBody, Error> {
@@ -410,9 +436,13 @@ impl Registry {
 
         // Visible content is the whole criterion: testing the repository's own
         // name would read a namespace policy against a name that is none.
+        // The filter reads whole names too, so a repository is found by what it
+        // holds, and its count is of the namespaces that match.
+        let filter = filter.to_lowercase();
         let mut namespace_counts: HashMap<&str, usize> = HashMap::new();
         for namespace in &all_namespaces {
             if let Some(name) = self.resolver.owner(namespace)
+                && namespace.as_ref().contains(&filter)
                 && visibility(namespace)
             {
                 *namespace_counts.entry(name).or_default() += 1;
@@ -452,8 +482,10 @@ impl Registry {
             repository,
             under,
             order,
+            filter,
             page,
         } = request;
+        let filter = filter.to_lowercase();
         let scope = under.as_ref().unwrap_or(&repository);
         let repository = repository.as_ref();
         if !namespace_belongs_to(scope.as_ref(), repository) {
@@ -478,8 +510,9 @@ impl Registry {
         if visible.is_empty() {
             return Err(Error::NameUnknown);
         }
-        // `under` lists what nests below it, not itself.
-        visible.retain(|name| Some(name) != under.as_ref());
+        // `under` lists what nests below it, not itself. The filter comes after
+        // the check above: a name that matches nothing is no absent repository.
+        visible.retain(|name| Some(name) != under.as_ref() && name.as_ref().contains(&filter));
         visible.sort_by(|a, b| directed(a.cmp(b), order));
         let total = visible.len();
         let (range, next) = page_range(total, page);
@@ -1162,6 +1195,7 @@ mod tests {
     const FIRST_REVISIONS: RevisionSelection = RevisionSelection::Page {
         sort: RevisionSort::Tag,
         order: SortOrder::Asc,
+        filter: String::new(),
         page: PageRequest { offset: 0, n: None },
     };
 
@@ -1171,6 +1205,7 @@ mod tests {
             repository: Namespace::try_new(repository).unwrap(),
             under: None,
             order: SortOrder::Asc,
+            filter: String::new(),
             page: PageRequest::default(),
         }
     }
@@ -1468,7 +1503,7 @@ mod tests {
             );
 
             let response = registry
-                .handle_list_repositories(SortOrder::Asc, PageRequest::default(), &ALL_VISIBLE)
+                .handle_list_repositories(SortOrder::Asc, "", PageRequest::default(), &ALL_VISIBLE)
                 .await
                 .unwrap()
                 .into_response()
@@ -1518,7 +1553,7 @@ mod tests {
             );
             let body = response_json(
                 registry
-                    .handle_list_repositories(SortOrder::Asc, PageRequest::default(), &hide_all)
+                    .handle_list_repositories(SortOrder::Asc, "", PageRequest::default(), &hide_all)
                     .await
                     .unwrap()
                     .into_response()
@@ -1549,6 +1584,7 @@ mod tests {
                 registry
                     .handle_list_repositories(
                         SortOrder::Asc,
+                        "",
                         PageRequest::default(),
                         &namespaces_only,
                     )
@@ -1584,7 +1620,7 @@ mod tests {
             }
 
             let body = registry
-                .handle_list_repositories(SortOrder::Asc, PageRequest::default(), &ALL_VISIBLE)
+                .handle_list_repositories(SortOrder::Asc, "", PageRequest::default(), &ALL_VISIBLE)
                 .await
                 .unwrap();
             let repositories: Vec<(&str, usize)> = body
@@ -1593,6 +1629,26 @@ mod tests {
                 .map(|repository| (repository.name.as_str(), repository.namespace_count))
                 .collect();
             assert_eq!(repositories, [("solo", 1), ("team-a", 2), ("team-b", 1)]);
+
+            let body = registry
+                .handle_list_repositories(
+                    SortOrder::Asc,
+                    "LIB",
+                    PageRequest::default(),
+                    &ALL_VISIBLE,
+                )
+                .await
+                .unwrap();
+            let repositories: Vec<(&str, usize)> = body
+                .repositories
+                .iter()
+                .map(|repository| (repository.name.as_str(), repository.namespace_count))
+                .collect();
+            assert_eq!(
+                repositories,
+                [("team-a", 1)],
+                "a repository is found by a namespace it holds, and counts the matching ones"
+            );
 
             let body = registry
                 .handle_list_namespaces(namespaces_of("team-a"), &ALL_VISIBLE)
@@ -1709,7 +1765,7 @@ mod tests {
     fn select_revisions_pages_top_level_entries_with_what_they_hold() {
         let (index, child, attestation, top, untagged) = (
             digest("1"),
-            digest("2"),
+            digest(&"2".repeat(64)),
             digest("3"),
             digest("4"),
             digest("5"),
@@ -1739,6 +1795,7 @@ mod tests {
         let page = |offset, n| RevisionSelection::Page {
             sort: RevisionSort::Tag,
             order: SortOrder::Asc,
+            filter: String::new(),
             page: PageRequest {
                 offset,
                 n: NonZeroU16::new(n),
@@ -1750,6 +1807,33 @@ mod tests {
             (vec![3, 0, 1, 2], 3, Some(2))
         );
         assert_eq!(select_revisions(&inputs, &page(2, 2)), (vec![4], 3, None));
+        let filtered = |filter: &str| {
+            let selection = RevisionSelection::Page {
+                sort: RevisionSort::Tag,
+                order: SortOrder::Asc,
+                filter: filter.to_string(),
+                page: PageRequest::default(),
+            };
+            select_revisions(&inputs, &selection)
+        };
+        assert_eq!(
+            filtered("B"),
+            (vec![0, 1, 2], 1, None),
+            "a tag matches whatever its case, and the rest leaves the total"
+        );
+        for filter in [child.to_string(), child.hash()[..12].to_string()] {
+            assert_eq!(
+                filtered(&filter),
+                (vec![0, 1, 2], 1, None),
+                "a held revision's digest, whole or shortened, finds the revision holding it"
+            );
+        }
+        assert_eq!(
+            filtered("0").1,
+            0,
+            "too short a filter matches no digest by chance"
+        );
+        assert_eq!(filtered("nothing"), (Vec::new(), 0, None));
         assert_eq!(
             select_revisions(&inputs, &RevisionSelection::Digest(child)),
             (vec![1, 2], 1, None),
@@ -1779,6 +1863,7 @@ mod tests {
         let selection = RevisionSelection::Page {
             sort: RevisionSort::Digest,
             order: SortOrder::Asc,
+            filter: String::new(),
             page: PageRequest::default(),
         };
 
@@ -1849,6 +1934,7 @@ mod tests {
         let page = |offset| RevisionSelection::Page {
             sort: RevisionSort::Tag,
             order: SortOrder::Asc,
+            filter: String::new(),
             page: PageRequest {
                 offset,
                 n: NonZeroU16::new(1),
@@ -1997,6 +2083,20 @@ mod tests {
         assert_eq!(names(&body), ["test-repo/b/c", "test-repo/d"]);
         assert_eq!(body.next, None);
 
+        for (filter, expected) in [
+            ("O/B", vec!["test-repo/b", "test-repo/b/c"]),
+            ("nothing", vec![]),
+        ] {
+            let mut request = namespaces_of("test-repo");
+            request.filter = filter.to_string();
+            let body = registry
+                .handle_list_namespaces(request, &ALL_VISIBLE)
+                .await
+                .expect("a filter matching nothing is no absent repository");
+            assert_eq!(names(&body), expected);
+            assert_eq!(body.total, expected.len());
+        }
+
         let mut request = namespaces_of("test-repo");
         request.under = Some(Namespace::try_new("test-repo/b").unwrap());
         let body = registry
@@ -2065,6 +2165,7 @@ mod tests {
                     RevisionSelection::Page {
                         sort,
                         order,
+                        filter: String::new(),
                         page: PageRequest::default(),
                     },
                 )

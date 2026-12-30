@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { fetchLayerEntries, type Descriptor, type LayerEntry, type LayerListing } from '#lib/api.js';
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
 	import {
 		SECRET_LABELS,
@@ -17,6 +18,7 @@
 		fsSame,
 		fsVisible,
 		mergeLayers,
+		plural,
 		secretKinds,
 		sortedChildren,
 		type FsMatcher,
@@ -24,6 +26,7 @@
 	} from '#lib/utils.js';
 	import Card from './Card.svelte';
 	import FilePreview from './FilePreview.svelte';
+	import FilterBox from './FilterBox.svelte';
 	import FsIcon from './FsIcon.svelte';
 	import LoadingState from './LoadingState.svelte';
 	import ErrorState from './ErrorState.svelte';
@@ -42,8 +45,6 @@
 	const WASTE_ROWS = 100;
 	/** Rows the tree view shows: a filter can match most of an image. */
 	const TREE_ROWS = 1000;
-	/** How long typing pauses before the filter applies. */
-	const FILTER_DELAY_MS = 150;
 
 	// Replaced whole, never edited, so neither needs a deep proxy.
 	let listings = $state.raw<(LayerListing | null)[]>([]);
@@ -60,9 +61,7 @@
 	let layerMenu = $state<HTMLDetailsElement>();
 	let pane = $state<HTMLElement>();
 	let grid = $state<HTMLElement>();
-	let search = $state('');
-	/** The filter text the views apply, `search` once typing pauses. */
-	let query = $state('');
+	const query = $derived((page.url.searchParams.get('q') ?? '').toLowerCase());
 	let expanded = $state<Set<string>>(new Set());
 	/** The folder the icon view is in. */
 	let cwd = $state('');
@@ -104,8 +103,6 @@
 		expanded = new Set();
 		cwd = '';
 		layerFilter = new Set();
-		search = '';
-		query = '';
 		clearTimeout(timer);
 		const loading = new AbortController();
 		// The load reads the listings it may keep; they are not this effect's to track.
@@ -121,11 +118,6 @@
 			? mergeLayers(listings as LayerListing[])
 			: null
 	);
-	$effect(() => {
-		const text = search.trim().toLowerCase();
-		const pause = setTimeout(() => (query = text), FILTER_DELAY_MS);
-		return () => clearTimeout(pause);
-	});
 	const matcher = $derived<FsMatcher>({ layers: layerFilter, text: query });
 	const filtering = $derived(layerFilter.size > 0 || matcher.text !== '');
 	const deleted = $derived(tree ? tree.deletions.filter((d) => layerFilter.has(d.layer)) : []);
@@ -386,13 +378,13 @@
 {/snippet}
 
 <Card title="Filesystem" count={tree ? total : undefined}>
-	{#if error === 'HTTP 404'}
+	{#if error?.startsWith('HTTP 404')}
 		<p class="notice fs-notice" role="status">
 			The registry has no filesystem listing for this image. In a pull-through repository, it indexes images only when
 			the repository has an index policy.
 		</p>
 	{:else if error}
-		<ErrorState message="Could not load the layer listings ({error})." />
+		<ErrorState title="Could not list the files of this image." {error} />
 	{:else if !tree}
 		<LoadingState
 			message={pending > 0
@@ -429,7 +421,7 @@
 			</div>
 			{#if view === 'tree' || view === 'icons'}
 				<details class="menu" bind:this={layerMenu}>
-					<summary class="btn secondary">{layerSummary} <span aria-hidden="true">▾</span></summary>
+					<summary class="btn secondary"><span>{layerSummary}</span></summary>
 					<div class="menu-panel">
 						{#each layers as layer, i}
 							<label>
@@ -444,7 +436,7 @@
 						{/if}
 					</div>
 				</details>
-				<input type="search" placeholder="Filter paths" bind:value={search} aria-label="Filter paths" />
+				<FilterBox hint="path" result={view === 'tree' ? `${plural(rows.filter((row) => fsMatches(matcher, row.node)).length, 'entry', 'entries')} found` : undefined} />
 			{/if}
 		</div>
 		<div class="fs-split" class:open={file || dangling}>

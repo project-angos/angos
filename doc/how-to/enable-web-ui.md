@@ -53,12 +53,12 @@ Repositories → Namespaces → Manifests → Details
 
 - Shows all configured repositories, or every first path segment when none is configured
 - Displays namespace counts
-- Shows feature badges (pull-through, immutable tags)
+- Keeps pull-through caches apart from the repositories hosted here
 
 ### Namespace List
 
 - Lists images within a repository
-- Shows manifest and upload counts
+- Shows tag, manifest and upload counts
 - Displays repository configuration
 
 ### Manifest List
@@ -69,11 +69,10 @@ Repositories → Namespaces → Manifests → Details
 
 ### Manifest Details
 
-- Full manifest metadata
-- Tags (with delete option)
-- Layers and files
-- Parent/child relationships
-- Download options for ORAS artifacts
+- The command that pulls it, ready to copy
+- Tags, platforms, size and vulnerabilities
+- Download links for the files of ORAS artifacts
+- Layers, config, annotations and parent/child relationships, under **Technical details**
 
 ---
 
@@ -205,12 +204,12 @@ URLs follow Docker reference format:
 
 ### Delete Operations
 
-Click a delete button once to arm, click again to confirm.
+Every delete asks first, in a dialog that says what will be deleted and what will stay.
 
 - **Delete tag**: Removes tag, keeps manifest if other tags exist
 - **Delete manifest**: Removes by digest, along with the platform manifests and referrers its going orphans (anything tagged, or still named by another index, stays)
 - **Cancel upload**: Aborts in-progress uploads
-- **Delete several**: **Select** above the manifest table adds a checkbox per row; **delete selected (N)** removes the ticked ones
+- **Delete several**: **Select to delete** above the manifest table adds a checkbox per row; **Delete selected (N)** removes the ticked ones
 
 ### Theme Toggle
 
@@ -226,7 +225,7 @@ For OCI artifacts, files can be downloaded directly:
 
 ### Annotations
 
-Expand annotations with the `[+]` button. Well-known keys are displayed with friendly names.
+Expand annotations with **Show annotations**, under **Technical details**. Well-known keys are displayed with friendly names.
 
 ---
 

@@ -268,7 +268,7 @@
 		{#if node.kind === 'symlink'}
 			<p class="muted">Points to {node.entry?.link}, which is not in the image.</p>
 		{:else if error}
-			<ErrorState message="Could not read the file ({error})." />
+			<ErrorState title="Could not read the file." {error} />
 		{:else if loading}
 			<LoadingState message="Reading the file" />
 		{:else if shown === 'preview' && rich === 'image'}
@@ -407,7 +407,7 @@
 						</div>
 					{/if}
 				{:catch}
-					<ErrorState message="Could not read the other version." />
+					<ErrorState title="Could not read the other version of this file." />
 				{/await}
 			</div>
 		{:else if binary}
