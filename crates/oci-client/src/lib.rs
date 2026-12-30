@@ -6,6 +6,7 @@ mod error;
 mod write;
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error as StdError;
 use std::fmt::Display;
 use std::io::Error as IoError;
 use std::net::IpAddr;
@@ -19,7 +20,7 @@ use reqwest::header::{
     LINK, RANGE,
 };
 use reqwest::redirect::Policy;
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+use reqwest::{Client, Error as ReqwestError, Method, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
@@ -57,6 +58,22 @@ fn require_success(response: Response, op: &str, not_found: Error) -> Result<Res
             "{op}: downstream returned status {status}"
         ))),
     }
+}
+
+/// The failure of a request that got no answer. `reqwest` prints only that
+/// sending failed, so the causes (a reset, a refused connection, a timeout) are
+/// appended, and the URL loses its query, which may be signed.
+fn transport_error(context: &str, mut error: ReqwestError) -> Error {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+    }
+    let mut message = format!("{context}: {error}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    Error::Internal(message)
 }
 
 /// The location without its query string, which on an upload-session URL
@@ -313,7 +330,7 @@ impl RegistryClient {
                 self.build_request(method, accepted_types, location, auth.as_deref(), range)
                     .send()
                     .await
-                    .map_err(|e| Error::Internal(format!("HTTP request failed: {e}")))
+                    .map_err(|e| transport_error("HTTP request failed", e))
             })
             .await?
             .0)

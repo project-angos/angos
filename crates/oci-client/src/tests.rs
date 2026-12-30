@@ -1576,3 +1576,19 @@ fn logged_locations_drop_the_query_string() {
         "https://up.example.com/v2/ns/manifests/latest"
     );
 }
+
+/// The cause tells a refused connection from a reset or a timeout, and a query
+/// may be signed, so it stays out of the message.
+#[tokio::test]
+async fn a_transport_error_names_its_cause_and_hides_the_query() {
+    // Port 1 is privileged and unassigned in practice, so nothing listens.
+    let error = reqwest::Client::new()
+        .get("http://127.0.0.1:1/v2/?signature=hidden")
+        .send()
+        .await
+        .unwrap_err();
+    let message = crate::transport_error("HTTP request failed", error).to_string();
+    assert!(message.contains("127.0.0.1:1/v2/"), "{message}");
+    assert!(message.to_lowercase().contains("refused"), "{message}");
+    assert!(!message.contains("hidden"), "{message}");
+}
