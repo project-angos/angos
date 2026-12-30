@@ -11,17 +11,17 @@
     "test": "node --test 'test/*.test.mjs'"
   },
   "devDependencies": {
-    "@sveltejs/adapter-static": "^4.0.1",
-    "@sveltejs/kit": "^3.5.3",
+    "@sveltejs/adapter-static": "^4.0.2",
+    "@sveltejs/kit": "^3.7.0",
     "@sveltejs/ts-content-mapper": "^0.2.2",
-    "@sveltejs/vite-plugin-svelte": "^7.3.3",
-    "diff": "^9.0.0",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "diff": "^10.0.1",
     "highlight.js": "^11.13.0",
-    "markdown-it": "^15.2.0",
-    "svelte": "^5.63.0",
-    "svelte-check": "^4.8.1",
+    "markdown-it": "^15.3.0",
+    "svelte": "^5.64.0",
+    "svelte-check": "^4.8.2",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.6"
   },
   "type": "module",
   "imports": {
