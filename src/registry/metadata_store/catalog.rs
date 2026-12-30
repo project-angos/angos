@@ -231,11 +231,19 @@ impl MetadataStore {
                 });
             }
             // Fanned out, but ordered, so the listing's lexical order survives,
-            // and chunked, so the read-ahead stops at the end of a `page`.
+            // and chunked, so the read-ahead stops at the end of a `page`. A
+            // chunk settles before any of it is yielded: a caller busy with one
+            // namespace does not poll this stream, and a probe left in flight
+            // would run into its store timeout.
             let probing = stream::iter(probes)
                 .chunks(usize::from(page))
-                .flat_map(move |chunk| stream::iter(chunk).buffered(fan_out))
-                .try_filter_map(|found| ready(Ok(found)));
+                .then(move |chunk| {
+                    stream::iter(chunk)
+                        .buffered(fan_out)
+                        .try_collect::<Vec<_>>()
+                })
+                .map_ok(|found| stream::iter(found.into_iter().flatten().map(Ok)))
+                .try_flatten();
             Ok(Some((
                 probing,
                 listed.next_token.map(|token| (None, Some(token))),
@@ -421,22 +429,27 @@ impl MetadataStore {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::slice;
-    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
+    use async_trait::async_trait;
     use bytes::Bytes;
     use chrono::Utc;
     use futures_util::{StreamExt, TryStreamExt};
+    use tokio::time::sleep;
 
     use angos_oci::{Algorithm, Digest, Namespace, Tag, UploadSessionId};
-    use angos_storage::Page;
-    use angos_storage::test_util::StoreOp;
+    use angos_storage::test_util::{HookedStore, StoreHook, StoreOp};
+    use angos_storage::{Error as StorageError, Page};
 
     use crate::registry::keys::{CAT_ROOT, NamespaceExt, TagEntryKind};
     use crate::registry::metadata_store::{LIST_PAGE, LinkKind, LinkMetadata, MetadataStore};
     use crate::registry::test_utils::{
         FSRegistryTestCase, RegistryTestCase, counting_metadata_store, create_link,
-        create_test_blob, drop_links, for_each_backend, put_blob_direct,
+        create_test_blob, drop_links, for_each_backend, metadata_store_over, put_blob_direct,
     };
 
     /// A namespace lists exactly while it holds at least one revision or tag, and
@@ -715,6 +728,50 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// Holds each operation a little longer than the one before, so probes
+    /// fanned out together settle one by one.
+    struct Staggered {
+        started: AtomicUsize,
+        in_flight: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl StoreHook for Staggered {
+        async fn before(&self, _: StoreOp<'_>) -> Result<(), StorageError> {
+            let started = self.started.fetch_add(1, Ordering::SeqCst) as u64;
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            sleep(Duration::from_millis(20 * started)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A caller holding a namespace does not poll the walk, so a probe still in
+    /// flight then would sit until its store timeout and fail the walk.
+    #[tokio::test]
+    async fn the_namespace_walk_leaves_no_probe_in_flight_when_it_yields() {
+        let case = FSRegistryTestCase::new();
+        let names = ["probe-a", "probe-b", "probe-c", "probe-d"];
+        seed_namespaces(&case.metadata_store(), &names).await;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let hook = Staggered {
+            started: AtomicUsize::new(0),
+            in_flight: in_flight.clone(),
+        };
+        let store = metadata_store_over(Arc::new(HookedStore::new(
+            case.metadata_store().object_store().clone(),
+            hook,
+        )));
+
+        let mut walk = pin!(store.stream_namespaces(None, LIST_PAGE, &|_| true));
+        let mut walked = Vec::new();
+        while let Some(namespace) = walk.try_next().await.unwrap() {
+            assert_eq!(in_flight.load(Ordering::SeqCst), 0, "at '{namespace}'");
+            walked.push(namespace.to_string());
+        }
+        assert_eq!(walked, names);
     }
 
     /// The tag walk streams: it resolves each group as the next opens and
