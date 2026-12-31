@@ -4,14 +4,15 @@
 
 # Angos
 
-A container registry that's simple to run and a pleasure to use.
+A modern container registry.
 
 **[Website](https://project-angos.github.io/angos/)** · **[Documentation](doc/)** · **[Quick Start](doc/tutorials/quickstart.md)**
 
 </div>
 
-Angos is an OCI registry you configure in one file and run without a database. Its web UI shows
-what is inside every image, layer by layer, with scan reports and pull history alongside.
+Angos is a Kubernetes-native OCI registry you configure in one file and run without a database.
+Its web UI shows what is inside every image, layer by layer, with scan reports and pull history
+alongside.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="doc/images/ui-tour-dark.png">
@@ -23,17 +24,18 @@ the layer below, a vulnerability report, and pull history.</sub>
 
 ## Little to look after
 
-There is no database or lock service to run beside Angos. Everything it knows lives in the storage
-that holds your images, a directory or an S3 bucket.
+There is no database or lock service to run beside Angos. Everything it knows lives with your
+images, in S3-compatible storage or on a filesystem.
 
 - **Servers are disposable**: start another instance on the same storage and it serves everything the last one did.
-- **Scale by adding replicas**: replicas share the same bucket, with nothing to coordinate them.
+- **Scale by adding replicas**: replicas share the same storage, with nothing to coordinate them.
 - **Maintenance while it serves**: garbage collection, scrub and prune run beside the live registry.
 - **Changes without restarts**: the configuration, its secrets and TLS certificates reload when their files, or the Kubernetes ConfigMaps and Secrets they come from, change.
 
 ## Features
 
 - **OCI 1.1 compliant**: Docker, Podman, containerd and any OCI tool, with referrers for signatures and SBOMs
+- **Kubernetes-native**: reads and watches its configuration in ConfigMaps and Secrets, lets pods pull with their service accounts, and comes with Kustomize overlays
 - **Pull-through cache**: mirror Docker Hub, ghcr.io or any upstream; immutable tags skip the upstream check
 - **Replication**: mirror repositories to downstream registries in both directions, with a durable retry queue
 - **Access policies**: CEL expressions decide who may push, pull or delete, per repository, with optional webhook authorization
@@ -87,6 +89,7 @@ The complete documentation index lives in [doc/index.md](doc/index.md).
 
 - [Deploy with Docker Compose](doc/how-to/deploy-docker-compose.md)
 - [Deploy on Kubernetes](doc/how-to/deploy-kubernetes.md)
+- [Configure Kubernetes OIDC](doc/how-to/configure-kubernetes-oidc.md)
 - [Configure mTLS](doc/how-to/configure-mtls.md)
 - [Configure GitHub Actions OIDC](doc/how-to/configure-github-actions-oidc.md)
 - [Push from GitHub Actions](doc/how-to/push-from-github-actions.md)

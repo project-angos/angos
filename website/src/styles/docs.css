@@ -1,0 +1,403 @@
+/* Reading comes first: one comfortable column, the two side lists quiet until
+   pointed at, and nothing that moves. */
+.docs {
+  display: grid;
+  grid-template-columns: 15rem minmax(0, 46rem) 13rem;
+  gap: clamp(2rem, 4.5vw, 5rem);
+  justify-content: center;
+  padding: 0 var(--gutter);
+}
+
+.docs > main {
+  grid-column: 2;
+  padding: 3rem 0 6rem;
+}
+
+.side,
+.toc {
+  position: sticky;
+  top: var(--bar-height);
+  height: calc(100svh - var(--bar-height));
+  margin-left: -0.625rem;
+  padding: 3rem 0 2rem 0.625rem;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.tree h2,
+.toc h2 {
+  margin: 0 0 0.375rem;
+  color: var(--text);
+  font-size: 0.8125rem;
+  font-weight: 650;
+}
+
+.tree a + h2 {
+  margin-top: 1.75rem;
+}
+
+.tree a,
+.toc a {
+  display: block;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.tree a {
+  margin-left: -0.625rem;
+  padding: 0.3rem 0.625rem;
+  border-radius: 8px;
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.toc a {
+  padding: 0.2rem 0;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.toc .sub {
+  padding-left: 0.875rem;
+}
+
+.tree a:hover,
+.toc a:hover {
+  color: var(--text);
+}
+
+.tree a[aria-current] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 550;
+}
+
+.toc a[aria-current] {
+  color: var(--accent);
+}
+
+#menu .tree {
+  margin-top: 1.5rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+
+/* ===== PROSE ===== */
+.prose {
+  font-size: 1.0313rem;
+  line-height: 1.7;
+  overflow-wrap: break-word;
+}
+
+.prose > * {
+  margin: 0 0 1.25rem;
+}
+
+.prose h1 {
+  margin-bottom: 1.5rem;
+  font-size: clamp(2rem, 1.5rem + 1.8vw, 2.75rem);
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+
+/* The paragraph under the title says what the page is for. */
+.prose h1 + p {
+  margin-bottom: 2rem;
+  color: var(--muted);
+  font-size: 1.1875rem;
+  line-height: 1.55;
+}
+
+.prose :is(h2, h3, h4) {
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.prose h2 {
+  margin-top: 3.5rem;
+  font-size: 1.625rem;
+}
+
+.prose h3 {
+  margin-top: 2.5rem;
+  font-size: 1.25rem;
+}
+
+.prose h4 {
+  margin-top: 2rem;
+  font-size: 1.0625rem;
+}
+
+.prose hr + h2 {
+  margin-top: 0;
+}
+
+.anchor {
+  margin-left: 0.35em;
+  color: var(--faint);
+  font-weight: 400;
+  text-decoration: none;
+  opacity: 0;
+}
+
+.anchor::before {
+  content: '#';
+}
+
+.anchor:focus-visible,
+:is(h2, h3, h4):hover > .anchor {
+  opacity: 1;
+}
+
+.prose a:not(.anchor) {
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+}
+
+.prose a:hover {
+  text-decoration-color: currentColor;
+}
+
+.prose strong {
+  font-weight: 620;
+}
+
+.prose :is(ul, ol) {
+  padding-left: 1.375rem;
+}
+
+.prose li {
+  margin: 0.375rem 0;
+}
+
+.prose li::marker {
+  color: var(--faint);
+}
+
+.prose hr {
+  margin: 3rem 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.prose blockquote {
+  padding-left: 1.25rem;
+  border-left: 2px solid var(--dots);
+  color: var(--muted);
+}
+
+.prose img {
+  height: auto;
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+/* ===== CODE ===== */
+code,
+pre {
+  font-family: var(--mono);
+  font-variant-ligatures: none;
+}
+
+:not(pre) > code {
+  padding: 0.12em 0.3em;
+  border-radius: 6px;
+  background: var(--raised);
+  font-size: 0.85em;
+}
+
+.toc code {
+  padding: 0;
+  background: none;
+}
+
+.prose pre {
+  margin: 0 0 1.25rem;
+  padding: 1.125rem 1.25rem;
+  overflow-x: auto;
+  border-radius: 12px;
+  background: var(--raised) !important;
+  font-size: 0.8438rem;
+  line-height: 1.65;
+}
+
+.code {
+  position: relative;
+  margin-bottom: 1.5rem;
+}
+
+.code pre {
+  margin: 0;
+}
+
+.copy {
+  position: absolute;
+  top: 0.625rem;
+  right: 0.625rem;
+  padding: 0.25rem 0.625rem;
+  border: 0;
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--muted);
+  font: 500 0.75rem/1.4 var(--sans);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.copy:hover {
+  color: var(--text);
+}
+
+.code:hover .copy,
+.copy:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .copy {
+    opacity: 1;
+  }
+}
+
+/* ===== TABLES ===== */
+.prose table {
+  display: block;
+  max-width: 100%;
+  margin-bottom: 1.75rem;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.9063rem;
+  line-height: 1.5;
+}
+
+.prose :is(th, td) {
+  min-width: 6rem;
+  padding: 0.625rem 1.25rem 0.625rem 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.prose th {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 550;
+}
+
+.prose td > code {
+  overflow-wrap: normal;
+}
+
+/* ===== CALLOUTS, DIAGRAMS ===== */
+.callout {
+  padding: 1.125rem 1.25rem;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  font-size: 0.9688rem;
+  line-height: 1.6;
+}
+
+.callout > * {
+  margin: 0;
+}
+
+.callout > :first-child {
+  margin-bottom: 0.25rem;
+  color: var(--accent);
+  font-weight: 620;
+}
+
+.callout.warning {
+  background: var(--clay-soft);
+}
+
+.callout.warning > :first-child {
+  color: var(--clay);
+}
+
+.callout code {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.diagram {
+  margin: 0 0 1.75rem;
+  padding: 1.5rem;
+  overflow-x: auto;
+  border-radius: 12px;
+  background: var(--raised);
+  text-align: center;
+}
+
+.diagram svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* ===== AFTER THE ARTICLE ===== */
+.after {
+  margin-top: 4rem;
+}
+
+.edit {
+  color: var(--faint);
+  font-size: 0.875rem;
+}
+
+.pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 1.5rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+
+.pager a {
+  font-size: 1.0625rem;
+  font-weight: 550;
+  text-decoration: none;
+}
+
+.pager a:hover {
+  text-decoration: underline;
+}
+
+.pager [rel='next'] {
+  margin-left: auto;
+  text-align: right;
+}
+
+.pager span {
+  display: block;
+  color: var(--faint);
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+
+@media (max-width: 1180px) {
+  .docs {
+    grid-template-columns: 14rem minmax(0, 46rem);
+  }
+
+  .toc {
+    display: none;
+  }
+}
+
+@media (max-width: 860px) {
+  .docs {
+    display: block;
+  }
+
+  .docs > main {
+    padding-top: 2rem;
+  }
+
+  .side {
+    display: none;
+  }
+}

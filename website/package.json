@@ -1,67 +1,30 @@
 {
-  "name": "angos-docs",
+  "name": "angos-website",
   "version": "1.0.0-snapshot",
   "private": true,
+  "type": "module",
   "scripts": {
-    "docusaurus": "docusaurus",
     "copy-images": "mkdir -p static/docs/images && cp ../doc/images/*.png ../doc/images/*.svg static/docs/images/",
-    "start": "npm run copy-images && docusaurus start",
-    "build": "npm run copy-images && docusaurus build",
-    "swizzle": "docusaurus swizzle",
-    "deploy": "docusaurus deploy",
-    "clear": "docusaurus clear",
-    "serve": "docusaurus serve",
-    "write-translations": "docusaurus write-translations",
-    "write-heading-ids": "docusaurus write-heading-ids",
+    "start": "npm run copy-images && astro dev",
+    "build": "npm run copy-images && astro build --force",
+    "serve": "astro preview",
     "screenshots": "screenshots/generate.sh"
   },
   "dependencies": {
-    "@docusaurus/core": "^3.10.2",
-    "@docusaurus/preset-classic": "^3.10.2",
-    "@docusaurus/theme-mermaid": "^3.10.2",
-    "@mdx-js/react": "^3.2.0",
-    "prism-react-renderer": "^2.4.1",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "unist-util-visit": "^5.2.0"
+    "@astrojs/markdown-satteri": "^0.5.1",
+    "@fontsource-variable/mona-sans": "^6.0.2",
+    "astro": "^7.5.5",
+    "mermaid": "^13.0.0"
   },
   "devDependencies": {
-    "@docusaurus/module-type-aliases": "^3.10.2",
-    "@docusaurus/types": "^3.10.2",
     "playwright": "^1.66.1"
-  },
-  "overrides": {
-    "serialize-javascript": "^7.1.7",
-    "shell-quote": "^1.12.1",
-    "ws": "^8.23.4",
-    "qs": "^6.17.2",
-    "uuid": "^14.0.3",
-    "http-proxy-middleware": "^4.2.2",
-    "joi": "^18.3.2",
-    "launch-editor": "^2.14.2",
-    "@babel/core": "^7.29.13",
-    "webpack-dev-server": "^6.4.1",
-    "tinypool": "^2.2.0",
-    "domutils": "^4.1.2",
-    "css-what": "^8.1.0",
-    "parse5": "^8.1.1",
-    "renderkid": {
-      "css-select": "^7.0.0"
-    }
-  },
-  "browserslist": {
-    "production": [
-      ">0.5%",
-      "not dead",
-      "not op_mini all"
-    ],
-    "development": [
-      "last 3 chrome version",
-      "last 3 firefox version",
-      "last 5 safari version"
-    ]
   },
   "engines": {
     "node": ">=24.22.1"
+  },
+  "overrides": {
+    "css-select": "^7.0.0",
+    "css-what": "^8.1.0",
+    "domutils": "^4.1.2"
   }
 }

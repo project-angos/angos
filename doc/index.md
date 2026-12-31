@@ -1,10 +1,10 @@
 # Angos Documentation
 
-Welcome to the Angos documentation. Angos is a fully OCI-compliant and Docker-compatible container registry designed for resource efficiency, security, and operational simplicity.
+Angos is a container registry. It implements the OCI distribution specification, so Docker, Podman, containerd and other OCI clients work with it unchanged.
 
 ## Getting Started
 
-New to Angos? Start with these tutorials:
+If you haven't used Angos before, start here:
 
 - [Quickstart](tutorials/quickstart.md) - Get a registry running in 5 minutes
 - [Your First Private Registry](tutorials/your-first-private-registry.md) - Add authentication and access control
@@ -12,7 +12,7 @@ New to Angos? Start with these tutorials:
 
 ## How-To Guides
 
-Step-by-step instructions for specific tasks:
+Each guide covers one task:
 
 ### Deployment
 - [Deploy with Docker Compose](how-to/deploy-docker-compose.md)
@@ -48,7 +48,6 @@ Step-by-step instructions for specific tasks:
 
 ## Reference
 
-Detailed technical reference:
 
 - [Configuration Reference](reference/configuration.md) - All configuration options
 - [CLI Reference](reference/cli.md) - Command-line interface
@@ -60,7 +59,7 @@ Detailed technical reference:
 
 ## Understanding Angos
 
-Conceptual explanations and architecture:
+These pages explain how Angos works and why:
 
 - [Architecture Overview](explanation/architecture.md) - System design and components
 - [Storage Backends](explanation/storage-backends.md) - S3 and filesystem storage options
@@ -71,19 +70,18 @@ Conceptual explanations and architecture:
 
 ## Key Features
 
-- **OCI-compliant**: Full OCI Distribution Specification v1.1 support
-- **Pull-through cache**: Mirror upstream registries with intelligent caching
-- **Replication**: Mirror content to downstream registries, bi-directionally
-- **Access control**: CEL-based policies and webhook authorization
-- **Retention policies**: Automated cleanup with flexible rules
-- **Immutable tags**: Protect releases from overwrites
-- **mTLS support**: Client certificate authentication
-- **OIDC authentication**: GitHub Actions, Kubernetes, Google, Okta, and more
-- **Token service**: Exchange a client credential for a registry-signed bearer token
-- **Event webhooks**: Notify external systems with required, optional, or async delivery
-- **Vulnerability scanning**: Reports from Grype or Trivy, attached to the image as referrers
-- **Online maintenance**: scrub and prune run alongside the live server, without downtime
-- **Web UI**: Browse and manage images visually, sign in with OIDC, and walk an image's layer filesystem
+- Stores container images and other OCI artifacts, following version 1.1 of the OCI Distribution Specification
+- Runs natively on Kubernetes: it reads and watches its configuration in ConfigMaps and Secrets, and accepts service-account tokens
+- Caches images from upstream registries such as Docker Hub
+- Replicates repositories to other registries, one way or both ways
+- Decides who can do what with CEL policies, or by asking a webhook you run
+- Deletes old tags by the rules you set, and refuses to overwrite the tags you mark as immutable
+- Authenticates clients with mTLS certificates, or with OIDC tokens from GitHub Actions, Google, Okta and others
+- Exchanges a client's credential for a bearer token the registry signs
+- Tells other systems about pushes and deletes through webhooks
+- Has images scanned by Grype or Trivy, and stores the report with the image
+- Runs its maintenance commands, `scrub` and `prune`, while the server is up
+- Has a web UI where you can sign in with OIDC, browse and manage images, and look at the files in each layer
 
 ## Getting Help
 

@@ -1,0 +1,337 @@
+---
+import { Code } from 'astro:components';
+import Base from '../layouts/Base.astro';
+import Example from '../components/Example.astro';
+import '../styles/home.css';
+import { GITHUB } from '../nav';
+
+// Top layer first, as the slabs of the logo.
+const LAYERS = [
+  ['RUN', 'rm -r /root/.ssh'],
+  ['COPY', 'app /app'],
+  ['COPY', '.ssh /root/.ssh'],
+  ['FROM', 'alpine:3.19'],
+];
+
+const TOUR = [
+  { shot: 'filesystem', title: 'Browse the filesystem', body: 'You get the files as a container would see them, and next to each one, the layer it came from. Click a file to open it.', to: '/docs/how-to/explore-image-filesystems/', link: 'How to explore an image' },
+  { shot: 'filesystem-secrets', title: 'Find leaked secrets', body: 'The Secrets tab lists the keys and tokens it finds in any layer, even if a later layer deleted the file.' },
+  { shot: 'filesystem-diff', title: 'Compare layers', body: 'When a layer changes a file, you can diff it against the version underneath.' },
+  { shot: 'vulnerabilities', title: 'Read the scan report', body: 'Angos can have Trivy or Grype scan each image you push. It keeps the report next to the image, as an OCI referrer.', to: '/docs/how-to/scan-images/', link: 'How to set up scanning' },
+  { shot: 'pull-history', title: 'Check who is pulling it', body: 'The pull history shows which client pulled the image, from what address and when.' },
+];
+
+const STATEMENT =
+  'Angos doesn’t need a database or a lock service. Everything it knows is in the same storage as your images.';
+
+const CARE = [
+  ['You can lose a server', 'Start a new one on the same storage and it serves the same images.'],
+  ['Add replicas when you need them', 'They share the storage and don’t have to be told about each other.'],
+  ['Clean up while it runs', 'Garbage collection and pruning work on the live registry, so you don’t have to stop it.'],
+  ['Change the config in place', 'Angos reloads its configuration and TLS certificates when the files change.'],
+];
+
+// Harbor's containers are those of its default docker-compose install; a
+// dashed part is one you add only in the case it names.
+interface Stack {
+  name: string;
+  summary: string;
+  parts: string[];
+  stateful?: string[];
+  extra?: string;
+  facts: string[];
+}
+const ROWS = ['Database', 'Scaling', 'Kubernetes', 'Garbage collection', 'Web UI', 'Access control'];
+const STACKS: Stack[] = [
+  {
+    name: 'Harbor',
+    summary: '9 containers',
+    parts: ['nginx', 'portal', 'core', 'jobservice', 'registry', 'registryctl', 'log', 'redis', 'postgresql'],
+    stateful: ['redis', 'postgresql'],
+    facts: ['PostgreSQL and Redis', 'Over an HA PostgreSQL and Redis', 'Helm chart', 'Online', 'Built in', 'Projects with RBAC roles'],
+  },
+  {
+    name: 'Zot',
+    summary: '1 binary',
+    parts: ['zot'],
+    extra: 'DynamoDB or Redis, once shared',
+    facts: ['Embedded BoltDB; DynamoDB or Redis once shared', 'Repositories hashed across members', 'Helm chart; accepts service-account tokens', 'Online', 'Built in', 'Per-repository policies'],
+  },
+  {
+    name: 'Distribution',
+    summary: '1 binary',
+    parts: ['registry'],
+    extra: 'Auth proxy or token server',
+    facts: ['None; Redis optional as a cache', 'Replicas on shared storage', 'No official chart', 'Registry read-only or stopped', 'None', 'htpasswd, a token server or an auth proxy'],
+  },
+  {
+    name: 'Angos',
+    summary: '1 binary',
+    parts: ['angos'],
+    facts: ['None; Redis optional as a cache', 'Replicas on shared storage', 'Kustomize overlays; reads ConfigMaps and Secrets, accepts service-account tokens', 'Online', 'Built in, down to image files', 'CEL policies and webhooks'],
+  },
+];
+
+// Heroicons (outline, 24px).
+const CYLINDER = 'M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375';
+const FEATURES = [
+  ['OCI 1.1', '/docs/reference/api-endpoints/', 'Works with Docker, Podman, containerd and other OCI tools. Signatures and SBOMs are stored as referrers.', 'm20.25 7.5-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z'],
+  ['Pull-through cache', '/docs/explanation/pull-through-caching/', 'Put it in front of Docker Hub, ghcr.io or any other registry. Immutable tags are served without asking upstream again.', 'M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5'],
+  ['Replication', '/docs/explanation/replication/', 'Copy repositories to other registries, one way or both ways. If a copy fails, it’s queued and retried.', 'M16.023 9.348h4.992V4.356m0 4.992-3.181-3.183a8.25 8.25 0 0 0-13.803 3.7M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7'],
+  ['Access policies', '/docs/how-to/set-up-access-control/', 'Write CEL expressions to decide who can push, pull or delete in each repository.', 'M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z'],
+  ['CI without passwords', '/docs/how-to/configure-github-actions-oidc/', 'GitHub Actions, Kubernetes and other OIDC issuers can log in with the tokens they already have.', 'M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z'],
+  ['Retention', '/docs/how-to/configure-retention-policies/', 'Keep tags by age, by semver pattern, or by how recently they were pushed or pulled.', 'M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z'],
+  ['Vulnerability scanning', '/docs/how-to/scan-images/', 'Run Trivy or Grype when an image is pushed, and read the report in the web UI.', 'M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z'],
+  ['Immutable tags', '/docs/how-to/protect-tags-immutability/', 'Stop release tags from being overwritten. You can still let some of them move, like latest.', 'M9.568 3H5.25A2.25 2.25 0 0 0 3 5.25v4.318c0 .597.237 1.17.659 1.591l9.581 9.581c.699.699 1.78.872 2.607.33a18.095 18.095 0 0 0 5.223-5.223c.542-.827.369-1.908-.33-2.607L11.16 3.66A2.25 2.25 0 0 0 9.568 3ZM6 6h.008v.008H6V6Z'],
+  ['Web UI', '/docs/how-to/enable-web-ui/', 'Look through repositories, manifests, pull history and the files inside an image.', 'M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25A2.25 2.25 0 0 1 5.25 3h13.5A2.25 2.25 0 0 1 21 5.25Z'],
+];
+
+const EXTRAS = [
+  ['mutual TLS', '/docs/how-to/configure-mtls/'],
+  ['webhook authorization', '/docs/how-to/configure-webhook-authorization/'],
+  ['event webhooks', '/docs/how-to/configure-event-webhooks/'],
+  ['Prometheus metrics', '/docs/reference/metrics/'],
+];
+
+const POLICY = `[auth.oidc.github-actions]
+issuer = "https://token.actions.githubusercontent.com"
+
+[repository."production".access_policy]
+default = "deny"
+rules = ['''
+  identity.oidc != null &&
+  identity.oidc.claims["ref"] == "refs/heads/main" &&
+  identity.oidc.claims["repository"].startsWith("myorg/")
+''']
+
+[repository."production".retention_policy]
+rules = ['image.tag == "latest"', 'top_pushed(20)']`;
+
+const RULES = [
+  { lines: '1-2', title: 'Pick who can log in', body: 'Here it’s GitHub Actions. Workflows use the token GitHub already gives them, so there’s no registry password to keep in CI.' },
+  { lines: '4-10', title: 'Write the access rule', body: 'It’s a CEL expression. This one lets in builds of the main branch, from repositories in your organization, and nobody else.', to: '/docs/reference/cel-expressions/', link: 'What you can write in a rule' },
+  { lines: '12-13', title: 'Choose what to keep', body: 'This keeps the latest tag and the twenty images pushed most recently. When you save the file, Angos picks up the change.' },
+];
+
+// The parts of the two objects the steps talk about; the guide has them whole.
+const MANIFESTS = `kind: ConfigMap
+metadata:
+  name: angos-config
+data:
+  config.toml: |
+    [blob_store.s3]
+    secret_key = { from_secret = "angos-s3", key = "secret-key" }
+
+    [auth.oidc.kube]
+    issuer = "https://kubernetes.default.svc"
+---
+kind: Deployment
+spec:
+  replicas: 3
+  template:
+    spec:
+      serviceAccountName: angos
+      containers:
+        - image: ghcr.io/project-angos/angos:latest
+          args: ["-c", "configmap:angos-config/config.toml", "server"]`;
+
+const KUBERNETES = [
+  { lines: '1-5,20', title: 'Configure it with a ConfigMap', body: 'Angos reads the ConfigMap through the Kubernetes API and watches it. When you apply a change, the running pods load it without a restart.', to: '/docs/reference/configuration/#kubernetes-sources', link: 'Where the config can come from' },
+  { lines: '6-7', title: 'Leave credentials in Secrets', body: 'The config names a key in a Secret, so the password itself is never in the ConfigMap. If you rotate the Secret, Angos starts using the new value.' },
+  { lines: '9-10', title: 'Pull with service accounts', body: 'Pods can pull images with their own service-account token, so you don’t have to copy an imagePullSecret into every namespace. It takes a kubelet plugin on your nodes.', to: '/docs/how-to/configure-kubernetes-oidc/', link: 'How to set it up' },
+  { lines: '12-20', title: 'Deploy it like any stateless app', body: 'With S3-compatible storage there’s nothing to keep in the pod, so you can change the number of replicas whenever you want. The repository has Kustomize overlays for Ingress and for the Gateway API.', to: '/docs/how-to/deploy-kubernetes/', link: 'Deploy on Kubernetes' },
+];
+
+const QUICKSTART = `curl -LO ${GITHUB}/releases/latest/download/angos-linux-amd64
+chmod +x angos-linux-amd64
+
+cat > config.toml << 'EOF'
+[server]
+bind_address = "0.0.0.0"
+
+[blob_store.fs]
+root_dir = "./registry-data"
+
+[global.access_policy]
+default = "allow"
+
+[repository."test"]
+EOF
+
+./angos-linux-amd64 -c config.toml server &
+docker tag alpine:latest localhost:8000/test/alpine:latest
+docker push localhost:8000/test/alpine:latest`;
+
+// The edge of the closing block: bars that widen row by row until they join.
+const EDGE = Array.from({ length: 18 }, (_, i) => ({
+  y: i * 8,
+  width: 2 + 26 * (i / 17) ** 1.3,
+  height: 1.5 + 6.5 * (i / 17) ** 2,
+}));
+---
+
+<Base title="Angos, a container registry" description="Angos is a Kubernetes-native OCI container registry that ships as a single binary and doesn’t need a database.">
+  <main id="main">
+    <section class="hero" data-track>
+      <div class="stage">
+        <canvas class="mark" aria-hidden="true"></canvas>
+        <div class="say first">
+          <h1>A modern container registry</h1>
+          <p class="sub"><span>Designed for the Kubernetes era,</span> <span>not the early days of Docker.</span></p>
+          <p>
+            Angos is Kubernetes-native and ships as a single binary. Point it at object storage or a filesystem and
+            start it. There’s no database to set up.
+          </p>
+          <div class="actions">
+            <a class="button" href="/docs/tutorials/quickstart/">Get started</a>
+            <a class="button quiet" href={GITHUB}>View on GitHub</a>
+          </div>
+        </div>
+        <div class="say second">
+          <h2>Deleting a file doesn’t take it out of the image</h2>
+          <p>
+            Images are made of layers. If one of them copies in an SSH key and a later one deletes it, anyone who
+            pulls the image can still read the key. <em>Angos finds it and tells you which layer it’s in.</em>
+          </p>
+        </div>
+        <ol class="layers" reversed>
+          {LAYERS.map(([op, rest], i) => <li class:list={{ found: i === 2 }}><span><b>{op}</b> {rest}</span></li>)}
+        </ol>
+      </div>
+    </section>
+
+    <section class="tour">
+      <div class="intro">
+        <h2>See what’s in your images</h2>
+        <p>Angos comes with a web UI. Open an image in it to look through its files, read its scan report or check who has been pulling it.</p>
+      </div>
+      <div class="scrolly" data-steps>
+        <div class="pinned">
+          <div class="screen">
+            {TOUR.map((t) => (
+              <div class="shot">
+                <img class="light-only" loading="lazy" src={`/docs/images/ui-${t.shot}-light.png`} alt={t.body} />
+                <img class="dark-only" loading="lazy" src={`/docs/images/ui-${t.shot}-dark.png`} alt={t.body} />
+              </div>
+            ))}
+          </div>
+        </div>
+        <div class="steps">
+          {TOUR.map((t) => (
+            <div class="step">
+              <h3>{t.title}</h3>
+              <p>{t.body}</p>
+              {t.to && <a href={t.to}>{t.link}</a>}
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="statement" data-track style={`--words: ${STATEMENT.split(' ').length}`}>
+      <div class="stage">
+        <h2>{STATEMENT.split(' ').map((word, i) => <Fragment><span style={`--i: ${i}`}>{word}</span>{' '}</Fragment>)}</h2>
+      </div>
+    </section>
+
+    <section class="wrap care">
+      <dl>
+        {CARE.map(([title, body]) => <div><dt>{title}</dt><dd>{body}</dd></div>)}
+      </dl>
+      <a href="/docs/explanation/architecture/">Read about the architecture</a>
+    </section>
+
+    <Example title="Angos is Kubernetes-native" code={MANIFESTS} lang="yaml" steps={KUBERNETES} flip>
+      <p>It gets its configuration and secrets from the Kubernetes API, and your workloads can log in with their service accounts.</p>
+    </Example>
+
+    <section class="wrap compare">
+      <div class="intro">
+        <h2>How it compares</h2>
+        <p>
+          Harbor and Zot both have a UI and access policies, but there’s more to operate once you scale them.
+          Distribution is tiny and leaves most of that to you. Angos is about as small as Distribution, and the UI
+          and the policies are built in.
+        </p>
+      </div>
+      <div class="stacks" data-track="pass">
+        {STACKS.map((s) => (
+          <div class:list={['stack', { ours: s.name === 'Angos' }]}>
+            <ul class="parts">
+              {s.extra && <li class="extra" style="--i: 1">{s.extra}</li>}
+              {s.parts.map((part, i) => (
+                <li style={`--i: ${s.parts.length - 1 - i}`}>
+                  {s.stateful?.includes(part) && <svg viewBox="0 0 24 24" aria-hidden="true"><path d={CYLINDER} /></svg>}
+                  {part}
+                </li>
+              ))}
+            </ul>
+            <h3>{s.name} <span>{s.summary}</span></h3>
+            <dl>
+              {ROWS.map((row, i) => <div><dt>{row}</dt><dd>{s.facts[i]}</dd></div>)}
+            </dl>
+          </div>
+        ))}
+      </div>
+      <p class="note">
+        Harbor has multi-tenant projects and has been around for a long time, Zot has a wide choice of extensions,
+        and Distribution is the reference implementation that others build on. The figures come from Harbor 2.15.2’s
+        default install and from the Zot 2.1.21 and Distribution 3.1.1 docs.
+      </p>
+    </section>
+
+    <section class="wrap included">
+      <div class="intro">
+        <h2>What else it does</h2>
+        <p>
+          There’s also {EXTRAS.map(([label, to], i) => <Fragment>{i === EXTRAS.length - 1 ? ' and ' : i > 0 && ', '}<a href={to}>{label}</a></Fragment>)}.
+        </p>
+      </div>
+      <div class="columns" data-track="pass">
+        {[0, 1, 2].map((column) => (
+          <div>
+            {FEATURES.filter((_, i) => i % 3 === column).map(([title, to, body, icon]) => (
+              <a href={to}>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d={icon} /></svg>
+                <h3>{title}</h3>
+                <p>{body}</p>
+              </a>
+            ))}
+          </div>
+        ))}
+      </div>
+    </section>
+
+    <Example title="Access rules go in the config file" code={POLICY} lang="toml" steps={RULES} />
+
+    <section class="closing">
+      <svg class="edge" width="100%" height="144" aria-hidden="true">
+        <pattern id="edge" width="28" height="144" patternUnits="userSpaceOnUse">
+          {EDGE.map((row, i) => (i % 2 ? [14] : [0, 28]).map((x) => (
+            <rect x={x - row.width / 2} y={row.y} width={row.width} height={row.height} />
+          )))}
+        </pattern>
+        <rect width="100%" height="144" fill="url(#edge)" />
+      </svg>
+      <div class="start">
+        <div>
+          <h2>Try it in five minutes</h2>
+          <ol>
+            <li>Download the binary.</li>
+            <li>Write a short config with a storage path and a repository.</li>
+            <li>Start the server and push an image to it.</li>
+          </ol>
+          <div class="actions">
+            <a class="button" href="/docs/tutorials/quickstart/">Read the quickstart</a>
+            <a class="button quiet" href={`${GITHUB}/releases`}>All releases</a>
+          </div>
+        </div>
+        <Code code={QUICKSTART} lang="bash" theme="github-dark" />
+      </div>
+    </section>
+  </main>
+</Base>
+
+<script>
+  import '../scripts/home';
+</script>
