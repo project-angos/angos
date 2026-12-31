@@ -55,11 +55,11 @@ max_concurrent_pushes = 4             # optional; per-manifest blob and child-ma
 | `event-only` | Yes | No |
 | `reconcile-only` | No | Yes |
 
-:::note Removing or renaming a downstream
+:::note[Removing or renaming a downstream]
 Pending jobs for a removed or renamed downstream fail loudly and dead-letter after their retry budget. They are cleared by `angos prune` (use `--dry-run` to preview), or inspect them via the jobs admin UI or the [`_jobs` API](../reference/api-endpoints.md#list-failed-jobs) (`?queue=replication`).
 :::
 
-:::note Reclaiming stranded blobs on a receiver
+:::note[Reclaiming stranded blobs on a receiver]
 When a replicated manifest push uploads a blob but its manifest then loses last-writer-wins or dead-letters, the receiver keeps the blob's per-namespace ownership grant with no manifest referencing it, pinning the bytes. `angos prune` treats such grants as retention subjects (untagged, `pushed_at` = upload time): once the blob is past the `-u` in-flight window, a grant no retention rule keeps is revoked and the bytes reclaimed. Configure a time-based rule (e.g. `image.pushed_at > now() - days(7)`) to bound how long stranded grants linger.
 :::
 
@@ -93,7 +93,7 @@ max_concurrent_replication_jobs = 4                # worker concurrency for repl
 
 - `max_concurrent_replication_jobs` bounds how many replication jobs are handled in parallel by each `angos worker`, the server's in-process drain, and the `angos reconcile replication` end-of-run drain. Default `4`; must be greater than zero. A worker or the server runs at most half of them, rounded up, against one downstream, so a hung downstream leaves the rest to the others.
 
-:::warning Restrict who may push to replicated repositories
+:::warning[Restrict who may push to replicated repositories]
 A replication write is an ordinary manifest push carrying the `X-Angos-Source-Timestamp` header, and the receiver persists that timestamp as the tag's creation time. It's the value that decides last-writer-wins races and age-based retention. Future-dating is clamped, but **any identity allowed to push can backdate a tag**. On every instance that receives replication, gate the write actions (`put-manifest`, `delete-manifest`, uploads) to the replicator identity through the CEL `access_policy`, see [Restrict replication writes](set-up-access-control.md#restrict-replication-writes).
 :::
 

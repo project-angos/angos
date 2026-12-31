@@ -1,6 +1,4 @@
 {
-  "extends": "@docusaurus/tsconfig",
-  "compilerOptions": {
-    "baseUrl": "."
-  }
+  "extends": "astro/tsconfigs/strict",
+  "include": [".astro/types.d.ts", "src"]
 }

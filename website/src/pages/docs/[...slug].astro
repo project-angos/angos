@@ -1,0 +1,74 @@
+---
+import { getCollection, render } from 'astro:content';
+import Base from '../../layouts/Base.astro';
+import '../../styles/docs.css';
+import { SECTIONS, GITHUB, docUrl, idsOf } from '../../nav';
+
+export async function getStaticPaths() {
+  const docs = await getCollection('docs');
+  const titles = Object.fromEntries(docs.map((doc) => [doc.id, doc.data.title as string]));
+  const listed = SECTIONS.flatMap(idsOf);
+  const stray = docs.filter((doc) => doc.id !== 'index' && !listed.includes(doc.id));
+  if (stray.length) throw new Error(`Missing from src/nav.ts: ${stray.map((doc) => doc.id).join(', ')}`);
+
+  return docs.map((doc) => ({
+    params: { slug: doc.id === 'index' ? undefined : doc.id },
+    props: { doc, titles },
+  }));
+}
+
+const { doc, titles } = Astro.props;
+const { Content, headings } = await render(doc);
+const section = SECTIONS.find((s) => idsOf(s).includes(doc.id));
+const siblings = section ? idsOf(section) : [];
+const at = siblings.indexOf(doc.id);
+const [previous, next] = [siblings[at - 1], siblings[at + 1]];
+const toc = headings.filter((h) => h.depth === 2 || h.depth === 3);
+const lead = doc.body!.split(/\n{2,}/).find((block) => /^[A-Z[`]/.test(block.trim())) ?? '';
+const description = lead.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[`*]/g, '').replace(/\s+/g, ' ').trim();
+---
+
+<Base title={`${doc.data.title ?? 'Documentation'} | Angos`} description={description}>
+  {section && (
+    <nav slot="menu" class="tree" aria-label={section.label}>
+      <h2>{section.label}</h2>
+      {siblings.map((id) => <a href={docUrl(id)} aria-current={id === doc.id ? 'page' : undefined}>{titles[id]}</a>)}
+    </nav>
+  )}
+  <div class="docs">
+    {section && (
+      <aside class="side">
+        <nav class="tree" aria-label={section.label}>
+          {section.groups.map((g) => (
+            <Fragment>
+              <h2>{g.label ?? section.label}</h2>
+              {g.ids.map((id) => <a href={docUrl(id)} aria-current={id === doc.id ? 'page' : undefined}>{titles[id]}</a>)}
+            </Fragment>
+          ))}
+        </nav>
+      </aside>
+    )}
+    <main id="main">
+      <article class="prose"><Content /></article>
+      <div class="after">
+        <a class="edit" href={`${GITHUB}/tree/main/doc/${doc.id}.md`}>Edit this page</a>
+        <nav class="pager" aria-label="Previous and next page">
+          {previous && <a rel="prev" href={docUrl(previous)}><span>Previous</span>{titles[previous]}</a>}
+          {next && <a rel="next" href={docUrl(next)}><span>Next</span>{titles[next]}</a>}
+        </nav>
+      </div>
+    </main>
+    {toc.length > 1 && (
+      <aside class="toc">
+        <nav aria-label="On this page">
+          <h2>On this page</h2>
+          {toc.map((h) => <a href={`#${h.slug}`} class:list={{ sub: h.depth === 3 }}>{h.text}</a>)}
+        </nav>
+      </aside>
+    )}
+  </div>
+</Base>
+
+<script>
+  import '../../scripts/docs';
+</script>

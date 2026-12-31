@@ -11,4 +11,4 @@ ui/.svelte-kit
 # The docs site is never part of the registry image.
 website/node_modules
 website/build
-website/.docusaurus
+website/.astro

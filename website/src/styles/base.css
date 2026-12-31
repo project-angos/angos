@@ -1,0 +1,351 @@
+/* Tokens, page chrome and the pieces every page shares. The palette is the
+   logo's cyan on ink; clay marks the one thing on
+   screen Angos is pointing at. */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#fbfcfc, #05090b);
+  --raised: light-dark(#f0f4f5, #0c1417);
+  --text: light-dark(#0b1a1e, #edf4f5);
+  --muted: light-dark(#4b5d62, #93a5aa);
+  --faint: light-dark(#66787d, #74878d);
+  --line: light-dark(#dbe3e5, #1b272b);
+  --dots: light-dark(#a9b7bb, #37484e);
+  --accent: light-dark(#0e7490, #4fd8ee);
+  --accent-soft: light-dark(#dff3f8, #0a2a32);
+  --bar: light-dark(#0891b2, #22d3ee);
+  --clay: light-dark(#bd4a22, #ff9166);
+  --clay-soft: light-dark(#fbeae3, #331a11);
+  --deep: #0c647c;
+
+  --sans: 'Mona Sans Variable', ui-sans-serif, system-ui, sans-serif;
+  --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'Cascadia Code', 'DejaVu Sans Mono', monospace;
+  --bar-height: 3.25rem;
+  --gutter: clamp(1.25rem, 4vw, 3rem);
+  /* The side padding of anything as wide as the window, so all of it lines up. */
+  --edge: max(var(--gutter), (100vw - 84rem) / 2);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-padding-top: calc(var(--bar-height) + 1.5rem);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 1rem/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 0.2em;
+  text-decoration-thickness: 1px;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Icons, and not the diagrams. */
+svg[viewBox='0 0 24 24'] {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+::selection {
+  background: var(--bar);
+  color: #04181d;
+}
+
+/* The one of a pair of images that suits the theme. */
+.dark-only {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .dark-only {
+    display: block;
+  }
+
+  :root:not([data-theme='light']) .light-only {
+    display: none;
+  }
+}
+
+:root[data-theme='dark'] .dark-only {
+  display: block;
+}
+
+:root[data-theme='dark'] .light-only {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}
+
+.skip {
+  position: fixed;
+  z-index: 20;
+  top: 0.5rem;
+  left: 0.5rem;
+  padding: 0.5rem 1rem;
+  border-radius: 99px;
+  background: var(--text);
+  color: var(--bg);
+}
+
+.skip:not(:focus) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ===== BAR ===== */
+.bar {
+  position: sticky;
+  z-index: 10;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  height: var(--bar-height);
+  padding: 0 var(--edge);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter: blur(18px) saturate(1.6);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-right: auto;
+  color: var(--text);
+  font-size: 1.0625rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  text-decoration: none;
+}
+
+.links {
+  display: flex;
+  gap: 1.5rem;
+}
+
+.links a {
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+  transition: color 0.15s;
+}
+
+.links a:hover,
+.links a[aria-current] {
+  color: var(--text);
+}
+
+.themes {
+  display: flex;
+  padding: 2px;
+  border-radius: 99px;
+  background: var(--raised);
+}
+
+.themes button {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.625rem;
+  padding: 0;
+  border: 0;
+  border-radius: 99px;
+  background: none;
+  color: var(--faint);
+  cursor: pointer;
+}
+
+.themes button:hover {
+  color: var(--text);
+}
+
+.themes button[aria-pressed='true'] {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.themes svg {
+  width: 0.9375rem;
+}
+
+.menu-button {
+  display: none;
+  margin-right: -0.5rem;
+  padding: 0.5rem;
+  border: 0;
+  background: none;
+  color: var(--text);
+}
+
+.menu-button svg {
+  display: block;
+  width: 1.5rem;
+}
+
+#menu {
+  position: fixed;
+  inset: var(--bar-height) 0 0;
+  width: 100%;
+  height: auto;
+  margin: 0;
+  padding: 1.5rem var(--gutter) 3rem;
+  overflow-y: auto;
+  border: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+#menu > nav:first-child a {
+  display: block;
+  padding: 0.3rem 0;
+  color: var(--text);
+  font-size: 1.5rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  text-decoration: none;
+}
+
+#menu > nav:first-child a[aria-current] {
+  color: var(--accent);
+}
+
+/* ===== BUTTONS ===== */
+.button {
+  display: inline-block;
+  padding: 0.75rem 1.375rem;
+  border: 1px solid transparent;
+  border-radius: 99px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 0.9375rem;
+  font-weight: 550;
+  line-height: 1.25;
+  text-decoration: none;
+  transition: background 0.2s, border-color 0.2s;
+}
+
+.button:hover {
+  background: color-mix(in srgb, var(--text) 82%, var(--bar));
+}
+
+.button.quiet {
+  border-color: var(--dots);
+  background: none;
+  color: var(--text);
+}
+
+.button.quiet:hover {
+  border-color: var(--text);
+}
+
+/* ===== FOOTER ===== */
+.footer {
+  padding: 3.5rem var(--edge) 2rem;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.footer-in {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 2rem;
+}
+
+.footer h2 {
+  margin-bottom: 0.5rem;
+  color: var(--text);
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.footer a {
+  display: block;
+  width: fit-content;
+  padding: 0.2rem 0;
+  color: inherit;
+  text-decoration: none;
+}
+
+.footer a:hover {
+  text-decoration: underline;
+}
+
+.footer p {
+  margin-top: 3rem;
+  font-size: 0.8125rem;
+}
+
+.missing {
+  display: grid;
+  place-content: center;
+  justify-items: start;
+  gap: 1rem;
+  min-height: 70svh;
+  padding: var(--gutter);
+}
+
+.missing h1 {
+  font-size: clamp(2.25rem, 6vw, 4rem);
+  font-weight: 650;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+}
+
+.missing .button {
+  margin-top: 1rem;
+}
+
+@media (max-width: 860px) {
+  .links {
+    display: none;
+  }
+
+  .menu-button {
+    display: block;
+  }
+}

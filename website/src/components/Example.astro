@@ -1,0 +1,37 @@
+---
+import { Code } from 'astro:components';
+
+interface Props {
+  title: string;
+  code: string;
+  lang: 'toml' | 'yaml';
+  /** Each step lights its lines of the code, as "1-5,20". */
+  steps: { lines: string; title: string; body: string; to?: string; link?: string }[];
+  /** Puts the code on the right. */
+  flip?: boolean;
+}
+const { title, code, lang, steps, flip } = Astro.props;
+---
+
+<section class:list={['wrap', 'example', { flip }]}>
+  <div class="intro">
+    <h2>{title}</h2>
+    <slot />
+  </div>
+  <div class="scrolly" data-steps>
+    <div class="pinned">
+      <div class="code">
+        <Code code={code} lang={lang} themes={{ light: 'github-light', dark: 'github-dark' }} defaultColor="light-dark()" />
+      </div>
+    </div>
+    <div class="steps">
+      {steps.map((s) => (
+        <div class="step" data-lines={s.lines}>
+          <h3>{s.title}</h3>
+          <p>{s.body}</p>
+          {s.to && <a href={s.to}>{s.link}</a>}
+        </div>
+      ))}
+    </div>
+  </div>
+</section>

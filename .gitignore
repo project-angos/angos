@@ -11,7 +11,7 @@ tls.d/*.csr
 
 /website/node_modules
 /website/build
-/website/.docusaurus
+/website/.astro
 /website/static/docs/images
 
 /*.blob
